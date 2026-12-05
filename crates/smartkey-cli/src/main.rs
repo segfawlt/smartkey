@@ -33,117 +33,21 @@ pub(crate) enum CliError {
 
 pub(crate) type CliResult = Result<(), CliError>;
 
-pub(crate) fn default_config_dir() -> PathBuf {
-    smartkey_core::default_config_dir()
-}
+pub(crate) use smartkey_ui::platform::{
+    collect_staged_entries, default_config_dir, detect_fcitx5_module_so, detect_fcitx5_running,
+    detect_ibus_component, detect_ibus_engine_bin, detect_ibus_running, format_age_ago,
+    inspect_im_environment, notify_fcitx5_reload, StagedEntryJson,
+};
 
 pub(crate) fn load_rule_store_mut(dir: &Path, preset: Preset) -> Result<RuleStore, CliError> {
-    let rules_path = dir.join("rules.toml");
-    let state_path = dir.join("learner_state.json");
-    RuleStore::load_or_init(rules_path, state_path, preset)
-        .map_err(|e| CliError::Runtime(e.to_string()))
+    smartkey_ui::platform::load_rule_store_mut(dir, preset).map_err(CliError::Runtime)
 }
 
 pub(crate) fn load_rule_store_readonly(
     dir: &Path,
     preset: Preset,
 ) -> Result<(RuleStore, bool), CliError> {
-    let rules_path = dir.join("rules.toml");
-    let state_path = dir.join("learner_state.json");
-    RuleStore::load_readonly_or_default(rules_path, state_path, preset)
-        .map_err(|e| CliError::Runtime(e.to_string()))
-}
-
-pub(crate) fn notify_fcitx5_reload() -> bool {
-    #[cfg(windows)]
-    {
-        false
-    }
-    #[cfg(not(windows))]
-    {
-        if let Ok(status) = Command::new("fcitx5-remote")
-            .arg("-r")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-        {
-            if status.success() {
-                return true;
-            }
-        }
-        if let Ok(status) = Command::new("busctl")
-            .args([
-                "--user",
-                "call",
-                "org.fcitx.Fcitx5",
-                "/controller",
-                "org.fcitx.Fcitx.Controller1",
-                "ReloadConfig",
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-        {
-            if status.success() {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-pub(crate) fn detect_fcitx5_running() -> bool {
-    #[cfg(windows)]
-    {
-        smartkey_tsf::register::is_clsid_registered().is_some_and(|p| p.exists())
-    }
-    #[cfg(not(windows))]
-    {
-        Command::new("fcitx5-remote")
-            .arg("--check")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    }
-}
-
-/// Searches user-local (`~/.local/lib/fcitx5`), standard (`/usr/lib`, `/usr/lib64`, `/usr/local/lib`),
-/// and Debian/Ubuntu multiarch (`/usr/lib/<triplet>/fcitx5`) addon directories for `so_name`.
-#[allow(dead_code)]
-pub(crate) fn detect_fcitx5_module_so(so_name: &str) -> Option<PathBuf> {
-    if let Some(home) = smartkey_core::resolve_home_dir() {
-        let user_so = home.join(".local/lib/fcitx5").join(so_name);
-        if user_so.exists() {
-            return Some(user_so);
-        }
-    }
-    for base in [
-        "/usr/local/lib/fcitx5",
-        "/usr/local/lib64/fcitx5",
-        "/usr/lib/fcitx5",
-        "/usr/lib64/fcitx5",
-        "/usr/lib/x86_64-linux-gnu/fcitx5",
-        "/usr/lib/aarch64-linux-gnu/fcitx5",
-    ] {
-        let p = Path::new(base).join(so_name);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    if let Ok(entries) = fs::read_dir("/usr/lib") {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let s = name.to_string_lossy();
-            if s.contains("linux-") {
-                let p = entry.path().join("fcitx5").join(so_name);
-                if p.exists() {
-                    return Some(p);
-                }
-            }
-        }
-    }
-    None
+    smartkey_ui::platform::load_rule_store_readonly(dir, preset).map_err(CliError::Runtime)
 }
 
 fn detect_installed_addon() -> Option<PathBuf> {
@@ -154,71 +58,6 @@ fn detect_installed_addon() -> Option<PathBuf> {
     #[cfg(not(windows))]
     {
         detect_fcitx5_module_so("libsmartkey.so")
-    }
-}
-
-/// Validates desktop input-method routing environment variables without printing raw env values.
-pub(crate) fn inspect_im_environment() -> (bool, Vec<String>) {
-    #[cfg(windows)]
-    {
-        let mut warnings = Vec::new();
-        match smartkey_tsf::register::is_clsid_registered() {
-            None => warnings.push(
-                "SmartKey Windows TSF service is not registered (run `smartkey install`)"
-                    .to_string(),
-            ),
-            Some(path) if !path.exists() => warnings.push(format!(
-                "Registered TSF DLL missing at {} (re-run `smartkey install`)",
-                path.display()
-            )),
-            Some(_) => {}
-        }
-        (warnings.is_empty(), warnings)
-    }
-    #[cfg(not(windows))]
-    {
-        let mut warnings = Vec::new();
-        let is_wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-            || env::var("XDG_SESSION_TYPE")
-                .map(|s| s.eq_ignore_ascii_case("wayland"))
-                .unwrap_or(false);
-
-        match env::var("XMODIFIERS") {
-            Ok(v) if v.contains("@im=fcitx") => {}
-            _ => {
-                warnings.push(
-                    "XMODIFIERS does not include '@im=fcitx' (XWayland/X11 apps may bypass Fcitx5)"
-                        .to_string(),
-                );
-            }
-        }
-
-        if is_wayland {
-            if env::var("GTK_IM_MODULE")
-                .map(|s| s.contains("fcitx"))
-                .unwrap_or(false)
-            {
-                warnings.push(
-                    "GTK_IM_MODULE=fcitx on Wayland routes GTK4 apps via legacy DBus instead of native Wayland text-input; consider unsetting GTK_IM_MODULE on Wayland"
-                        .to_string(),
-                );
-            }
-        } else if env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
-            if !env::var("GTK_IM_MODULE")
-                .map(|s| s.contains("fcitx"))
-                .unwrap_or(false)
-            {
-                warnings.push("GTK_IM_MODULE is not set to 'fcitx' on X11".to_string());
-            }
-            if !env::var("QT_IM_MODULE")
-                .map(|s| s.contains("fcitx"))
-                .unwrap_or(false)
-            {
-                warnings.push("QT_IM_MODULE is not set to 'fcitx' on X11".to_string());
-            }
-        }
-
-        (warnings.is_empty(), warnings)
     }
 }
 
@@ -282,7 +121,12 @@ struct StatusJson {
     lotus_mode: Option<String>,
     trace_log: bool,
     fcitx5_running: bool,
+    ibus_running: bool,
     addon_library: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ibus_engine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ibus_component: Option<String>,
     rules_path: String,
     initialized: bool,
     parse_locked: bool,
@@ -334,7 +178,10 @@ fn cmd_status(args: &[String]) -> CliResult {
     let c = store.compiled();
     let st = store.state();
     let fcitx_up = detect_fcitx5_running();
+    let ibus_up = detect_ibus_running();
     let addon_so = detect_installed_addon();
+    let ibus_engine_bin = detect_ibus_engine_bin();
+    let ibus_component_xml = detect_ibus_component();
     let (im_env_ok, im_env_warnings) = inspect_im_environment();
     #[cfg(not(windows))]
     let lotus_cfg = inspect_lotus_config();
@@ -368,7 +215,10 @@ fn cmd_status(args: &[String]) -> CliResult {
             lotus_mode: lotus_mode_str,
             trace_log: c.diagnostics.trace_log,
             fcitx5_running: fcitx_up,
+            ibus_running: ibus_up,
             addon_library: addon_so.map(|p| p.display().to_string()),
+            ibus_engine: ibus_engine_bin.map(|p| p.display().to_string()),
+            ibus_component: ibus_component_xml.map(|p| p.display().to_string()),
             rules_path: expected_rules_path.display().to_string(),
             initialized,
             parse_locked: store.is_parse_locked(),
@@ -391,36 +241,41 @@ fn cmd_status(args: &[String]) -> CliResult {
         "Engine State         : {}",
         if c.enabled { "ENABLED" } else { "DISABLED" }
     );
+    let ibus_primary = ibus_up && !fcitx_up;
     #[cfg(not(windows))]
-    println!(
-        "Lotus Bridge Plugin  : {}",
-        if c.vi_lotus_enabled {
-            "ENABLED (vi-lotus)"
-        } else {
-            "DISABLED (vi-lotus)"
-        }
-    );
+    if !ibus_primary {
+        println!(
+            "Lotus Bridge Plugin  : {}",
+            if c.vi_lotus_enabled {
+                "ENABLED (vi-lotus)"
+            } else {
+                "DISABLED (vi-lotus)"
+            }
+        );
+    }
     #[cfg(not(windows))]
     if let Some(cfg) = lotus_cfg {
-        let mode_detail = if cfg.mode == "Preedit" && c.vi_lotus_enabled {
-            "Preedit (warning: vi-lotus bridge is inactive in Preedit mode; use Surrounding Text or Uinput)"
-                .to_string()
-        } else if cfg.mode == "Uinput (Super Smooth)" && is_wayland_session() {
-            if c.enabled && c.vi_lotus_enabled {
-                if cfg.prefer_virtual_keyboard {
-                    "Uinput (Super Smooth) | Wayland 0ms pacer=active (5ms)".to_string()
+        if !ibus_primary {
+            let mode_detail = if cfg.mode == "Preedit" && c.vi_lotus_enabled {
+                "Preedit (warning: vi-lotus bridge is inactive in Preedit mode; use Surrounding Text or Uinput)"
+                    .to_string()
+            } else if cfg.mode == "Uinput (Super Smooth)" && is_wayland_session() {
+                if c.enabled && c.vi_lotus_enabled {
+                    if cfg.prefer_virtual_keyboard {
+                        "Uinput (Super Smooth) | Wayland 0ms pacer=active (5ms)".to_string()
+                    } else {
+                        "Uinput (Super Smooth) | uinput-server | Wayland 0ms pacer=active (5ms)"
+                            .to_string()
+                    }
                 } else {
-                    "Uinput (Super Smooth) | uinput-server | Wayland 0ms pacer=active (5ms)"
+                    "Uinput (Super Smooth) (warning: enable SmartKey or use Surrounding Text / Uinput (Smooth) to avoid 0ms wireless key-roll races)"
                         .to_string()
                 }
             } else {
-                "Uinput (Super Smooth) (warning: enable SmartKey or use Surrounding Text / Uinput (Smooth) to avoid 0ms wireless key-roll races)"
-                    .to_string()
-            }
-        } else {
-            cfg.mode
-        };
-        println!("Lotus Mode           : {mode_detail}");
+                cfg.mode
+            };
+            println!("Lotus Mode           : {mode_detail}");
+        }
     }
     println!(
         "Trace Recorder       : {}",
@@ -457,20 +312,52 @@ fn cmd_status(args: &[String]) -> CliResult {
     }
     #[cfg(not(windows))]
     {
-        println!(
-            "Fcitx5 Daemon        : {}",
-            if fcitx_up {
-                "running"
-            } else {
-                "not detected in current session"
+        if ibus_primary {
+            println!("IBus Daemon          : running");
+            println!(
+                "IBus Engine Binary   : {}",
+                ibus_engine_bin
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "not found".to_string())
+            );
+            println!(
+                "IBus Component XML   : {}",
+                ibus_component_xml
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "not found".to_string())
+            );
+        } else {
+            println!(
+                "Fcitx5 Daemon        : {}",
+                if fcitx_up {
+                    "running"
+                } else {
+                    "not detected in current session"
+                }
+            );
+            println!(
+                "Fcitx5 Addon Library : {}",
+                addon_so
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "not found".to_string())
+            );
+            if ibus_up || ibus_engine_bin.is_some() || ibus_component_xml.is_some() {
+                println!(
+                    "IBus Daemon          : {}",
+                    if ibus_up {
+                        "running"
+                    } else {
+                        "not detected in current session"
+                    }
+                );
+                if let Some(bin) = ibus_engine_bin {
+                    println!("IBus Engine Binary   : {}", bin.display());
+                }
+                if let Some(xml) = ibus_component_xml {
+                    println!("IBus Component XML   : {}", xml.display());
+                }
             }
-        );
-        println!(
-            "Fcitx5 Addon Library : {}",
-            addon_so
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "not found".to_string())
-        );
+        }
         println!(
             "IM Environment       : {}",
             if im_env_ok {
@@ -707,17 +594,6 @@ pub(crate) struct ConfidenceRuleJson {
 }
 
 #[derive(Serialize)]
-pub(crate) struct StagedEntryJson {
-    pub(crate) queue: &'static str,
-    pub(crate) key: String,
-    pub(crate) display: String,
-    pub(crate) count: u32,
-    pub(crate) threshold: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) canonical: Option<String>,
-}
-
-#[derive(Serialize)]
 struct StagedJson {
     rules_path: String,
     initialized: bool,
@@ -781,22 +657,6 @@ fn parse_prune_kinds(raw: &str) -> Result<PruneKinds, CliError> {
         ));
     }
     Ok(kinds)
-}
-
-pub(crate) fn format_age_ago(now_ms: u64, ts_ms: u64) -> String {
-    if ts_ms == 0 {
-        return "untracked".to_string();
-    }
-    let diff_s = now_ms.saturating_sub(ts_ms) / 1000;
-    if diff_s < 60 {
-        format!("{diff_s}s")
-    } else if diff_s < 3600 {
-        format!("{}m", diff_s / 60)
-    } else if diff_s < 86_400 {
-        format!("{}h", diff_s / 3600)
-    } else {
-        format!("{}d", diff_s / 86_400)
-    }
 }
 
 fn tier_sort_rank(tier: &str) -> u8 {
@@ -924,134 +784,6 @@ pub(crate) fn collect_rule_confidence(
     (counts, items)
 }
 
-pub(crate) fn collect_staged_entries(st: &smartkey_core::LearnerState) -> Vec<StagedEntryJson> {
-    let mut staged = Vec::new();
-    for (k, &count) in &st.staged_corrections {
-        if let Some(rest) = k.strip_prefix("case:") {
-            let display = rest
-                .split_once(':')
-                .map(|(l, w)| format!("[{l}] {w}"))
-                .unwrap_or_else(|| rest.to_string());
-            staged.push(StagedEntryJson {
-                queue: "case_fix",
-                key: k.clone(),
-                display,
-                count,
-                threshold: 2,
-                canonical: None,
-            });
-        } else {
-            let display = k
-                .split_once(':')
-                .map(|(l, pair)| format!("[{l}] {pair}"))
-                .unwrap_or_else(|| k.clone());
-            staged.push(StagedEntryJson {
-                queue: "fix",
-                key: k.clone(),
-                display,
-                count,
-                threshold: 2,
-                canonical: None,
-            });
-        }
-    }
-    for (k, &count) in &st.staged_context {
-        staged.push(StagedEntryJson {
-            queue: "context",
-            key: k.clone(),
-            display: format!("[en] {}", k.replace('|', " ")),
-            count,
-            threshold: 2,
-            canonical: None,
-        });
-    }
-    for (k, &count) in &st.untouched_unknowns {
-        if let Some(rest) = k.strip_prefix("case_upgrade:") {
-            let display = rest
-                .split_once(':')
-                .map(|(l, w)| format!("[{l}] {w}"))
-                .unwrap_or_else(|| rest.to_string());
-            staged.push(StagedEntryJson {
-                queue: "case_upgrade",
-                key: k.clone(),
-                display,
-                count,
-                threshold: 2,
-                canonical: None,
-            });
-        } else if let Some((l, w)) = k.split_once(':') {
-            // Skip bare diagnostic hit counters from `log_unfixed_unknown`; only show lang-prefixed staging queues.
-            let canon = st.staged_personal_canonical.get(k).cloned();
-            let display = match &canon {
-                Some(c) => format!("[{l}] {c}"),
-                None => format!("[{l}] {w}"),
-            };
-            staged.push(StagedEntryJson {
-                queue: "untouched_word",
-                key: k.clone(),
-                display,
-                count,
-                threshold: 3,
-                canonical: canon,
-            });
-        }
-    }
-    for (k, &count) in &st.staged_undo_keep {
-        if let Some(rest) = k.strip_prefix("demote:") {
-            let display = rest
-                .split_once(':')
-                .map(|(l, w)| format!("[{l}] {w}"))
-                .unwrap_or_else(|| rest.to_string());
-            staged.push(StagedEntryJson {
-                queue: "personal_demote",
-                key: k.clone(),
-                display,
-                count,
-                threshold: 2,
-                canonical: None,
-            });
-        } else {
-            let display = k
-                .split_once(':')
-                .map(|(l, pair)| format!("[{l}] {pair}"))
-                .unwrap_or_else(|| k.clone());
-            staged.push(StagedEntryJson {
-                queue: "undo_keep",
-                key: k.clone(),
-                display,
-                count,
-                threshold: 2,
-                canonical: None,
-            });
-        }
-    }
-    for (k, &count) in &st.staged_contraction_rejects {
-        let display = k
-            .split_once(':')
-            .map(|(l, pair)| format!("[{l}] {pair}"))
-            .unwrap_or_else(|| k.clone());
-        staged.push(StagedEntryJson {
-            queue: "contraction_reject",
-            key: k.clone(),
-            display,
-            count,
-            threshold: 2,
-            canonical: None,
-        });
-    }
-    for (k, &count) in &st.staged_telex_passthrough {
-        staged.push(StagedEntryJson {
-            queue: "telex_passthrough",
-            key: k.clone(),
-            display: format!("[vi] {k}"),
-            count,
-            threshold: 2,
-            canonical: None,
-        });
-    }
-    staged
-}
-
 fn print_confidence_line(item: &ConfidenceRuleJson, now_ms: u64) {
     let ref_ts = item.last_hit_epoch_ms.unwrap_or(item.created_epoch_ms);
     let age_label = if item.last_hit_epoch_ms.is_some() {
@@ -1087,9 +819,10 @@ fn print_rules_help() {
          smartkey rules add context <prev> <typed> <replacement> [--dir <path>]\n  \
          smartkey rules add snippet <trigger> <expansion> [--dir <path>]\n  \
          smartkey rules add word <word> [--lang en|vi] [--dir <path>]\n  \
+         smartkey rules add pin <word> [--dir <path>]\n  \
          smartkey rules add block <typed> <rejected> [--dir <path>]\n  \
          smartkey rules add passthrough <ascii_word> [--dir <path>]\n  \
-         smartkey rules remove <fix|context|snippet|word|block|passthrough> ... [--lang en|vi] [--dir <path>]\n\n\
+         smartkey rules remove <fix|context|snippet|word|pin|block|passthrough> ... [--lang en|vi] [--dir <path>]\n\n\
          Inspect, audit confidence, inspect pending staged queues, prune stale learned rules, or edit personal rules."
     );
 }
@@ -1716,7 +1449,7 @@ fn cmd_rules(args: &[String]) -> CliResult {
                 }
                 other => {
                     return Err(CliError::Usage(format!(
-                        "unknown rules add target {other:?} (expected fix, context, snippet, word, block, or passthrough)"
+                        "unknown rules add target {other:?} (expected fix, context, snippet, word, pin, block, or passthrough)"
                     )));
                 }
             };
@@ -1727,7 +1460,7 @@ fn cmd_rules(args: &[String]) -> CliResult {
         "remove" | "rm" | "del" | "delete" => {
             let Some(&kind) = pos.get(1) else {
                 return Err(CliError::Usage(
-                    "usage: smartkey rules remove <fix|context|snippet|word|block|passthrough> ..."
+                    "usage: smartkey rules remove <fix|context|snippet|word|pin|block|passthrough> ..."
                         .to_string(),
                 ));
             };
@@ -1845,7 +1578,7 @@ fn cmd_rules(args: &[String]) -> CliResult {
                 }
                 other => {
                     return Err(CliError::Usage(format!(
-                        "unknown rules remove target {other:?} (expected fix, context, snippet, word, block, or passthrough)"
+                        "unknown rules remove target {other:?} (expected fix, context, snippet, word, pin, block, or passthrough)"
                     )));
                 }
             };
@@ -3725,6 +3458,7 @@ fn cmd_dict(args: &[String]) -> CliResult {
 
             if as_json {
                 let packs = collect_dict_packs(&scoped_dirs, verbose);
+                #[allow(unused_mut)]
                 let mut bundled_fallbacks = Vec::new();
                 if packs.is_empty() {
                     #[cfg(feature = "bundled-en")]

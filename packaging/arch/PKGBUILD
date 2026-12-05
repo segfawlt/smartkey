@@ -1,54 +1,92 @@
 # Maintainer: segfawlt <segfawlt@users.noreply.github.com>
-pkgname=fcitx5-smartkey
+pkgbase=smartkey
+pkgname=('smartkey' 'fcitx5-smartkey' 'smartkey-dict-en' 'smartkey-dict-vi')
 pkgver=0.4.1
 pkgrel=1
-pkgdesc="Privacy-first on-device PC English autocorrect and backspace learner for Fcitx5 (includes smartkey & smartkeyctl)"
 arch=('x86_64' 'aarch64')
 url="https://github.com/segfawlt/smartkey"
 license=('GPL-3.0-or-later')
-depends=('fcitx5>=5.0.20' 'gcc-libs' 'glibc' 'curl')
-makedepends=('cargo' 'cmake')
+makedepends=('cargo' 'cmake' 'fcitx5>=5.0.20')
 options=('!debug' '!lto')
-source=("$pkgname-$pkgver.tar.gz")
+source=("$pkgbase-$pkgver.tar.gz")
 sha256sums=('SKIP')
 
 prepare() {
-    cd "$pkgname-$pkgver"
+    cd "$pkgbase-$pkgver"
     export PATH="$HOME/.cargo/bin:$PATH"
     export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-stable}
     cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
-    cd "$pkgname-$pkgver"
+    cd "$pkgbase-$pkgver"
     export PATH="$HOME/.cargo/bin:$PATH"
     export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-stable}
-    export CARGO_TARGET_DIR=target
-    cargo build --frozen --release -p smartkey-cli --bin smartkey
+    export CARGO_TARGET_DIR="$PWD/target"
+    cargo build --frozen --release --no-default-features -p smartkey-cli --bin smartkey
     cmake -B build -S adapters/fcitx5-smartkey \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX=/usr \
         -DFCITX_INSTALL_USE_FCITX_SYS_PATHS=ON \
-        -DSMARTKEY_CARGO_FLAGS="--frozen"
+        -DSMARTKEY_CARGO_FLAGS="--frozen --no-default-features"
     cmake --build build -j"$(nproc)"
 }
 
 check() {
-    cd "$pkgname-$pkgver"
+    cd "$pkgbase-$pkgver"
     export PATH="$HOME/.cargo/bin:$PATH"
     export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-stable}
-    export CARGO_TARGET_DIR=target
+    export CARGO_TARGET_DIR="$PWD/target"
     cargo test --frozen --workspace
     ctest --test-dir build --output-on-failure
 }
 
-package() {
-    cd "$pkgname-$pkgver"
-    DESTDIR="$pkgdir" cmake --install build
+package_smartkey() {
+    pkgdesc="Privacy-first on-device autocorrect CLI and TUI for SmartKey (includes smartkeyctl)"
+    depends=('smartkey-dict-en' 'gcc-libs' 'glibc' 'curl')
+    optdepends=(
+        'fcitx5-smartkey: Fcitx5 desktop input-method backend'
+        'ibus-smartkey: IBus/GNOME desktop input-method backend'
+        'smartkey-dict-vi: Vietnamese Telex rescue dictionary pack'
+        'smartkey-gui: optional desktop settings GUI'
+    )
+
+    cd "$pkgbase-$pkgver"
     install -Dm755 target/release/smartkey "$pkgdir/usr/bin/smartkey"
     ln -s smartkey "$pkgdir/usr/bin/smartkeyctl"
-    install -Dm644 crates/smartkey-core/assets/en_lexicon.skdict "$pkgdir/usr/share/smartkey/dicts/en.skdict"
-    install -Dm644 crates/smartkey-core/assets/vi_lexicon.skdict "$pkgdir/usr/share/smartkey/dicts/vi.skdict"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}
+
+package_fcitx5-smartkey() {
+    pkgdesc="Fcitx5 input-method module for SmartKey on-device autocorrect"
+    depends=('smartkey' 'fcitx5>=5.0.20' 'gcc-libs' 'glibc')
+    optdepends=(
+        'smartkey-dict-vi: Vietnamese Telex rescue dictionary pack'
+        'fcitx5-lotus: Vietnamese Telex input method bridge'
+    )
+
+    cd "$pkgbase-$pkgver"
+    DESTDIR="$pkgdir" cmake --install build
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
+
+package_smartkey-dict-en() {
+    pkgdesc="English (US/UK) dictionary pack for SmartKey"
+    arch=('any')
+    depends=()
+
+    cd "$pkgbase-$pkgver"
+    install -Dm644 crates/smartkey-core/assets/en_lexicon.skdict "$pkgdir/usr/share/smartkey/dicts/en.skdict"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
+
+package_smartkey-dict-vi() {
+    pkgdesc="Vietnamese Telex rescue dictionary pack for SmartKey"
+    arch=('any')
+    depends=()
+
+    cd "$pkgbase-$pkgver"
+    install -Dm644 crates/smartkey-core/assets/vi_lexicon.skdict "$pkgdir/usr/share/smartkey/dicts/vi.skdict"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

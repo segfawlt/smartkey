@@ -1,5 +1,8 @@
 # SmartKey for Windows
 
+> [!NOTE]
+> Windows TSF support is currently paused and is not included in official releases while Linux (`fcitx5`) support is finalized. Source code remains in-tree for development builds only.
+
 SmartKey for Windows ships the English autocorrect engine, embedded `en` and `vi` dictionaries, default `rules.toml`, and deterministic backspace learning as a Windows Text Services Framework (TSF) text service (`smartkey_tsf.dll`) paired with `smartkey.exe`.
 
 ## Install

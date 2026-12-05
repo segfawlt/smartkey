@@ -44,6 +44,7 @@ Exposing a configurable global toggle hotkey (`ToggleKey`) in `fcitx5-smartkey` 
 
 - Keep `addon_load_smoke.cpp` testing `addon->getConfig()`, `addon->setConfig(raw)`, and `readAsIni` round-tripping under `Configurable=True`.
 - Never place `notifications` under `[Addon/Dependencies]`, never call `reloadConfig()` from `save()` or key handlers, and verify `Key::checkKeyList` compatibility against Fcitx5 5.0 when touching key matching.
+- For multi-group `rules.toml`-backed settings sync and INI isolation, see [Fcitx5 Configuration::load Partial Flag, skipSave DBus Trap, and rules.toml Sync](./fcitx5-config-partial-load-and-rules-toml-sync.md).
 
 ## References
 

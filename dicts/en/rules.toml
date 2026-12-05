@@ -101,6 +101,21 @@ prev = "apart"
 next = "from"
 score = 245
 
+[[bigram_boosts]]
+prev = "of"
+next = "the"
+score = 250
+
+[[bigram_boosts]]
+prev = "in"
+next = "the"
+score = 250
+
+[[bigram_boosts]]
+prev = "and"
+next = "the"
+score = 250
+
 # Unconditional contractions (excludes valid homographs like its/were/lets/ill/id/well/hell/shed/wed)
 [[replacements]]
 typed = "im"

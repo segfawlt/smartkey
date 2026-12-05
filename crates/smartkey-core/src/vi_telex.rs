@@ -2030,6 +2030,83 @@ pub fn rescue_telex_typo_with_dict(
     None
 }
 
+/// Removes one visible character from `raw_keys` using interactive Vietnamese Telex composition
+/// semantics, preserving mark/tone keys on remaining vowels when deleting a trailing consonant
+/// (`vieetj` -> `vieej` (`việ`)).
+pub fn backspace_telex_keys(raw_keys: &str, opts: LotusOptions, dict: &[Box<str>]) -> String {
+    if raw_keys.is_empty() {
+        return String::new();
+    }
+    let mut eng = LotusSimEngine::with_options(opts, dict);
+    for ch in raw_keys.chars() {
+        let english_mode = eng.should_fallback_to_english(false);
+        eng.process_key(ch, english_mode);
+    }
+    let before_preedit = eng.preedit_string();
+    if before_preedit.is_empty() {
+        return String::new();
+    }
+
+    let mut target_preedit = before_preedit.clone();
+    target_preedit.pop();
+    if target_preedit.is_empty() {
+        return String::new();
+    }
+
+    if !has_any_vietnamese_rune(&before_preedit) {
+        let mut raw_popped = raw_keys.to_string();
+        raw_popped.pop();
+        if !raw_popped.is_empty()
+            && simulate_lotus_word_with_dict(&raw_popped, opts, dict).preedit_before_break
+                == target_preedit
+        {
+            return raw_popped;
+        }
+        if simulate_lotus_word_with_dict(&target_preedit, opts, dict).preedit_before_break
+            == target_preedit
+        {
+            return target_preedit;
+        }
+        return raw_popped;
+    }
+
+    let Some(last_app_id) = eng
+        .composition
+        .iter()
+        .rev()
+        .find(|t| t.rule.effect_type == EffectType::Appending && t.target.is_none() && t.rule.key != '\0')
+        .map(|t| t.id)
+    else {
+        let mut raw_popped = raw_keys.to_string();
+        raw_popped.pop();
+        return raw_popped;
+    };
+
+    let mut out = String::with_capacity(raw_keys.len());
+    for t in &eng.composition {
+        if t.id == last_app_id || t.rule.key == '\0' {
+            continue;
+        }
+        if let Some(tid) = t.target {
+            if find_root_target(&eng.composition, tid) == last_app_id {
+                continue;
+            }
+        }
+        if t.is_upper_case {
+            out.push(t.rule.key.to_ascii_uppercase());
+        } else {
+            out.push(t.rule.key);
+        }
+    }
+    out
+}
+
+/// Convenience wrapper for `backspace_telex_keys` using default Lotus options and dictionary.
+pub fn backspace_telex_word(raw_keys: &str) -> String {
+    let dict = resolve_default_vi_syllables();
+    backspace_telex_keys(raw_keys, LotusOptions::default(), &dict)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2288,5 +2365,68 @@ mod tests {
                 "{allowed:?} must NOT be treated as impossible standalone"
             );
         }
+    }
+
+    #[test]
+    fn test_interactive_backspace_telex_keys() {
+        let bs = |raw: &str| backspace_telex_word(raw);
+        let pre = |raw: &str| simulate_lotus_word(raw).preedit_before_break;
+
+        // Preserve mark/tone keys on vowels when backspacing final consonant:
+        let k1 = bs("vieetj");
+        assert_eq!(k1, "vieej");
+        assert_eq!(pre(&k1), "vịê");
+        assert_eq!(simulate_lotus_word(&(k1 + "c")).committed_at_break, "việc");
+
+        let k2 = bs("tieengs");
+        assert_eq!(k2, "tieens");
+        assert_eq!(pre(&k2), "tiến");
+        let k3 = bs(&k2);
+        assert_eq!(k3, "tiees");
+        assert_eq!(pre(&k3), "tíê");
+        let k4 = bs(&k3);
+        assert_eq!(k4, "tis");
+        assert_eq!(pre(&k4), "tí");
+        assert_eq!(bs(&k4), "t");
+
+        // Classic (non-modern) tone placement keeps tone on `ê`, so deleting `ê` leaves `"ti"`:
+        let classic_opts = LotusOptions {
+            modern_style: false,
+            ..LotusOptions::default()
+        };
+        let dict = resolve_default_vi_syllables();
+        let c1 = backspace_telex_keys("tieengs", classic_opts, &dict);
+        assert_eq!(c1, "tieens");
+        let c2 = backspace_telex_keys(&c1, classic_opts, &dict);
+        assert_eq!(c2, "tiees");
+        assert_eq!(
+            simulate_lotus_word_with_dict(&c2, classic_opts, &dict).preedit_before_break,
+            "tiế"
+        );
+        let c3 = backspace_telex_keys(&c2, classic_opts, &dict);
+        assert_eq!(c3, "ti");
+
+        // đ and 3x d undo:
+        assert_eq!(bs("dd"), "");
+        assert_eq!(bs("ddi"), "dd");
+        assert_eq!(pre("dd"), "đ");
+        assert_eq!(bs("ddd"), "d");
+
+        // Double/triple undo & English passthrough fallback states:
+        assert_eq!(bs("tieee"), "tie");
+        assert_eq!(bs("issue"), "issu");
+        assert_eq!(bs("iss"), "i");
+        assert_eq!(bs("offf"), "off");
+        assert_eq!(pre("off"), "of");
+
+        // Uppercase + multi-mark diphthong:
+        let v_bs = bs("Vieetj");
+        assert_eq!(v_bs, "Vieej");
+        assert_eq!(pre(&v_bs), "Vịê");
+        assert_eq!(simulate_lotus_word(&(v_bs + "t")).committed_at_break, "Việt");
+
+        let nu_bs = bs("nuwocs");
+        assert_eq!(nu_bs, "nuwos");
+        assert_eq!(simulate_lotus_word(&(nu_bs + "c")).committed_at_break, "nước");
     }
 }

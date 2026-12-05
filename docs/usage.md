@@ -7,28 +7,46 @@ This page collects the detailed usage reference that the [README](../README.md) 
 `smartkey` is the primary control binary (`smartkeyctl` is installed alongside it as a compatibility symlink):
 
 ```bash
+# Open the interactive terminal UI (Activity, Review, Dictionary, Settings)
+smartkey tui   # alias: smartkey ui
+
 # Query status, daemon health, IM environment, and personal brain stats
 smartkey status
 
 # Toggle SmartKey autocorrect on/off (ideal for WM keybindings)
 smartkey toggle
 
+# Reload rules.toml inside the running Fcitx5 daemon
+smartkey reload
+
 # Manage settings & diagnostics in ~/.config/smartkey/rules.toml
 smartkey config list
 smartkey config set aggressiveness conservative
 smartkey plugin toggle vi-lotus
 
-# Inspect or edit personal words, corrections, snippets, and blocklist pairs
+# Inspect, review, prune, or edit personal words, rules, snippets, and blocklists
 smartkey rules list
+smartkey rules list --suspect
+smartkey rules list --tier provisional
+smartkey rules staged
+smartkey rules prune --older-than 30d --zero-hits --dry-run
 smartkey rules add word FastAPI
+smartkey rules add pin Apple
 smartkey rules add fix teh the
 smartkey rules add snippet "addr;" "123 Main St"
+smartkey rules add passthrough aws
 
 # Query cumulative counters and durable day-partitioned JSONL event logs
 smartkey log
 smartkey log --today
 smartkey log --since 2h --grep discord
 smartkey log --yesterday --json
+
+# Toggle or inspect the verbose per-keystroke trace recorder
+smartkey trace status
+smartkey trace on
+smartkey trace tail -n 50
+smartkey trace off
 
 # Inspect how SmartKey scores and ranks candidates for a token
 smartkey explain "implementintion"
@@ -45,26 +63,33 @@ smartkey app remove my-custom-ide
 # Launch interactive terminal typing + live backspace-learning sandbox
 smartkey repl
 
-# Build or verify modular .skdict v3 packs (Tier A languages like es, fr)
-cargo run --release -p smartkey-cli --bin smartkey-dev -- build-pack es --fetch --verify
+# Manage modular .skdict v3 packs (or build Tier A packs like es, fr)
 smartkey dict list -v
+smartkey dict dir
+smartkey dict update en
 smartkey dict install es target/packs/es.skdict
+smartkey dict remove es
+cargo run --release -p smartkey-cli --bin smartkey-dev -- build-pack es --fetch --verify
 
 # Run full test suite & corpus evaluation (developer)
 cargo test --workspace
 cargo run --release -p smartkey-cli --bin smartkey-dev -- eval
 ```
 
+See the [TUI guide](./tui.md) for full details on interactive review, visual multi-select, confidence tiers, and live settings.
+
 Status panel widget: see [contrib/waybar/smartkey.jsonc](../contrib/waybar/smartkey.jsonc) (`smartkey status --json`).
 
 ## Desktop IM environment
 
-SmartKey runs inside Fcitx5. Install Fcitx5 from your distribution first (`sudo pacman -S fcitx5`, `sudo apt install fcitx5`, or `sudo dnf install fcitx5`), then make sure your desktop session routes input through it:
+SmartKey targets Fcitx5 on Linux desktop sessions (KDE Plasma, Hyprland, Sway, Niri, X11) and provides a Latin-only IBus engine (`adapters/ibus-smartkey`, `packaging/arch/PKGBUILD-ibus`) for GNOME Wayland/X11. Install Fcitx5 from your distribution first (`sudo pacman -S fcitx5`, `sudo apt install fcitx5`, or `sudo dnf install fcitx5`), then make sure your desktop session routes input through it:
 
-- **Wayland (Hyprland, Sway, KDE Plasma 6, GNOME Wayland):**
+- **Wayland (Hyprland, Sway, KDE Plasma 6):**
   - Launch `fcitx5 -d` via your compositor/DE virtual-keyboard or autostart config.
   - Set `XMODIFIERS=@im=fcitx` (and `QT_IM_MODULE=fcitx` if needed for XWayland/Qt5 apps).
   - **Leave `GTK_IM_MODULE` unset on Wayland** so GTK4/libadwaita apps use native Wayland `text-input-v3` (surrounding-text replacement) instead of legacy DBus key forwarding.
+- **GNOME Wayland:**
+  - GNOME Shell embeds IBus rather than exposing native Wayland input-method protocols to Fcitx5. Use the Latin-only `ibus-smartkey` adapter (`packaging/arch/PKGBUILD-ibus`) and select `English (SmartKey)` in GNOME Settings → Keyboard → Input Sources.
 - **X11:**
   - Set `GTK_IM_MODULE=fcitx`, `QT_IM_MODULE=fcitx`, and `XMODIFIERS=@im=fcitx` in `~/.xprofile` or `/etc/environment`.
 

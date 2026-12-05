@@ -1,30 +1,137 @@
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
 use super::app::App;
 use super::theme::{
-    display_setting, input_line, selected_style, split_lang_prefix, step, unit_hint, ACCENT, MUTED,
+    display_setting, format_number, input_line, selected_style, split_lang_prefix, step,
+    unit_hint, ACCENT, MUTED,
 };
-use super::types::{ChangeKind, Modal, RowAction, Screen, StoreOp, APP_CHOICES};
+use super::types::{ChangeKind, Control, Modal, RowAction, Screen, StoreOp, APP_CHOICES};
 
 impl App {
     pub(super) fn handle_modal_key(&mut self, key: KeyEvent) {
         let Some(modal) = self.modal.take() else {
             return;
         };
+        let max_scroll = self.rects.get().modal_max_scroll;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match modal {
-            Modal::Help | Modal::Info { .. } => {
-                if !matches!(
-                    key.code,
-                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?')
-                ) {
-                    self.modal = Some(modal);
+            Modal::Help { mut scroll } => match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => {}
+                KeyCode::Down | KeyCode::Char('j') => {
+                    scroll = scroll.saturating_add(1).min(max_scroll);
+                    self.modal = Some(Modal::Help { scroll });
                 }
-            }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    scroll = scroll.saturating_sub(1);
+                    self.modal = Some(Modal::Help { scroll });
+                }
+                KeyCode::PageDown | KeyCode::Char(' ') => {
+                    scroll = scroll.saturating_add(5).min(max_scroll);
+                    self.modal = Some(Modal::Help { scroll });
+                }
+                KeyCode::Char('d') if ctrl => {
+                    scroll = scroll.saturating_add(5).min(max_scroll);
+                    self.modal = Some(Modal::Help { scroll });
+                }
+                KeyCode::PageUp => {
+                    scroll = scroll.saturating_sub(5);
+                    self.modal = Some(Modal::Help { scroll });
+                }
+                KeyCode::Char('u') if ctrl => {
+                    scroll = scroll.saturating_sub(5);
+                    self.modal = Some(Modal::Help { scroll });
+                }
+                KeyCode::Home | KeyCode::Char('g') => {
+                    self.modal = Some(Modal::Help { scroll: 0 });
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    self.modal = Some(Modal::Help { scroll: max_scroll });
+                }
+                _ => {
+                    self.modal = Some(Modal::Help { scroll });
+                }
+            },
+            Modal::Info {
+                title,
+                lines,
+                mut scroll,
+            } => match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => {}
+                KeyCode::Down | KeyCode::Char('j') => {
+                    scroll = scroll.saturating_add(1).min(max_scroll);
+                    self.modal = Some(Modal::Info {
+                        title,
+                        lines,
+                        scroll,
+                    });
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    scroll = scroll.saturating_sub(1);
+                    self.modal = Some(Modal::Info {
+                        title,
+                        lines,
+                        scroll,
+                    });
+                }
+                KeyCode::PageDown | KeyCode::Char(' ') => {
+                    scroll = scroll.saturating_add(5).min(max_scroll);
+                    self.modal = Some(Modal::Info {
+                        title,
+                        lines,
+                        scroll,
+                    });
+                }
+                KeyCode::Char('d') if ctrl => {
+                    scroll = scroll.saturating_add(5).min(max_scroll);
+                    self.modal = Some(Modal::Info {
+                        title,
+                        lines,
+                        scroll,
+                    });
+                }
+                KeyCode::PageUp => {
+                    scroll = scroll.saturating_sub(5);
+                    self.modal = Some(Modal::Info {
+                        title,
+                        lines,
+                        scroll,
+                    });
+                }
+                KeyCode::Char('u') if ctrl => {
+                    scroll = scroll.saturating_sub(5);
+                    self.modal = Some(Modal::Info {
+                        title,
+                        lines,
+                        scroll,
+                    });
+                }
+                KeyCode::Home | KeyCode::Char('g') => {
+                    self.modal = Some(Modal::Info {
+                        title,
+                        lines,
+                        scroll: 0,
+                    });
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    self.modal = Some(Modal::Info {
+                        title,
+                        lines,
+                        scroll: max_scroll,
+                    });
+                }
+                _ => {
+                    self.modal = Some(Modal::Info {
+                        title,
+                        lines,
+                        scroll,
+                    });
+                }
+            },
             Modal::Actions {
                 title,
                 items,
@@ -100,52 +207,97 @@ impl App {
                 spec,
                 current,
                 mut input,
-            } => match key.code {
-                KeyCode::Esc => {}
-                KeyCode::Enter => {
-                    let value = input.trim().to_string();
-                    if value.is_empty() {
+                mut error,
+            } => {
+                let (min, max, decimals, unit) = match spec.control {
+                    Control::Number {
+                        min,
+                        max,
+                        decimals,
+                        unit,
+                        ..
+                    } => (min, max, decimals, unit),
+                    _ => (0.0, 0.0, 0, ""),
+                };
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Enter => {
+                        let raw = input.trim();
+                        let range_msg = format!(
+                            "Enter a value from {} to {}{}.",
+                            format_number(min, decimals),
+                            format_number(max, decimals),
+                            if unit.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" {unit}")
+                            }
+                        );
+                        let valid_value = if raw.is_empty() {
+                            None
+                        } else if decimals == 0 {
+                            raw.parse::<i64>()
+                                .ok()
+                                .filter(|&v| v >= min as i64 && v <= max as i64)
+                                .map(|v| v.to_string())
+                        } else {
+                            raw.parse::<f64>()
+                                .ok()
+                                .filter(|v| v.is_finite() && *v >= min && *v <= max)
+                                .map(|_| raw.to_string())
+                        };
+                        if let Some(value) = valid_value {
+                            let shown = display_setting(&spec, &value);
+                            self.mutate(
+                                ChangeKind::Changed,
+                                vec![StoreOp::SetSetting {
+                                    key: spec.key.to_string(),
+                                    value,
+                                }],
+                                format!("{}: {shown}", spec.label),
+                            );
+                        } else {
+                            self.modal = Some(Modal::EditNumber {
+                                spec,
+                                current,
+                                input,
+                                error: Some(range_msg),
+                            });
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        input.pop();
+                        error = None;
                         self.modal = Some(Modal::EditNumber {
                             spec,
                             current,
                             input,
+                            error,
                         });
-                    } else {
-                        let shown = display_setting(&spec, &value);
-                        self.mutate(
-                            ChangeKind::Changed,
-                            vec![StoreOp::SetSetting {
-                                key: spec.key.to_string(),
-                                value,
-                            }],
-                            format!("{}: {shown}", spec.label),
-                        );
+                    }
+                    KeyCode::Char(c)
+                        if c.is_ascii_digit()
+                            || (c == '.' && decimals > 0 && !input.contains('.')) =>
+                    {
+                        input.push(c);
+                        error = None;
+                        self.modal = Some(Modal::EditNumber {
+                            spec,
+                            current,
+                            input,
+                            error,
+                        });
+                    }
+                    _ => {
+                        self.modal = Some(Modal::EditNumber {
+                            spec,
+                            current,
+                            input,
+                            error,
+                        });
                     }
                 }
-                KeyCode::Backspace => {
-                    input.pop();
-                    self.modal = Some(Modal::EditNumber {
-                        spec,
-                        current,
-                        input,
-                    });
-                }
-                KeyCode::Char(c) if c.is_ascii_digit() || c == '.' => {
-                    input.push(c);
-                    self.modal = Some(Modal::EditNumber {
-                        spec,
-                        current,
-                        input,
-                    });
-                }
-                _ => {
-                    self.modal = Some(Modal::EditNumber {
-                        spec,
-                        current,
-                        input,
-                    })
-                }
-            },
+            }
             Modal::AppPicker { app, mut selected } => match key.code {
                 KeyCode::Esc => {}
                 KeyCode::Down | KeyCode::Char('j') => {
@@ -228,18 +380,39 @@ impl App {
         }
     }
 
-    pub(super) fn render_modal(&self, frame: &mut Frame, area: Rect, modal: &Modal) {
+    pub(super) fn render_modal(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        modal: &Modal,
+        rects: &mut super::types::LayoutRects,
+    ) {
+        let mut focus_line: Option<usize> = None;
+        let mut requested_scroll: Option<u16> = None;
         let (title, lines): (String, Vec<Line>) = match modal {
-            Modal::Help => ("Keys".to_string(), self.help_lines()),
-            Modal::Info { title, lines } => (
-                title.clone(),
-                lines.iter().map(|l| Line::from(l.clone())).collect(),
-            ),
+            Modal::Help { scroll } => {
+                requested_scroll = Some(*scroll);
+                ("Keys".to_string(), self.help_lines())
+            }
+            Modal::Info {
+                title,
+                lines,
+                scroll,
+            } => {
+                requested_scroll = Some(*scroll);
+                (
+                    title.clone(),
+                    lines.iter().map(|l| Line::from(l.clone())).collect(),
+                )
+            }
             Modal::Actions {
                 title,
                 items,
                 selected,
             } => {
+                if !items.is_empty() {
+                    focus_line = Some(*selected);
+                }
                 let mut out: Vec<Line> = Vec::new();
                 if items.is_empty() {
                     out.push(Line::from(Span::styled(
@@ -281,22 +454,40 @@ impl App {
                 spec,
                 current,
                 input,
-            } => (
-                spec.label.to_string(),
-                vec![
+                error,
+            } => {
+                let range_str = match spec.control {
+                    Control::Number {
+                        min,
+                        max,
+                        decimals,
+                        ..
+                    } => format!(
+                        "Enter {}–{}{}.",
+                        format_number(min, decimals),
+                        format_number(max, decimals),
+                        unit_hint(spec)
+                    ),
+                    _ => format!("Type a new value{}.", unit_hint(spec)),
+                };
+                let mut out = vec![
                     Line::from(Span::styled(
-                        format!(
-                            "Now {}. Type a new value{}.",
-                            display_setting(spec, current),
-                            unit_hint(spec)
-                        ),
+                        format!("Now {}. {range_str}", display_setting(spec, current)),
                         Style::default().fg(MUTED),
                     )),
                     Line::from(""),
                     input_line(input),
-                ],
-            ),
+                ];
+                if let Some(err) = error {
+                    out.push(Line::from(Span::styled(
+                        err.clone(),
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    )));
+                }
+                (spec.label.to_string(), out)
+            }
             Modal::AppPicker { app, selected } => {
+                focus_line = Some(2 + *selected);
                 let mut out = vec![Line::from(Span::styled(
                     format!("How should SmartKey treat {app}?"),
                     Style::default().fg(MUTED),
@@ -316,6 +507,7 @@ impl App {
                 ("App".to_string(), out)
             }
             Modal::Form(form) => {
+                focus_line = Some(form.focus);
                 let mut out = Vec::new();
                 for (i, f) in form.fields.iter().enumerate() {
                     let focused = i == form.focus;
@@ -342,27 +534,56 @@ impl App {
             ),
         };
 
-        let width = area.width.saturating_sub(4).clamp(20, 76);
-        let height = (lines.len() as u16 + 2)
-            .min(area.height.saturating_sub(2))
-            .max(3);
+        let h_margin = if area.width <= 30 { 0 } else { 4 };
+        let v_margin = if area.height <= 12 { 0 } else { 2 };
+        let min_w = 20u16.min(area.width);
+        let width = area.width.saturating_sub(h_margin).clamp(min_w, 76);
+        let inner_w = width.saturating_sub(2).max(1);
+        let visual_lines = super::theme::wrapped_line_count(&lines, inner_w);
+        let max_h = area.height.saturating_sub(v_margin).max(3.min(area.height));
+        let height = (visual_lines + 2).min(max_h).max(3.min(area.height));
+        let inner_h = height.saturating_sub(2);
+        let max_scroll = visual_lines.saturating_sub(inner_h);
+        rects.modal_max_scroll = max_scroll;
+
+        let scroll_y = if let Some(s) = requested_scroll {
+            s.min(max_scroll)
+        } else if let Some(fl) = focus_line {
+            let fl = fl as u16;
+            if inner_h > 0 && fl >= inner_h {
+                (fl + 1).saturating_sub(inner_h).min(max_scroll)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
         let popup = Rect::new(
             area.x + (area.width.saturating_sub(width)) / 2,
             area.y + (area.height.saturating_sub(height)) / 2,
             width,
             height,
         );
+        let mut block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(ACCENT))
+            .title(Span::styled(
+                format!(" {title} "),
+                Style::default().add_modifier(Modifier::BOLD),
+            ));
+        if requested_scroll.is_some() && max_scroll > 0 {
+            block = block.title_bottom(Line::from(Span::styled(
+                format!(" ↑↓ scroll ({}/{}) ", scroll_y + 1, max_scroll + 1),
+                Style::default().fg(MUTED),
+            )));
+        }
         frame.render_widget(Clear, popup);
         frame.render_widget(
-            Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(ACCENT))
-                    .title(Span::styled(
-                        format!(" {title} "),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    )),
-            ),
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .scroll((scroll_y, 0))
+                .block(block),
             popup,
         );
     }

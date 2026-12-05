@@ -23,11 +23,17 @@ set(SMARTKEY_CARGO_FLAGS "--locked" CACHE STRING "Extra flags passed to cargo bu
 set(SMARTKEY_CARGO_TARGET "" CACHE STRING "Optional Rust target triple for cross-compilation")
 separate_arguments(SMARTKEY_CARGO_ARGS NATIVE_COMMAND "${SMARTKEY_CARGO_FLAGS}")
 
+if(DEFINED ENV{CARGO_TARGET_DIR} AND NOT "$ENV{CARGO_TARGET_DIR}" STREQUAL "")
+    set(SMARTKEY_CARGO_TARGET_DIR "$ENV{CARGO_TARGET_DIR}")
+else()
+    set(SMARTKEY_CARGO_TARGET_DIR "${SMARTKEY_ROOT}/target")
+endif()
+
 if(SMARTKEY_CARGO_TARGET)
-    set(SMARTKEY_FFI_LIB "${SMARTKEY_ROOT}/target/${SMARTKEY_CARGO_TARGET}/release/libsmartkey_ffi.a")
+    set(SMARTKEY_FFI_LIB "${SMARTKEY_CARGO_TARGET_DIR}/${SMARTKEY_CARGO_TARGET}/release/libsmartkey_ffi.a")
     set(SMARTKEY_CARGO_TARGET_ARGS --target "${SMARTKEY_CARGO_TARGET}")
 else()
-    set(SMARTKEY_FFI_LIB "${SMARTKEY_ROOT}/target/release/libsmartkey_ffi.a")
+    set(SMARTKEY_FFI_LIB "${SMARTKEY_CARGO_TARGET_DIR}/release/libsmartkey_ffi.a")
     set(SMARTKEY_CARGO_TARGET_ARGS "")
 endif()
 

@@ -1,20 +1,20 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 use smartkey_core::event_log::current_epoch_ms;
 use smartkey_core::{
-    normalize_program_id, ConfidenceTier, DiagnosticEvent, EvalContext, EvalOutcome, EventLog,
-    LangId, LatinScorer, Preset, RuleStore, SmartKeyEngine,
+    normalize_program_id, ConfidenceTier, DiagnosticEvent, EventLog, LangId, Preset, RuleStore,
 };
 
 use crate::{
-    collect_staged_entries, detect_fcitx5_module_so, detect_fcitx5_running, format_age_ago,
-    inspect_im_environment, load_rule_store_mut, load_rule_store_readonly,
+    collect_staged_entries, detect_fcitx5_module_so, detect_fcitx5_running, detect_ibus_running,
+    format_age_ago, inspect_im_environment, load_rule_store_mut, load_rule_store_readonly,
 };
 
 use super::ops::{
@@ -28,8 +28,10 @@ use super::types::{
     ReviewItem, ReviewSection, ReviewTab, RowAction, RuleEntry, RuleKind, Screen, SettingsRow,
     StoreOp, Toast, ACTIVITY_MAX_ROWS, ACTIVITY_WINDOW_MS, APP_CHOICES, CORRECTION_SPECS,
     DETAIL_MIN_WIDTH, DIAGNOSTIC_SPECS, GRID_PCT_MAX, GRID_PCT_MIN, INSPECT_PCT_MAX,
-    INSPECT_PCT_MIN, MAX_ALMOST, MAX_HISTORY, MAX_SEEN_APPS, SIDEBAR_MIN_TOTAL, SIDEBAR_WIDTH_MAX,
-    SIDEBAR_WIDTH_MIN, SPLIT_PCT_MAX, SPLIT_PCT_MIN, UNDO_SPECS, UNLISTED_SPEC, VIETNAMESE_SPECS,
+    INSPECT_PCT_MIN, MAX_ALMOST, MAX_HISTORY, MAX_SEEN_APPS, MIN_TERM_HEIGHT, MIN_TERM_WIDTH,
+    SIDEBAR_MIN_HEIGHT, SIDEBAR_MIN_TOTAL, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN, SPLIT_PCT_MAX,
+    SPLIT_PCT_MIN, TOAST_ERROR_TTL, TOAST_STATUS_TTL, UNDO_SPECS, UNLISTED_SPEC,
+    VIETNAMESE_SPECS,
 };
 
 pub(crate) struct App {
@@ -50,6 +52,7 @@ pub(crate) struct App {
     pub(super) layout: LayoutState,
     pub(super) dragging: Option<DragTarget>,
     pub(super) rects: Cell<LayoutRects>,
+    pub(super) undersized: Cell<bool>,
 
     pub(super) parse_locked: bool,
     pub(super) parse_error: Option<String>,
@@ -58,6 +61,7 @@ pub(crate) struct App {
     pub(super) vi_lotus: bool,
     pub(super) lotus_installed: bool,
     pub(super) fcitx5_running: bool,
+    pub(super) ibus_running: bool,
     pub(super) last_refresh_ms: u64,
     pub(super) mode_summary: String,
     pub(super) undo_summary: String,
@@ -118,6 +122,7 @@ impl App {
             layout: LayoutState::default(),
             dragging: None,
             rects: Cell::new(LayoutRects::default()),
+            undersized: Cell::new(false),
             parse_locked: false,
             parse_error: None,
             env_warnings: inspect_im_environment().1,
@@ -125,6 +130,7 @@ impl App {
             vi_lotus: false,
             lotus_installed: false,
             fcitx5_running: false,
+            ibus_running: false,
             last_refresh_ms: current_epoch_ms(),
             mode_summary: String::new(),
             undo_summary: String::new(),
@@ -165,7 +171,15 @@ impl App {
     }
 
     pub(super) fn is_idle(&self) -> bool {
-        self.modal.is_none() && !self.filter_editing && self.dragging.is_none()
+        self.modal.is_none()
+            && !self.filter_editing
+            && self.dragging.is_none()
+            && self.visual_anchor.is_none()
+    }
+
+    pub(crate) fn set_terminal_size(&self, w: u16, h: u16) {
+        self.undersized
+            .set(w < MIN_TERM_WIDTH || h < MIN_TERM_HEIGHT);
     }
 
     pub(crate) fn refresh(&mut self) {
@@ -184,6 +198,7 @@ impl App {
         self.vi_lotus = c.vi_lotus_enabled;
         self.lotus_installed = detect_fcitx5_module_so("liblotus.so").is_some();
         self.fcitx5_running = detect_fcitx5_running();
+        self.ibus_running = detect_ibus_running();
 
         let now = current_epoch_ms();
         self.last_refresh_ms = now;
@@ -222,6 +237,11 @@ impl App {
         store: &RuleStore,
         now: u64,
     ) {
+        let list_anchor = snapshot_activity_anchor(&self.activity, &self.activity_view, self.activity_idx);
+        let split_anchors: [Option<(ActivityIdentity, usize)>; 4] = std::array::from_fn(|p| {
+            snapshot_activity_anchor(&self.activity, &self.split_views[p], self.split_idx[p])
+        });
+
         let day_start = now.saturating_sub(86_400_000);
         self.day_fixes = 0;
         self.day_undone = 0;
@@ -278,6 +298,16 @@ impl App {
         }
         self.activity = rows;
         self.rebuild_activity_view();
+        if let Some(pos) = find_activity_anchor(&self.activity, &self.activity_view, list_anchor.as_ref()) {
+            self.activity_idx = pos;
+        }
+        for p in 0..4 {
+            if let Some(pos) =
+                find_activity_anchor(&self.activity, &self.split_views[p], split_anchors[p].as_ref())
+            {
+                self.split_idx[p] = pos;
+            }
+        }
     }
 
     pub(super) fn rebuild_activity_view(&mut self) {
@@ -322,6 +352,7 @@ impl App {
         store: &RuleStore,
         records: &[smartkey_core::LoggedDiagnosticRecord],
     ) {
+        let selected_id = self.review.get(self.review_idx).map(|i| i.id.clone());
         let mut items = Vec::new();
         let mut learned: Vec<&RuleEntry> = rules
             .iter()
@@ -453,11 +484,21 @@ impl App {
         let ids: BTreeSet<String> = items.iter().map(|i| i.id.clone()).collect();
         self.review_marked.retain(|id| ids.contains(id));
         self.review = items;
+        if let Some(id) = selected_id {
+            if let Some(pos) = self.review.iter().position(|i| i.id == id) {
+                self.review_idx = pos;
+            }
+        }
         clamp(&mut self.review_idx, self.review.len());
         clamp(&mut self.changes_idx, self.history.len());
     }
 
     fn build_dictionary(&mut self, rules: &[RuleEntry]) {
+        let selected_key = self
+            .dict_view
+            .get(self.dict_idx)
+            .and_then(|&i| self.dict.get(i))
+            .map(|r| (r.section, r.label.clone(), r.cols.clone()));
         let mut rows = Vec::new();
         let now = current_epoch_ms();
         for r in rules {
@@ -534,6 +575,14 @@ impl App {
         self.dict_counts = counts;
         self.dict = rows;
         self.rebuild_dict_view();
+        if let Some((sec, label, cols)) = selected_key {
+            if let Some(pos) = self.dict_view.iter().position(|&i| {
+                let r = &self.dict[i];
+                r.section == sec && r.label == label && r.cols == cols
+            }) {
+                self.dict_idx = pos;
+            }
+        }
     }
 
     pub(super) fn rebuild_dict_view(&mut self) {
@@ -554,6 +603,11 @@ impl App {
         store: &RuleStore,
         records: &[smartkey_core::LoggedDiagnosticRecord],
     ) {
+        let selected_key = self.settings_rows.get(self.settings_idx).and_then(|r| match r {
+            SettingsRow::Setting(spec) => Some((false, spec.key.to_string())),
+            SettingsRow::App { app, .. } => Some((true, app.clone())),
+            SettingsRow::Header(_) => None,
+        });
         self.settings_values = store
             .list_settings()
             .into_iter()
@@ -606,6 +660,15 @@ impl App {
         rows.push(SettingsRow::Header("Logs and diagnostics"));
         rows.extend(DIAGNOSTIC_SPECS.iter().copied().map(SettingsRow::Setting));
         self.settings_rows = rows;
+        if let Some((is_app, key)) = selected_key {
+            if let Some(pos) = self.settings_rows.iter().position(|r| match r {
+                SettingsRow::Setting(spec) if !is_app => spec.key == key,
+                SettingsRow::App { app, .. } if is_app => app == &key,
+                _ => false,
+            }) {
+                self.settings_idx = pos;
+            }
+        }
         clamp(&mut self.settings_idx, self.settings_rows.len());
         if matches!(
             self.settings_rows.get(self.settings_idx),
@@ -621,6 +684,7 @@ impl App {
         self.toast = Some(Toast {
             text: text.into(),
             error: false,
+            expires_at: Instant::now() + TOAST_STATUS_TTL,
         });
     }
 
@@ -628,7 +692,18 @@ impl App {
         self.toast = Some(Toast {
             text: text.into(),
             error: true,
+            expires_at: Instant::now() + TOAST_ERROR_TTL,
         });
+    }
+
+    pub(crate) fn expire_toast(&mut self) {
+        self.expire_toast_at(Instant::now());
+    }
+
+    pub(super) fn expire_toast_at(&mut self, now: Instant) {
+        if self.toast.as_ref().is_some_and(|t| now >= t.expires_at) {
+            self.toast = None;
+        }
     }
 
     // -- mutations & history ---------------------------------------------------
@@ -672,7 +747,9 @@ impl App {
             return;
         }
         let result = self.apply_ops(&ops);
-        let signaled = (self.notify_reload)();
+        let changed = matches!(result, Ok(ref inv) if !inv.is_empty())
+            || matches!(result, Err((_, ref p)) if !p.is_empty());
+        let signaled = if changed { (self.notify_reload)() } else { true };
         self.refresh();
         let suffix = if signaled {
             ""
@@ -687,7 +764,7 @@ impl App {
                     self.redo_stack.clear();
                     self.set_status(format!("{msg}{suffix} · u undo"));
                 } else {
-                    self.set_status(format!("{msg}{suffix}"));
+                    self.set_status(format!("Already set: {msg}"));
                 }
             }
             Err((err, partial)) => {
@@ -790,6 +867,10 @@ impl App {
         let entry = self.history[hist_idx].clone();
         let id = entry.id;
         if !entry.reverted {
+            if self.is_change_superseded(hist_idx) {
+                self.set_status("Superseded by a newer change — revert the newer one first");
+                return;
+            }
             if entry.inverse_ops.is_empty() {
                 self.set_error("This change cannot be undone");
                 return;
@@ -830,8 +911,36 @@ impl App {
         }
     }
 
+    pub(super) fn is_change_superseded(&self, hist_idx: usize) -> bool {
+        let Some(entry) = self.history.get(hist_idx) else {
+            return false;
+        };
+        if entry.reverted || entry.forward_ops.is_empty() {
+            return false;
+        }
+        let mut keys = Vec::new();
+        for op in &entry.forward_ops {
+            op_target_keys(op, &mut keys);
+        }
+        if keys.is_empty() {
+            return false;
+        }
+        self.history[hist_idx + 1..].iter().any(|later| {
+            if later.reverted {
+                return false;
+            }
+            let mut later_keys = Vec::new();
+            for op in &later.forward_ops {
+                op_target_keys(op, &mut later_keys);
+            }
+            later_keys.iter().any(|k| keys.contains(k))
+        })
+    }
+
     pub(super) fn active_change_count(&self) -> usize {
-        self.history.iter().filter(|e| !e.reverted).count()
+        (0..self.history.len())
+            .filter(|&i| !self.history[i].reverted && !self.is_change_superseded(i))
+            .count()
     }
 
     pub(super) fn switch_screen(&mut self, screen: Screen) {
@@ -839,6 +948,9 @@ impl App {
             self.screen = screen;
             self.visual_anchor = None;
             self.pending_g = false;
+            if self.toast.as_ref().is_some_and(|t| !t.error) {
+                self.toast = None;
+            }
         }
         self.focus_sidebar = false;
     }
@@ -849,6 +961,9 @@ impl App {
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> bool {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return true;
+        }
+        if self.undersized.get() {
+            return key.code == KeyCode::Char('q');
         }
         if self.modal.is_some() {
             self.pending_g = false;
@@ -924,7 +1039,7 @@ impl App {
                 return false;
             }
             KeyCode::Char('?') => {
-                self.modal = Some(Modal::Help);
+                self.modal = Some(Modal::Help { scroll: 0 });
                 return false;
             }
             KeyCode::Char('r') => {
@@ -1021,14 +1136,14 @@ impl App {
     }
 
     fn adjust_vertical(&mut self, delta: i16) {
-        if !self.focus_sidebar
-            && self.screen == Screen::Activity
-            && self.activity_layout == ActivityLayout::Split
-        {
+        if self.focus_sidebar {
+            return;
+        }
+        if self.screen == Screen::Activity && self.activity_layout == ActivityLayout::Split {
             let next = (self.layout.activity_grid_v_pct as i16 + delta)
                 .clamp(GRID_PCT_MIN as i16, GRID_PCT_MAX as i16);
             self.layout.activity_grid_v_pct = next as u16;
-        } else {
+        } else if self.screen == Screen::Review && self.review_tab == ReviewTab::Queue {
             let next = (self.layout.review_inspect_pct as i16 + delta)
                 .clamp(INSPECT_PCT_MIN as i16, INSPECT_PCT_MAX as i16);
             self.layout.review_inspect_pct = next as u16;
@@ -1182,8 +1297,14 @@ impl App {
                     ActivityLayout::Split => ActivityLayout::List,
                 };
                 self.set_status(match self.activity_layout {
-                    ActivityLayout::Split => "Activity: 2×2 split (h/l J/K panes, m list)",
-                    ActivityLayout::List => "Activity: list view",
+                    ActivityLayout::Split if self.activity_filter != ActivityFilter::All => {
+                        format!(
+                            "Activity: 2×2 split (all categories; '{}' filter kept for list)",
+                            self.activity_filter.label()
+                        )
+                    }
+                    ActivityLayout::Split => "Activity: 2×2 split (h/l J/K panes, m list)".to_string(),
+                    ActivityLayout::List => "Activity: list view".to_string(),
                 });
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l')
@@ -1212,8 +1333,8 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => self.move_active(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_active(-1),
             KeyCode::Char('G') => self.jump_edge(true),
-            KeyCode::PageDown => self.move_active(10),
-            KeyCode::PageUp => self.move_active(-10),
+            KeyCode::PageDown => self.move_active(20),
+            KeyCode::PageUp => self.move_active(-20),
             KeyCode::Char('/') => self.filter_editing = true,
             KeyCode::Esc if !self.activity_search.is_empty() => {
                 self.activity_search.clear();
@@ -1246,10 +1367,18 @@ impl App {
             KeyCode::Char('x') => {
                 let input = self
                     .selected_activity()
-                    .and_then(|r| explain_target(&r.event))
-                    .map(|(prev, tok)| match prev {
-                        Some(p) => format!("{p} {tok}"),
-                        None => tok,
+                    .and_then(|r| {
+                        let (prev, tok) = explain_target(&r.event)?;
+                        let body = match prev {
+                            Some(p) => format!("{p} {tok}"),
+                            None => tok,
+                        };
+                        let prefix = if !r.lang.is_empty() && r.lang != "-" && r.lang != "en" {
+                            format!("{}:", r.lang)
+                        } else {
+                            String::new()
+                        };
+                        Some(format!("{prefix}{body}"))
                     })
                     .unwrap_or_default();
                 self.modal = Some(Modal::ExplainInput { input });
@@ -1300,8 +1429,8 @@ impl App {
                     step(&mut self.changes_idx, -1, self.history.len())
                 }
                 KeyCode::Char('G') => self.jump_edge(true),
-                KeyCode::PageDown => step(&mut self.changes_idx, 10, self.history.len()),
-                KeyCode::PageUp => step(&mut self.changes_idx, -10, self.history.len()),
+                KeyCode::PageDown => step(&mut self.changes_idx, 20, self.history.len()),
+                KeyCode::PageUp => step(&mut self.changes_idx, -20, self.history.len()),
                 KeyCode::Char('u') | KeyCode::Enter => self.toggle_selected_change(),
                 _ => {}
             }
@@ -1312,8 +1441,8 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => step(&mut self.review_idx, 1, self.review.len()),
             KeyCode::Up | KeyCode::Char('k') => step(&mut self.review_idx, -1, self.review.len()),
             KeyCode::Char('G') => self.jump_edge(true),
-            KeyCode::PageDown => step(&mut self.review_idx, 10, self.review.len()),
-            KeyCode::PageUp => step(&mut self.review_idx, -10, self.review.len()),
+            KeyCode::PageDown => step(&mut self.review_idx, 20, self.review.len()),
+            KeyCode::PageUp => step(&mut self.review_idx, -20, self.review.len()),
             KeyCode::Char('{') => self.jump_review_section(-1),
             KeyCode::Char('}') => self.jump_review_section(1),
             KeyCode::Char('v') | KeyCode::Char('V') => {
@@ -1325,16 +1454,31 @@ impl App {
             }
             KeyCode::Char(' ') => {
                 if let Some(anchor) = self.visual_anchor.take() {
-                    let indices = range_indices(Some(anchor), self.review_idx);
-                    let mut n = 0usize;
-                    for i in indices {
-                        if let Some(item) = self.review.get(i) {
-                            if self.review_marked.insert(item.id.clone()) {
+                    let ids: Vec<String> = range_indices(Some(anchor), self.review_idx)
+                        .into_iter()
+                        .filter_map(|i| self.review.get(i).map(|item| item.id.clone()))
+                        .collect();
+                    if !ids.is_empty() && ids.iter().all(|id| self.review_marked.contains(id)) {
+                        for id in &ids {
+                            self.review_marked.remove(id);
+                        }
+                        self.set_status(format!("Unmarked {} item(s)", ids.len()));
+                    } else {
+                        let mut n = 0usize;
+                        for id in &ids {
+                            if self.review_marked.insert(id.clone()) {
                                 n += 1;
                             }
                         }
+                        if n == ids.len() {
+                            self.set_status(format!("Marked {n} item(s)"));
+                        } else {
+                            self.set_status(format!(
+                                "Marked {n} more ({} in range)",
+                                ids.len()
+                            ));
+                        }
                     }
-                    self.set_status(format!("Marked {n} item(s)"));
                 } else if let Some(item) = self.review.get(self.review_idx) {
                     let id = item.id.clone();
                     if !self.review_marked.remove(&id) {
@@ -1477,8 +1621,8 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => step(&mut self.dict_idx, 1, self.dict_view.len()),
             KeyCode::Up | KeyCode::Char('k') => step(&mut self.dict_idx, -1, self.dict_view.len()),
             KeyCode::Char('G') => self.jump_edge(true),
-            KeyCode::PageDown => step(&mut self.dict_idx, 10, self.dict_view.len()),
-            KeyCode::PageUp => step(&mut self.dict_idx, -10, self.dict_view.len()),
+            KeyCode::PageDown => step(&mut self.dict_idx, 20, self.dict_view.len()),
+            KeyCode::PageUp => step(&mut self.dict_idx, -20, self.dict_view.len()),
             KeyCode::Char('v') | KeyCode::Char('V') => {
                 if self.visual_anchor.is_some() {
                     self.visual_anchor = None;
@@ -1614,8 +1758,8 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => self.move_settings(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_settings(-1),
             KeyCode::Char('G') => self.jump_edge(true),
-            KeyCode::PageDown => self.move_settings(10),
-            KeyCode::PageUp => self.move_settings(-10),
+            KeyCode::PageDown => self.move_settings(20),
+            KeyCode::PageUp => self.move_settings(-20),
             KeyCode::Char('{') => self.jump_settings_section(-1),
             KeyCode::Char('}') => self.jump_settings_section(1),
             KeyCode::Right | KeyCode::Char('l') => self.change_setting(1),
@@ -1633,6 +1777,7 @@ impl App {
                                 spec,
                                 current,
                                 input: String::new(),
+                                error: None,
                             });
                         }
                         _ => self.change_setting(1),
@@ -1723,6 +1868,7 @@ impl App {
                         }
                     ),
                     lines,
+                    scroll: 0,
                 });
             }
             RowAction::PickApp { app } => {
@@ -1741,62 +1887,31 @@ impl App {
     }
 
     pub(super) fn explain(&self, lang: &LangId, prev: Option<&str>, token: &str) -> Vec<String> {
-        let (mut store, _) = match load_rule_store_readonly(&self.config_dir, Preset::Balanced) {
-            Ok(pair) => pair,
-            Err(err) => return vec![format!("Could not load settings: {}", cli_error_text(&err))],
-        };
-        store.set_active_lang(lang.clone());
-        let engine = SmartKeyEngine::new_auto(store);
-        let ctx = EvalContext {
-            prev_word: prev,
-            ..EvalContext::default()
-        };
-        let exp = engine.explain_token(token, &ctx);
-        let aggr = engine.store().scorer_config().aggressiveness;
-        let (min_score, min_margin) = LatinScorer::thresholds(aggr);
-
-        let mut lines = Vec::new();
-        match &exp.outcome {
-            EvalOutcome::Autocorrect {
-                replacement,
-                kind,
-                score,
-                margin,
-            } => {
-                lines.push(format!("SmartKey changes “{token}” → “{replacement}”."));
-                lines.push(format!(
-                    "Reason: {} · score {score:.2} (needs {min_score:.2}) · lead {margin:.2} (needs {min_margin:.2})",
-                    super::theme::kind_label(*kind)
-                ));
-            }
-            EvalOutcome::Unchanged { reason, .. } => {
-                lines.push(format!("SmartKey leaves “{token}” as typed."));
-                lines.push(format!(
-                    "Reason: {} · a fix needs score {min_score:.2} and lead {min_margin:.2}",
-                    super::theme::kind_label(*reason)
-                ));
-            }
-        }
-        if !exp.top_candidates.is_empty() {
-            lines.push(String::new());
-            lines.push("Best guesses:".to_string());
-            for c in exp.top_candidates.iter().take(5) {
-                lines.push(format!(
-                    "  {:<18} score {:.2}  edits {:.1}  {}",
-                    c.replacement,
-                    c.score,
-                    c.edit_cost,
-                    super::theme::kind_label(c.kind)
-                ));
-            }
-        }
-        lines
+        smartkey_ui::backend::explain_token_lines(&self.config_dir, lang, prev, token)
     }
 
     // -- mouse -----------------------------------------------------------------
 
     pub(super) fn handle_mouse(&mut self, ev: MouseEvent) {
-        if self.modal.is_some() || self.filter_editing {
+        if self.undersized.get() {
+            self.dragging = None;
+            return;
+        }
+        if let Some(modal) = &mut self.modal {
+            let r = self.rects.get();
+            match modal {
+                Modal::Help { scroll } | Modal::Info { scroll, .. } => match ev.kind {
+                    MouseEventKind::ScrollUp => *scroll = scroll.saturating_sub(3),
+                    MouseEventKind::ScrollDown => {
+                        *scroll = scroll.saturating_add(3).min(r.modal_max_scroll);
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+            return;
+        }
+        if self.filter_editing {
             return;
         }
         let r = self.rects.get();
@@ -1857,37 +1972,33 @@ impl App {
                     }
                     return;
                 }
-                if point_in(ev.column, ev.row, r.header_strip) {
-                    let rel = (ev.column - r.header_strip.x) as usize;
-                    let idx = if rel > 10 {
-                        ((rel - 10) / 10).min(3)
-                    } else {
-                        0
-                    };
-                    self.switch_screen(Screen::from_index(idx));
-                    return;
+                for (idx, rect) in r.header_tabs.iter().enumerate() {
+                    if point_in(ev.column, ev.row, *rect) {
+                        self.switch_screen(Screen::from_index(idx));
+                        return;
+                    }
                 }
-                if point_in(ev.column, ev.row, r.review_title) {
-                    let mid = r.review_title.x + 18;
-                    let next = if ev.column < mid {
-                        ReviewTab::Queue
-                    } else {
-                        ReviewTab::Changes
-                    };
-                    self.review_tab = next;
-                    self.visual_anchor = None;
-                    self.focus_sidebar = false;
-                    return;
+                for (idx, rect) in r.review_tabs.iter().enumerate() {
+                    if point_in(ev.column, ev.row, *rect) {
+                        self.review_tab = if idx == 0 {
+                            ReviewTab::Queue
+                        } else {
+                            ReviewTab::Changes
+                        };
+                        self.visual_anchor = None;
+                        self.focus_sidebar = false;
+                        return;
+                    }
                 }
-                if point_in(ev.column, ev.row, r.dict_title) {
-                    let rel = ev.column.saturating_sub(r.dict_title.x);
-                    let approx = (rel / 14).min(4) as usize;
-                    self.dict_section = DictSection::ALL[approx];
-                    self.dict_idx = 0;
-                    self.visual_anchor = None;
-                    self.focus_sidebar = false;
-                    self.rebuild_dict_view();
-                    return;
+                for (idx, rect) in r.dict_tabs.iter().enumerate() {
+                    if point_in(ev.column, ev.row, *rect) {
+                        self.dict_section = DictSection::ALL[idx];
+                        self.dict_idx = 0;
+                        self.visual_anchor = None;
+                        self.focus_sidebar = false;
+                        self.rebuild_dict_view();
+                        return;
+                    }
                 }
                 if self.screen == Screen::Activity && self.activity_layout == ActivityLayout::Split
                 {
@@ -2029,26 +2140,31 @@ impl App {
 
     pub(crate) fn render(&self, frame: &mut Frame) {
         let area = frame.area();
-        if area.width < 24 || area.height < 8 {
+        self.set_terminal_size(area.width, area.height);
+        if self.undersized.get() {
             self.rects.set(LayoutRects::default());
             frame.render_widget(
                 Paragraph::new("Window too small for SmartKey. Make it bigger or press q.")
-                    .wrap(ratatui::widgets::Wrap { trim: true }),
+                    .wrap(Wrap { trim: true }),
                 area,
             );
             return;
         }
 
         let mut rects = LayoutRects::default();
-        let banners = self.banner_lines();
-        let compact = area.width < SIDEBAR_MIN_TOTAL || self.layout.zoomed;
+        let banners = self.banner_lines(area.width);
+        let banner_rows = self.banner_height(&banners, area.width, area.height);
+        let body_avail = area.height.saturating_sub(2 + banner_rows);
+        let compact = area.width < SIDEBAR_MIN_TOTAL
+            || body_avail < SIDEBAR_MIN_HEIGHT
+            || self.layout.zoomed;
         let mut cons = Vec::new();
         if compact {
             cons.push(Constraint::Length(1));
         }
         cons.push(Constraint::Min(3));
-        if !banners.is_empty() {
-            cons.push(Constraint::Length(banners.len() as u16));
+        if banner_rows > 0 {
+            cons.push(Constraint::Length(banner_rows));
         }
         cons.extend([Constraint::Length(1), Constraint::Length(1)]);
         let chunks = Layout::default()
@@ -2058,8 +2174,7 @@ impl App {
 
         let mut i = 0;
         if compact {
-            rects.header_strip = chunks[0];
-            self.render_header(frame, chunks[0]);
+            self.render_header(frame, chunks[0], &mut rects);
             i = 1;
         }
         let body = chunks[i];
@@ -2088,17 +2203,20 @@ impl App {
             Screen::Dictionary => self.render_dictionary(frame, main, &mut rects),
             Screen::Settings => self.render_settings(frame, main, &mut rects),
         }
-        if !banners.is_empty() {
-            frame.render_widget(Paragraph::new(banners), chunks[i]);
+        if banner_rows > 0 {
+            frame.render_widget(
+                Paragraph::new(banners).wrap(Wrap { trim: false }),
+                chunks[i],
+            );
             i += 1;
         }
         self.render_toast(frame, chunks[i]);
         self.render_hints(frame, chunks[i + 1]);
-        self.rects.set(rects);
 
         if let Some(modal) = &self.modal {
-            self.render_modal(frame, area, modal);
+            self.render_modal(frame, area, modal, &mut rects);
         }
+        self.rects.set(rects);
     }
 
     pub(super) fn split_list_detail(&self, area: Rect) -> (Rect, Option<Rect>) {
@@ -2149,5 +2267,120 @@ fn build_undo_summary(values: &BTreeMap<String, String>) -> String {
         format!("{mode} · {}s", ms / 1000)
     } else {
         format!("{mode} · {:.1}s", (ms as f64) / 1000.0)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct ActivityIdentity {
+    ts_ms: u64,
+    app: Option<String>,
+    lang: String,
+    change: String,
+    why: String,
+}
+
+fn activity_identity(row: &ActivityRow) -> ActivityIdentity {
+    ActivityIdentity {
+        ts_ms: row.ts_ms,
+        app: row.app.clone(),
+        lang: row.lang.clone(),
+        change: row.change.clone(),
+        why: row.why.clone(),
+    }
+}
+
+fn snapshot_activity_anchor(
+    activity: &[ActivityRow],
+    view: &[usize],
+    selected_idx: usize,
+) -> Option<(ActivityIdentity, usize)> {
+    let &row_idx = view.get(selected_idx)?;
+    let id = activity_identity(activity.get(row_idx)?);
+    let occ = view[..selected_idx]
+        .iter()
+        .filter(|&&i| activity.get(i).is_some_and(|r| activity_identity(r) == id))
+        .count();
+    Some((id, occ))
+}
+
+fn find_activity_anchor(
+    activity: &[ActivityRow],
+    view: &[usize],
+    anchor: Option<&(ActivityIdentity, usize)>,
+) -> Option<usize> {
+    let (target_id, target_occ) = anchor?;
+    let mut seen = 0usize;
+    let mut first_match = None;
+    for (pos, &row_idx) in view.iter().enumerate() {
+        let Some(row) = activity.get(row_idx) else {
+            continue;
+        };
+        if activity_identity(row) == *target_id {
+            if first_match.is_none() {
+                first_match = Some(pos);
+            }
+            if seen == *target_occ {
+                return Some(pos);
+            }
+            seen += 1;
+        }
+    }
+    first_match
+}
+
+fn op_target_keys(op: &StoreOp, out: &mut Vec<String>) {
+    match op {
+        StoreOp::AddWord { lang, word } | StoreOp::RemoveWord { lang, word, .. } => {
+            out.push(format!("word:{}:{}", lang.as_str(), word.to_lowercase()));
+        }
+        StoreOp::SetFix { lang, typed, .. } | StoreOp::RemoveFix { lang, typed, .. } => {
+            out.push(format!("fix:{}:{}", lang.as_str(), typed.to_lowercase()));
+        }
+        StoreOp::SetContext { prev, typed, .. }
+        | StoreOp::RemoveContext { prev, typed, .. } => {
+            out.push(format!(
+                "ctx:{}|{}",
+                prev.to_lowercase(),
+                typed.to_lowercase()
+            ));
+        }
+        StoreOp::SetSnippet { trigger, .. } | StoreOp::RemoveSnippet { trigger, .. } => {
+            out.push(format!("snip:{}", trigger.to_lowercase()));
+        }
+        StoreOp::AddBlock { typed, rejected } | StoreOp::RemoveBlock { typed, rejected } => {
+            out.push(format!(
+                "blk:{}->{}",
+                typed.to_lowercase(),
+                rejected.to_lowercase()
+            ));
+        }
+        StoreOp::AddPassthrough { raw } | StoreOp::RemovePassthrough { raw } => {
+            out.push(format!("pt:{}", raw.to_lowercase()));
+        }
+        StoreOp::SetSetting { key, .. } => {
+            out.push(format!("set:{key}"));
+        }
+        StoreOp::SetAppProfile { app, .. } => {
+            out.push(format!("app:{}", normalize_program_id(app)));
+        }
+        StoreOp::KeepRule { stat_key, inner } | StoreOp::DeleteRule { stat_key, inner } => {
+            if let Some(k) = stat_key {
+                out.push(format!("stat:{k}"));
+            }
+            op_target_keys(inner, out);
+        }
+        StoreOp::RestoreRuleStat { stat_key, .. } => {
+            out.push(format!("stat:{stat_key}"));
+        }
+        StoreOp::PromoteStaged { queue, key, .. }
+        | StoreOp::DismissStaged { queue, key }
+        | StoreOp::RestoreStaged { queue, key, .. } => {
+            out.push(format!("staged:{queue}:{key}"));
+        }
+        StoreOp::Batch(ops) => {
+            for inner in ops {
+                op_target_keys(inner, out);
+            }
+        }
     }
 }

@@ -2,12 +2,13 @@ mod activity;
 mod app;
 mod dictionary;
 mod modals;
-mod ops;
 mod review;
 mod settings;
 mod sidebar;
 mod theme;
 mod types;
+
+use smartkey_ui::ops;
 
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
@@ -86,6 +87,7 @@ pub(crate) fn cmd_tui(args: &[String]) -> CliResult {
 
     let mut last_refresh = Instant::now();
     loop {
+        app.expire_toast();
         terminal
             .draw(|f| app.render(f))
             .map_err(|e| CliError::Runtime(format!("terminal draw failed: {e}")))?;
@@ -100,7 +102,7 @@ pub(crate) fn cmd_tui(args: &[String]) -> CliResult {
                     }
                 }
                 Event::Mouse(mouse) => app.handle_mouse(mouse),
-                Event::Resize(_, _) => {}
+                Event::Resize(w, h) => app.set_terminal_size(w, h),
                 _ => {}
             }
         } else if last_refresh.elapsed() >= AUTO_REFRESH && app.is_idle() {
@@ -612,8 +614,10 @@ mod tests {
         let initial_split = app.layout.split_pct;
         press(&mut app, '>');
         assert!(app.layout.split_pct > initial_split);
+        press(&mut app, '2');
         press(&mut app, '+');
         assert!(app.layout.review_inspect_pct > 62);
+        press(&mut app, '1');
         press(&mut app, '=');
         assert_eq!(app.layout.split_pct, SPLIT_PCT_DEFAULT);
 
@@ -1076,5 +1080,529 @@ mod tests {
             cmd_tui(&["--dir".to_string()]),
             Err(CliError::Usage(_))
         ));
+    }
+
+    fn click_at(app: &mut App, col: u16, row: u16) {
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    fn buffer_slice(app: &App, w: u16, h: u16, rect: ratatui::layout::Rect) -> String {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        let buf = term.backend().buffer();
+        let mut s = String::new();
+        for x in rect.x..rect.right() {
+            s.push_str(buf[(x, rect.y)].symbol());
+        }
+        s
+    }
+
+    #[test]
+    fn undersized_window_blocks_mutating_keys_and_modals() {
+        let d = dirs("undersized");
+        let mut app = App::new(d.cfg.clone(), d.logs.clone(), test_reload);
+        let small = screen_text(&app, 20, 6);
+        assert!(small.contains("Window too small"), "{small}");
+        assert!(app.undersized.get());
+
+        // Mutating keys and modal openers are ignored while undersized.
+        press(&mut app, '1');
+        press(&mut app, 'e');
+        press(&mut app, '?');
+        press(&mut app, '4');
+        assert!(store(&d).compiled().enabled);
+        assert!(app.modal.is_none());
+        assert_eq!(app.screen, Screen::Activity);
+
+        // Even an already-open Confirm modal cannot be accepted while invisible.
+        app.modal = Some(Modal::Confirm {
+            prompt: "Disable?".into(),
+            kind: crate::tui::types::ChangeKind::Changed,
+            ops: vec![crate::tui::types::StoreOp::SetSetting {
+                key: "settings.enabled".into(),
+                value: "false".into(),
+            }],
+            msg: "off".into(),
+            clear_marks: false,
+        });
+        assert!(!app.handle_key(key(KeyCode::Char('y'))));
+        assert!(!app.handle_key(key(KeyCode::Enter)));
+        assert!(store(&d).compiled().enabled);
+
+        // Only q / Ctrl+C exit.
+        assert!(app.handle_key(key(KeyCode::Char('q'))));
+        assert!(app.handle_key(ctrl('c')));
+
+        // Enlarging restores normal key handling.
+        app.modal = None;
+        let _ = screen_text(&app, 80, 24);
+        assert!(!app.undersized.get());
+        press(&mut app, 'e');
+        assert!(!store(&d).compiled().enabled);
+    }
+
+    #[test]
+    fn refresh_preserves_selected_row_identity_and_pauses_in_visual_mode() {
+        let d = dirs("anchor");
+        log_event(
+            &d.logs,
+            "kitty",
+            DiagnosticEvent::AutocorrectApplied {
+                typed: "alpha".into(),
+                applied: "beta".into(),
+                kind: MatchKind::KnownTypoDict,
+                total_count: 1,
+            },
+        );
+        log_event(
+            &d.logs,
+            "kitty",
+            DiagnosticEvent::AutocorrectApplied {
+                typed: "gamma".into(),
+                applied: "delta".into(),
+                kind: MatchKind::KnownTypoDict,
+                total_count: 2,
+            },
+        );
+        let mut app = App::new(d.cfg.clone(), d.logs.clone(), test_reload);
+        press(&mut app, 'j');
+        assert_eq!(app.selected_activity().unwrap().change, "alpha → beta");
+
+        // Append a newer event and refresh: selection must stay on alpha -> beta.
+        log_event(
+            &d.logs,
+            "kitty",
+            DiagnosticEvent::AutocorrectApplied {
+                typed: "eps".into(),
+                applied: "zeta".into(),
+                kind: MatchKind::KnownTypoDict,
+                total_count: 3,
+            },
+        );
+        app.refresh();
+        assert_eq!(app.activity_idx, 2);
+        assert_eq!(app.selected_activity().unwrap().change, "alpha → beta");
+
+        // Review selection anchoring & visual-mode idle pause.
+        {
+            let mut s = load_rule_store_mut(&d.cfg, Preset::Balanced).unwrap();
+            s.state_mut().staged_corrections.insert("en:brav->bravo".into(), 2);
+            s.flush_state().unwrap();
+        }
+        app.refresh();
+        press(&mut app, '2');
+        let selected_id = app.review[0].id.clone();
+
+        {
+            let mut s = load_rule_store_mut(&d.cfg, Preset::Balanced).unwrap();
+            s.add_user_personal_word(&LangId::en(), "aardvark").unwrap();
+            s.state_mut().rule_stats.insert(
+                RuleStore::stat_key_word("en", "aardvark"),
+                RuleStat {
+                    origin: RuleOrigin::Untouched3x,
+                    created_epoch_ms: current_epoch_ms(),
+                    last_hit_epoch_ms: None,
+                    hits: 0,
+                },
+            );
+            s.flush_state().unwrap();
+        }
+        app.refresh();
+        assert_eq!(app.review_idx, 1);
+        assert_eq!(app.review[app.review_idx].id, selected_id);
+
+        press(&mut app, 'v');
+        assert!(!app.is_idle(), "visual selection must pause auto-refresh");
+    }
+
+    #[test]
+    fn toast_expires_after_ttl_and_clears_on_screen_switch() {
+        let d = dirs("toast_ttl");
+        let mut app = App::new(d.cfg.clone(), d.logs.clone(), test_reload);
+        app.env_warnings = vec!["XMODIFIERS test warn".into()];
+
+        app.set_status("Reloaded from disk");
+        let s1 = screen_text(&app, 110, 32);
+        assert!(s1.contains("Reloaded from disk"));
+        assert!(!s1.contains("XMODIFIERS test warn"));
+
+        // Non-error status clears on screen switch, exposing env warning again.
+        press(&mut app, '2');
+        let s2 = screen_text(&app, 110, 32);
+        assert!(!s2.contains("Reloaded from disk"));
+        assert!(s2.contains("XMODIFIERS test warn"));
+
+        // Status expires after TTL.
+        app.set_status("Transient notice");
+        app.expire_toast_at(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        assert!(app.toast.is_none());
+        let s3 = screen_text(&app, 110, 32);
+        assert!(s3.contains("XMODIFIERS test warn"));
+
+        // Error toast survives screen switch until its longer TTL expires.
+        app.set_error("Write failed");
+        press(&mut app, '3');
+        assert!(app.toast.is_some());
+        app.expire_toast_at(std::time::Instant::now() + std::time::Duration::from_secs(9));
+        assert!(app.toast.is_none());
+    }
+
+    #[test]
+    fn mouse_tab_clicks_match_rendered_labels_across_layouts() {
+        let d = dirs("mouse_tabs");
+        let mut app = App::new(d.cfg.clone(), d.logs.clone(), test_reload);
+
+        // 1. Compact header at 60x16: click "3 Dict" -> Dictionary.
+        let _ = screen_text(&app, 60, 16);
+        let r = app.rects.get();
+        assert_eq!(buffer_slice(&app, 60, 16, r.header_tabs[2]), " 3 Dict");
+        click_at(&mut app, r.header_tabs[2].x + 2, r.header_tabs[2].y);
+        assert_eq!(app.screen, Screen::Dictionary);
+
+        // 2. Zoomed header at 110x32: click "3 Dictionary" / "4 Settings".
+        press(&mut app, '1');
+        press(&mut app, 'z');
+        let _ = screen_text(&app, 110, 32);
+        let rz = app.rects.get();
+        assert_eq!(
+            buffer_slice(&app, 110, 32, rz.header_tabs[2]),
+            " 3 Dictionary"
+        );
+        click_at(&mut app, rz.header_tabs[2].x + 3, rz.header_tabs[2].y);
+        assert_eq!(app.screen, Screen::Dictionary);
+        click_at(&mut app, rz.header_tabs[3].x + 3, rz.header_tabs[3].y);
+        assert_eq!(app.screen, Screen::Settings);
+        press(&mut app, 'z');
+
+        // 3. Ultra-compact 24x8 header shows all 4 tabs and clicks accurately.
+        let u = screen_text(&app, 24, 8);
+        let first = u.lines().next().unwrap();
+        for tok in ["1Act", "2Rev", "3Dic", "4Set"] {
+            assert!(first.contains(tok), "missing {tok} in 24-col header: {first}");
+        }
+        let ru = app.rects.get();
+        click_at(&mut app, ru.header_tabs[1].x + 1, ru.header_tabs[1].y);
+        assert_eq!(app.screen, Screen::Review);
+
+        // 4. Review tabs at 110x32.
+        let _ = screen_text(&app, 110, 32);
+        let rr = app.rects.get();
+        assert!(buffer_slice(&app, 110, 32, rr.review_tabs[0]).starts_with("Queue ("));
+        assert!(buffer_slice(&app, 110, 32, rr.review_tabs[1]).starts_with("Recent changes ("));
+        click_at(&mut app, rr.review_tabs[1].x + 2, rr.review_tabs[1].y);
+        assert_eq!(app.review_tab, ReviewTab::Changes);
+        click_at(&mut app, rr.review_tabs[0].x + 2, rr.review_tabs[0].y);
+        assert_eq!(app.review_tab, ReviewTab::Queue);
+
+        // 5. All 5 Dictionary tabs at 110x32.
+        press(&mut app, '3');
+        let _ = screen_text(&app, 110, 32);
+        let rd = app.rects.get();
+        for (i, sec) in DictSection::ALL.iter().enumerate() {
+            let label = buffer_slice(&app, 110, 32, rd.dict_tabs[i]);
+            assert!(
+                label.starts_with(sec.label()),
+                "dict tab {i} rect rendered {label:?}, expected {}",
+                sec.label()
+            );
+            click_at(&mut app, rd.dict_tabs[i].x + 1, rd.dict_tabs[i].y);
+            assert_eq!(app.dict_section, *sec);
+        }
+    }
+
+    #[test]
+    fn help_modal_scrolls_at_24x8_via_keys_and_wheel() {
+        let d = dirs("help_scroll");
+        let mut app = App::new(d.cfg.clone(), d.logs.clone(), test_reload);
+        press(&mut app, '?');
+
+        let page1 = screen_text(&app, 24, 8);
+        assert!(page1.contains("scroll"), "expected scroll indicator:\n{page1}");
+        assert!(app.rects.get().modal_max_scroll > 0);
+
+        app.handle_key(key(KeyCode::PageDown));
+        let page2 = screen_text(&app, 24, 8);
+        assert_ne!(page1, page2);
+
+        app.handle_key(key(KeyCode::End));
+        let end_page = screen_text(&app, 24, 8);
+        assert!(end_page.contains("search") || end_page.contains("explain"), "{end_page}");
+
+        // Mouse wheel scrolls up while clicks are ignored.
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 5,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(matches!(app.modal, Some(Modal::Help { scroll }) if scroll < app.rects.get().modal_max_scroll));
+    }
+
+    #[test]
+    fn compact_height_70x8_and_width_aware_hints() {
+        let d = dirs("compact_height");
+        let app = App::new(d.cfg.clone(), d.logs.clone(), test_reload);
+
+        // 70x8 switches to compact top header instead of dropping Status to height 0.
+        let short = screen_text(&app, 70, 8);
+        let first = short.lines().next().unwrap();
+        assert!(first.contains("1 Act") && first.contains("4 Set"), "{short}");
+
+        // 80x24 preserves ? help and q quit at the end of hints without chopping mid-word.
+        let s80 = screen_text(&app, 80, 24);
+        let hints80 = s80.lines().last().unwrap();
+        assert!(hints80.contains("? help") && hints80.contains("q quit"), "{hints80}");
+
+        // 24x8 preserves compact ? and q in hints.
+        let s24 = screen_text(&app, 24, 8);
+        let hints24 = s24.lines().last().unwrap();
+        assert!(hints24.contains('?') && hints24.contains('q'), "{hints24}");
+    }
+
+    #[test]
+    fn explain_shortcut_carries_language_prefix_and_explains_vi_telex() {
+        let d = dirs("explain_vi");
+        log_event_lang(
+            &d.logs,
+            "kitty",
+            "vi",
+            DiagnosticEvent::AutocorrectApplied {
+                typed: "nuowcss".into(),
+                applied: "nước".into(),
+                kind: MatchKind::VietnameseTelexRescue,
+                total_count: 1,
+            },
+        );
+        let mut app = App::new(d.cfg.clone(), d.logs.clone(), test_reload);
+
+        press(&mut app, 'x');
+        let Some(Modal::ExplainInput { ref input }) = app.modal else {
+            panic!("expected explain input");
+        };
+        assert_eq!(input, "vi:nuowcss");
+
+        app.handle_key(key(KeyCode::Enter));
+        let Some(Modal::Info { ref lines, .. }) = app.modal else {
+            panic!("expected explain info");
+        };
+        let joined = lines.join("\n");
+        assert!(joined.contains("Telex rescue"), "{joined}");
+        assert!(!joined.contains("needs 0."), "{joined}");
+
+        let valid_vi = smartkey_ui::backend::explain_token_lines(&d.cfg, &LangId::vi(), None, "hocj");
+        assert!(valid_vi.join("\n").contains("valid Vietnamese/English syllable"));
+    }
+
+    #[test]
+    fn activity_split_preserves_filter_and_notifies_user() {
+        let d = dirs("split_filter");
+        log_event(
+            &d.logs,
+            "kitty",
+            DiagnosticEvent::ManualBackspaceFix {
+                orig: "wrng".into(),
+                fixed: "wrong".into(),
+                outcome: "staged".into(),
+                attempt_count: 1,
+            },
+        );
+        let mut app = App::new(d.cfg.clone(), d.logs.clone(), test_reload);
+        press(&mut app, 'f'); // ActivityFilter::Fixes
+        assert!(app.activity_view.is_empty());
+
+        press(&mut app, 'm');
+        assert_eq!(app.activity_layout, ActivityLayout::Split);
+        assert_eq!(app.split_views[ActivityPane::ByHand.index()].len(), 1);
+        assert!(app
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text.contains("filter kept for list")));
+    }
+
+    #[test]
+    fn settings_app_rows_render_inline_choices_and_cycle_cleanly() {
+        let d = dirs("app_inline");
+        log_event(
+            &d.logs,
+            "obsidian",
+            DiagnosticEvent::AutocorrectApplied {
+                typed: "teh".into(),
+                applied: "the".into(),
+                kind: MatchKind::KnownTypoDict,
+                total_count: 1,
+            },
+        );
+        let mut app = App::new(d.cfg.clone(), d.logs.clone(), test_reload);
+        press(&mut app, '4');
+        app.settings_idx = app
+            .settings_rows
+            .iter()
+            .position(|r| matches!(r, SettingsRow::App { app, .. } if app == "obsidian"))
+            .unwrap();
+
+        let wide = screen_text(&app, 140, 36);
+        assert!(
+            wide.contains("‹ [built-in] off browser chat prose ›"),
+            "{wide}"
+        );
+        press(&mut app, 'z');
+        let zoomed = screen_text(&app, 140, 36);
+        assert!(zoomed.contains("[built-in (prose)]"), "{zoomed}");
+        press(&mut app, 'z');
+
+        app.handle_key(key(KeyCode::Right));
+        assert!(store(&d).compiled().app_profiles.bypass.contains("obsidian"));
+        app.handle_key(key(KeyCode::Left));
+        assert!(!store(&d).compiled().app_profiles.bypass.contains("obsidian"));
+    }
+
+    #[test]
+    fn review_visual_space_toggles_mark_and_unmark() {
+        let d = dirs("visual_toggle");
+        {
+            let mut s = load_rule_store_mut(&d.cfg, Preset::Balanced).unwrap();
+            for word in ["alpha", "bravo"] {
+                s.add_user_personal_word(&LangId::en(), word).unwrap();
+                s.state_mut().rule_stats.insert(
+                    RuleStore::stat_key_word("en", word),
+                    RuleStat {
+                        origin: RuleOrigin::Untouched3x,
+                        created_epoch_ms: current_epoch_ms(),
+                        last_hit_epoch_ms: None,
+                        hits: 0,
+                    },
+                );
+            }
+            s.flush_state().unwrap();
+        }
+        let mut app = App::new(d.cfg.clone(), d.logs.clone(), test_reload);
+        press(&mut app, '2');
+
+        press(&mut app, 'v');
+        press(&mut app, 'j');
+        press(&mut app, ' ');
+        assert_eq!(app.review_marked.len(), 2);
+        assert!(app.toast.as_ref().is_some_and(|t| t.text.contains("Marked 2")));
+
+        // Repeating on an already-marked range unmarks cleanly.
+        press(&mut app, 'v');
+        press(&mut app, 'k');
+        press(&mut app, ' ');
+        assert!(app.review_marked.is_empty());
+        assert!(app.toast.as_ref().is_some_and(|t| t.text.contains("Unmarked 2")));
+    }
+
+    #[test]
+    fn recent_changes_marks_superseded_and_prevents_stale_revert() {
+        let d = dirs("superseded");
+        let mut app = App::new(d.cfg.clone(), d.logs.clone(), test_reload);
+        press(&mut app, '4');
+        app.settings_idx = app
+            .settings_rows
+            .iter()
+            .position(|r| matches!(r, SettingsRow::Setting(s) if s.key == "settings.aggressiveness"))
+            .unwrap();
+        app.handle_key(key(KeyCode::Right)); // balanced -> aggressive
+        app.handle_key(key(KeyCode::Right)); // aggressive -> conservative
+        assert_eq!(app.history.len(), 2);
+        assert_eq!(app.active_change_count(), 1);
+
+        press(&mut app, '2');
+        press(&mut app, 'l'); // Recent changes
+        press(&mut app, 'j'); // Older entry (aggressive)
+        let screen = screen_text(&app, 110, 32);
+        assert!(screen.contains("superseded"), "{screen}");
+        assert!(!screen.contains("Revert this change"), "{screen}");
+
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text.contains("Superseded")));
+        assert_eq!(
+            store(&d).get_setting("settings.aggressiveness").as_deref(),
+            Some("conservative")
+        );
+    }
+
+    #[test]
+    fn edit_number_validates_inline_and_keeps_input_on_error() {
+        let d = dirs("edit_number");
+        let mut app = App::new(d.cfg.clone(), d.logs.clone(), test_reload);
+        press(&mut app, '4');
+        app.settings_idx = app
+            .settings_rows
+            .iter()
+            .position(|r| matches!(r, SettingsRow::Setting(s) if s.key == "settings.undo_window_ms"))
+            .unwrap();
+        app.handle_key(key(KeyCode::Enter));
+
+        // Decimal point ignored on integer field; out-of-range keeps modal open with input.
+        type_text(&mut app, "999.999");
+        app.handle_key(key(KeyCode::Enter));
+        let Some(Modal::EditNumber { ref input, ref error, .. }) = app.modal else {
+            panic!("EditNumber should stay open on invalid input");
+        };
+        assert_eq!(input, "999999");
+        assert!(error.as_deref().is_some_and(|e| e.contains("100 to 60000")));
+
+        let rendered = screen_text(&app, 80, 24);
+        assert!(rendered.contains("100–60000"), "{rendered}");
+        assert!(rendered.contains("100 to 60000"), "{rendered}");
+
+        for _ in 0..6 {
+            app.handle_key(key(KeyCode::Backspace));
+        }
+        type_text(&mut app, "100");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        assert_eq!(
+            store(&d).get_setting("settings.undo_window_ms").as_deref(),
+            Some("100")
+        );
+    }
+
+    #[test]
+    fn vertical_resize_scoped_and_noop_mutate_honest() {
+        static LOCAL_RELOADS: AtomicUsize = AtomicUsize::new(0);
+        fn local_reload() -> bool {
+            LOCAL_RELOADS.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+
+        let d = dirs("scoped_noop");
+        log_event(
+            &d.logs,
+            "kitty",
+            DiagnosticEvent::AutocorrectApplied {
+                typed: "teh".into(),
+                applied: "the".into(),
+                kind: MatchKind::KnownTypoDict,
+                total_count: 1,
+            },
+        );
+        let mut app = App::new(d.cfg.clone(), d.logs.clone(), local_reload);
+        let before_pct = app.layout.review_inspect_pct;
+        press(&mut app, '+');
+        assert_eq!(app.layout.review_inspect_pct, before_pct);
+
+        // Choosing Built-in for an already-default app is a clean no-op.
+        press(&mut app, '4');
+        app.settings_idx = app
+            .settings_rows
+            .iter()
+            .position(|r| matches!(r, SettingsRow::App { app, .. } if app == "kitty"))
+            .unwrap();
+        let reloads_before = LOCAL_RELOADS.load(Ordering::SeqCst);
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Enter)); // Built-in (index 0)
+        assert_eq!(LOCAL_RELOADS.load(Ordering::SeqCst), reloads_before);
+        assert!(app.history.is_empty());
+        assert!(app.toast.as_ref().is_some_and(|t| t.text.contains("Already set")));
     }
 }

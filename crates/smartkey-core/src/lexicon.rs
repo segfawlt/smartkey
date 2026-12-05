@@ -1203,10 +1203,26 @@ pub(crate) fn system_dict_dirs() -> Vec<std::path::PathBuf> {
     }
     #[cfg(not(windows))]
     {
-        vec![
+        let mut dirs = Vec::new();
+        if let Some(xdg_dirs) = std::env::var_os("XDG_DATA_DIRS") {
+            for base in std::env::split_paths(&xdg_dirs) {
+                if !base.as_os_str().is_empty() {
+                    let d = base.join("smartkey/dicts");
+                    if !dirs.contains(&d) {
+                        dirs.push(d);
+                    }
+                }
+            }
+        }
+        for sys in [
             std::path::PathBuf::from("/usr/local/share/smartkey/dicts"),
             std::path::PathBuf::from("/usr/share/smartkey/dicts"),
-        ]
+        ] {
+            if !dirs.contains(&sys) {
+                dirs.push(sys);
+            }
+        }
+        dirs
     }
 }
 

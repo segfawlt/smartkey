@@ -18,6 +18,7 @@ esac
 
 ARCH="${DEFAULT_ARCH}"
 USE_CONTAINER=0
+MAX_GLIBC=""
 CONTAINER_IMAGE="${SMARTKEY_PORTABLE_IMAGE:-debian:12}"
 
 while [ $# -gt 0 ]; do
@@ -29,14 +30,22 @@ while [ $# -gt 0 ]; do
             shift
             ARCH="${1:?--arch requires a value}"
             ;;
+        --max-glibc)
+            shift
+            MAX_GLIBC="${1:?--max-glibc requires a value}"
+            ;;
+        --max-glibc=*)
+            MAX_GLIBC="${1#*=}"
+            ;;
         --help|-h)
             cat <<EOF
 USAGE:
-  ./scripts/package-portable.sh [--container] [--arch <linux-x86_64|linux-aarch64>]
+  ./scripts/package-portable.sh [--container] [--arch <linux-x86_64|linux-aarch64>] [--max-glibc <X.Y>]
 
 OPTIONS:
-  --container   Build inside ${CONTAINER_IMAGE} (Docker/Podman) for glibc >= 2.36 compatibility
-  --arch <id>   Override archive architecture suffix (default: ${DEFAULT_ARCH})
+  --container        Build inside ${CONTAINER_IMAGE} (Docker/Podman) for glibc >= 2.36 compatibility
+  --arch <id>        Override archive architecture suffix (default: ${DEFAULT_ARCH})
+  --max-glibc <X.Y>  Verify packaged ELF binaries stay at or below GLIBC_<X.Y>
 EOF
             exit 0
             ;;
@@ -59,8 +68,11 @@ if [ "${USE_CONTAINER}" -eq 1 ]; then
         echo "error: --container requires docker or podman in PATH" >&2
         exit 1
     fi
-    echo "Building portable bundle inside ${CONTAINER_IMAGE} via ${RUNTIME} (glibc 2.36 ABI floor)..."
+    GLIBC_CAP="${MAX_GLIBC:-2.36}"
+    echo "Building portable bundle inside ${CONTAINER_IMAGE} via ${RUNTIME} (glibc ${GLIBC_CAP} ABI floor)..."
     "${RUNTIME}" run --rm \
+        -e HOST_UID="$(id -u)" \
+        -e HOST_GID="$(id -g)" \
         -v "${ROOT}:/work" \
         -w /work \
         "${CONTAINER_IMAGE}" \
@@ -75,7 +87,10 @@ if [ "${USE_CONTAINER}" -eq 1 ]; then
             fi
             export PATH="$HOME/.cargo/bin:$PATH"
             export CARGO_TARGET_DIR=/tmp/smartkey-target
-            SMARTKEY_BUILD_DIR=/tmp/smartkey-cmake ./scripts/package-portable.sh --arch "'"${ARCH}"'"
+            SMARTKEY_BUILD_DIR=/tmp/smartkey-cmake ./scripts/package-portable.sh --arch "'"${ARCH}"'" --max-glibc "'"${GLIBC_CAP}"'"
+            chown "${HOST_UID}:${HOST_GID}" \
+                "/work/dist/'"${PKGNAME}-${PKGVER}-${ARCH}"'.tar.zst" \
+                "/work/dist/'"${PKGNAME}-${PKGVER}-${ARCH}"'.tar.zst.sha256"
         '
     exit 0
 fi
@@ -89,14 +104,14 @@ BUILD_DIR="${SMARTKEY_BUILD_DIR:-${ADAPTER_DIR}/build-portable}"
 mkdir -p "${DIST_DIR}"
 
 echo "Building smartkey binary..."
-cargo build --release --locked --manifest-path "${ROOT}/Cargo.toml" -p smartkey-cli --bin smartkey
+cargo build --release --locked --no-default-features --manifest-path "${ROOT}/Cargo.toml" -p smartkey-cli --bin smartkey
 
 echo "Building fcitx5-smartkey addon..."
 cmake -S "${ADAPTER_DIR}" -B "${BUILD_DIR}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="${HOME}/.local" \
     -DCMAKE_INSTALL_LIBDIR=lib \
-    -DSMARTKEY_CARGO_FLAGS="--locked"
+    -DSMARTKEY_CARGO_FLAGS="--locked --no-default-features"
 cmake --build "${BUILD_DIR}" -j"$(nproc)"
 ctest --test-dir "${BUILD_DIR}" --output-on-failure
 
@@ -112,6 +127,29 @@ strip --strip-unneeded "${STAGE_DIR}/bin/smartkey" 2>/dev/null || true
 ln -s smartkey "${STAGE_DIR}/bin/smartkeyctl"
 install -m 755 "${BUILD_DIR}/libsmartkey.so" "${STAGE_DIR}/lib/fcitx5/libsmartkey.so"
 strip --strip-unneeded "${STAGE_DIR}/lib/fcitx5/libsmartkey.so"
+
+if [ -n "${MAX_GLIBC}" ]; then
+    command -v readelf >/dev/null 2>&1 || {
+        echo "error: readelf is required for --max-glibc verification" >&2
+        exit 1
+    }
+    verify_max_glibc() {
+        local bin="$1"
+        local highest
+        highest="$(readelf -V "${bin}" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/^GLIBC_//' | sort -V | tail -n1 || true)"
+        if [ -n "${highest}" ]; then
+            local newer
+            newer="$(printf '%s\n%s\n' "${MAX_GLIBC}" "${highest}" | sort -V | tail -n1)"
+            if [ "${newer}" != "${MAX_GLIBC}" ]; then
+                echo "error: ${bin} requires GLIBC_${highest}, exceeding --max-glibc ${MAX_GLIBC}" >&2
+                exit 1
+            fi
+        fi
+        echo "Verified ${bin} glibc ceiling: GLIBC_${highest:-none} (limit ${MAX_GLIBC})"
+    }
+    verify_max_glibc "${STAGE_DIR}/bin/smartkey"
+    verify_max_glibc "${STAGE_DIR}/lib/fcitx5/libsmartkey.so"
+fi
 
 # Copy default English & Vietnamese dictionary packs
 install -m 644 "${ROOT}/crates/smartkey-core/assets/en_lexicon.skdict" "${STAGE_DIR}/share/smartkey/dicts/en.skdict"

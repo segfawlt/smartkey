@@ -42,9 +42,9 @@ Detailed design & invariants: [Stress Simulator & Host Protocol Fuzzing Plan](./
 
 ---
 
-## 5. Packaging, CI & Cross-Platform (`fix-plan.md` Batch 4 & `architecture-and-plan.md` Milestone 5)
+## 5. Packaging, CI & Cross-Platform (`architecture-and-plan.md` Milestone 5)
 
-- **Packaging & CI (`docs/fix-plan.md` Batch 4):**
+- **Packaging & CI:**
   - Build portable bundles against an older `glibc` baseline (or musl-static CLI) and document Fcitx5 ABI compatibility for prebuilt `libsmartkey.so`.
   - Add a CI matrix (Debian 12 `glibc` floor, `aarch64`, `cargo test --workspace`, `ctest`).
   - Keep desktop IM environment preconditions (`XMODIFIERS`, Wayland `GTK_IM_MODULE`) clearly documented in the simplified `README.md` (Section 2).

@@ -2,18 +2,19 @@ use std::collections::BTreeSet;
 use std::io;
 
 use smartkey_core::{
-    AppProfile, ConfidenceTier, DiagnosticEvent, LangId, LoggedDiagnosticRecord, MatchKind,
-    RuleOrigin, RuleStore, UndoResolution,
+    normalize_program_id, AppProfile, ConfidenceTier, DiagnosticEvent, LangId,
+    LoggedDiagnosticRecord, MatchKind, RuleOrigin, RuleStore, UndoResolution,
 };
 
-use super::theme::{kind_label, manual_outcome_label, profile_label};
+use super::labels::{kind_label, manual_outcome_label, profile_label};
 use super::types::{
-    ActionItem, ActivityRow, ChangeKind, RowAction, RuleEntry, RuleKind, StoreOp, Tone,
+    ActionItem, ActivityRow, ChangeEntry, ChangeKind, RowAction, RuleEntry, RuleKind, StoreOp,
+    Tone,
 };
 
 impl StoreOp {
     /// Applies the op and returns an inverse `StoreOp` when the change can be undone.
-    pub(super) fn apply(&self, store: &mut RuleStore) -> Result<Option<StoreOp>, String> {
+    pub fn apply(&self, store: &mut RuleStore) -> Result<Option<StoreOp>, String> {
         let e = |err: io::Error| err.to_string();
         Ok(match self {
             Self::AddWord { lang, word } => store
@@ -118,14 +119,12 @@ impl StoreOp {
                     typed: typed.clone(),
                     rejected: rejected.clone(),
                 }),
-            Self::AddPassthrough { raw } => {
-                store
-                    .add_user_telex_passthrough(raw)
-                    .map_err(e)?
-                    .then(|| Self::RemovePassthrough {
-                        raw: raw.to_lowercase(),
-                    })
-            }
+            Self::AddPassthrough { raw } => store
+                .add_user_telex_passthrough(raw)
+                .map_err(e)?
+                .then(|| Self::RemovePassthrough {
+                    raw: raw.to_lowercase(),
+                }),
             Self::RemovePassthrough { raw } => store
                 .remove_telex_passthrough(raw)
                 .map_err(e)?
@@ -414,7 +413,7 @@ fn staged_to_add_op(queue: &str, key: &str, canonical: Option<&str>) -> Result<S
 }
 
 impl RuleEntry {
-    pub(super) fn delete_op(&self) -> StoreOp {
+    pub fn delete_op(&self) -> StoreOp {
         let inner = match self.kind {
             RuleKind::Fix => StoreOp::RemoveFix {
                 lang: self.lang.clone(),
@@ -449,7 +448,7 @@ impl RuleEntry {
         }
     }
 
-    pub(super) fn keep_op(&self) -> StoreOp {
+    pub fn keep_op(&self) -> StoreOp {
         let inner = match self.kind {
             RuleKind::Fix => StoreOp::SetFix {
                 lang: self.lang.clone(),
@@ -483,7 +482,7 @@ impl RuleEntry {
         }
     }
 
-    pub(super) fn title(&self) -> String {
+    pub fn title(&self) -> String {
         let base = self.item_label();
         if self.lang.as_str() != "en" && matches!(self.kind, RuleKind::Fix | RuleKind::Word) {
             format!("{base}  ({})", self.lang.as_str())
@@ -492,7 +491,7 @@ impl RuleEntry {
         }
     }
 
-    pub(super) fn item_label(&self) -> String {
+    pub fn item_label(&self) -> String {
         match self.kind {
             RuleKind::Fix | RuleKind::Block | RuleKind::Snippet => {
                 format!("{} → {}", self.a, self.b)
@@ -503,7 +502,7 @@ impl RuleEntry {
         }
     }
 
-    pub(super) fn type_badge(&self) -> String {
+    pub fn type_badge(&self) -> String {
         match self.kind {
             RuleKind::Word => format!("Word ({})", self.lang.as_str()),
             RuleKind::Fix => format!("Typo fix ({})", self.lang.as_str()),
@@ -514,7 +513,7 @@ impl RuleEntry {
         }
     }
 
-    pub(super) fn kind_noun(&self) -> &'static str {
+    pub fn kind_noun(&self) -> &'static str {
         match self.kind {
             RuleKind::Word => "Word",
             RuleKind::Fix => "Fix",
@@ -525,7 +524,7 @@ impl RuleEntry {
         }
     }
 
-    pub(super) fn added_by(&self) -> &'static str {
+    pub fn added_by(&self) -> &'static str {
         if self.pinned {
             return "you (pinned)";
         }
@@ -538,7 +537,7 @@ impl RuleEntry {
         }
     }
 
-    pub(super) fn source_text(&self) -> &'static str {
+    pub fn source_text(&self) -> &'static str {
         if self.pinned {
             return "Pinned manually";
         }
@@ -551,7 +550,7 @@ impl RuleEntry {
         }
     }
 
-    pub(super) fn learned_detail(&self) -> String {
+    pub fn learned_detail(&self) -> String {
         let how = match self.origin {
             Some(RuleOrigin::ManualFix2x) => "learned from your edits",
             Some(RuleOrigin::UndoReject) => "blocked when you undid it",
@@ -572,7 +571,7 @@ impl RuleEntry {
         parts.join(" · ")
     }
 
-    pub(super) fn problem_diagnosis(&self) -> String {
+    pub fn problem_diagnosis(&self) -> String {
         if self.strikes >= 2 {
             let total = self.hits.saturating_add(self.strikes);
             let pct = (u64::from(self.strikes) * 100) / u64::from(total.max(1));
@@ -605,7 +604,7 @@ impl RuleEntry {
         "Waiting for confirmation".to_string()
     }
 
-    pub(super) fn keep_effect(&self) -> String {
+    pub fn keep_effect(&self) -> String {
         match self.kind {
             RuleKind::Word => format!("Stays in {} dictionary", self.lang.as_str()),
             RuleKind::Block => "Block permanently".to_string(),
@@ -615,7 +614,7 @@ impl RuleEntry {
         }
     }
 
-    pub(super) fn remove_effect(&self) -> String {
+    pub fn remove_effect(&self) -> String {
         match self.kind {
             RuleKind::Word => "Delete; allow auto-fix".to_string(),
             RuleKind::Block => "Unblock; allow again".to_string(),
@@ -625,7 +624,7 @@ impl RuleEntry {
         }
     }
 
-    pub(super) fn warning_tag(&self) -> Option<&'static str> {
+    pub fn warning_tag(&self) -> Option<&'static str> {
         if self.strikes >= 2 {
             Some("often undone")
         } else if self.kind == RuleKind::Word && self.lang.as_str() == "vi" && self.a.is_ascii() {
@@ -635,15 +634,12 @@ impl RuleEntry {
         }
     }
 
-    pub(super) fn tokens(&self) -> [&str; 2] {
+    pub fn tokens(&self) -> [&str; 2] {
         [self.a.as_str(), self.b.as_str()]
     }
 }
 
-pub(super) fn collect_seen_apps(
-    records: &[LoggedDiagnosticRecord],
-    tokens: &[&str],
-) -> Vec<String> {
+pub fn collect_seen_apps(records: &[LoggedDiagnosticRecord], tokens: &[&str]) -> Vec<String> {
     let mut apps = Vec::new();
     for r in records.iter().rev() {
         let Some(app) = r.app.as_deref().filter(|s| !s.trim().is_empty()) else {
@@ -684,7 +680,7 @@ fn tokens_match(tokens: &[&str], a: &str, b: Option<&str>) -> bool {
     })
 }
 
-pub(super) fn humanize_rule(rule: &str) -> String {
+pub fn humanize_rule(rule: &str) -> String {
     if let Some(w) = rule.strip_prefix("personal_dict:") {
         format!("new word \"{w}\"")
     } else if let Some(w) = rule.strip_prefix("telex_passthrough:") {
@@ -697,7 +693,7 @@ pub(super) fn humanize_rule(rule: &str) -> String {
 }
 
 /// Staging counters keep ticking after a rule graduates; hide ones that are already active rules.
-pub(super) fn staged_already_active(queue: &str, key: &str, active: &BTreeSet<String>) -> bool {
+pub fn staged_already_active(queue: &str, key: &str, active: &BTreeSet<String>) -> bool {
     let probe = match queue {
         "fix" => key
             .split_once("->")
@@ -717,21 +713,21 @@ pub(super) fn staged_already_active(queue: &str, key: &str, active: &BTreeSet<St
     probe.is_some_and(|p| active.contains(&p))
 }
 
-pub(super) struct StagedViewMeta {
-    pub(super) type_badge: String,
-    pub(super) kind_noun: &'static str,
-    pub(super) title: String,
-    pub(super) item_label: String,
-    pub(super) lang: String,
-    pub(super) problem: String,
-    pub(super) source: String,
-    pub(super) detail: String,
-    pub(super) keep_effect: String,
-    pub(super) remove_effect: String,
-    pub(super) tokens: Vec<String>,
+pub struct StagedViewMeta {
+    pub type_badge: String,
+    pub kind_noun: &'static str,
+    pub title: String,
+    pub item_label: String,
+    pub lang: String,
+    pub problem: String,
+    pub source: String,
+    pub detail: String,
+    pub keep_effect: String,
+    pub remove_effect: String,
+    pub tokens: Vec<String>,
 }
 
-pub(super) fn describe_staged_rich(
+pub fn describe_staged_rich(
     queue: &str,
     key: &str,
     canonical: Option<&str>,
@@ -859,7 +855,7 @@ pub(super) fn describe_staged_rich(
     }
 }
 
-pub(super) fn collect_rules(store: &RuleStore) -> Vec<RuleEntry> {
+pub fn collect_rules(store: &RuleStore) -> Vec<RuleEntry> {
     let c = store.compiled();
     let mut out = Vec::new();
     let mut push = |kind: RuleKind,
@@ -1015,7 +1011,7 @@ pub(super) fn collect_rules(store: &RuleStore) -> Vec<RuleEntry> {
     out
 }
 
-pub(super) fn describe_event(ev: &DiagnosticEvent) -> (String, String, String, Tone) {
+pub fn describe_event(ev: &DiagnosticEvent) -> (String, String, String, Tone) {
     match ev {
         DiagnosticEvent::AutocorrectApplied {
             typed,
@@ -1132,7 +1128,7 @@ pub(super) fn describe_event(ev: &DiagnosticEvent) -> (String, String, String, T
     }
 }
 
-pub(super) fn explain_target(ev: &DiagnosticEvent) -> Option<(Option<String>, String)> {
+pub fn explain_target(ev: &DiagnosticEvent) -> Option<(Option<String>, String)> {
     match ev {
         DiagnosticEvent::AutocorrectApplied { typed, .. }
         | DiagnosticEvent::BackspaceUndo { typed, .. } => Some((None, typed.clone())),
@@ -1150,7 +1146,7 @@ fn is_single_word(s: &str) -> bool {
     !s.trim().is_empty() && !s.trim().contains(char::is_whitespace)
 }
 
-pub(super) fn activity_actions(row: &ActivityRow) -> Vec<ActionItem> {
+pub fn activity_actions(row: &ActivityRow) -> Vec<ActionItem> {
     let lang = if row.lang.is_empty() || row.lang == "-" {
         LangId::en()
     } else {
@@ -1345,4 +1341,89 @@ pub(super) fn activity_actions(row: &ActivityRow) -> Vec<ActionItem> {
         );
     }
     items
+}
+
+/// Emits normalized resource keys touched by `op` for change-supersession detection.
+pub fn op_target_keys(op: &StoreOp, out: &mut Vec<String>) {
+    match op {
+        StoreOp::AddWord { lang, word } | StoreOp::RemoveWord { lang, word, .. } => {
+            out.push(format!("word:{}:{}", lang.as_str(), word.to_lowercase()));
+        }
+        StoreOp::SetFix { lang, typed, .. } | StoreOp::RemoveFix { lang, typed, .. } => {
+            out.push(format!("fix:{}:{}", lang.as_str(), typed.to_lowercase()));
+        }
+        StoreOp::SetContext { prev, typed, .. }
+        | StoreOp::RemoveContext { prev, typed, .. } => {
+            out.push(format!(
+                "ctx:{}|{}",
+                prev.to_lowercase(),
+                typed.to_lowercase()
+            ));
+        }
+        StoreOp::SetSnippet { trigger, .. } | StoreOp::RemoveSnippet { trigger, .. } => {
+            out.push(format!("snip:{}", trigger.to_lowercase()));
+        }
+        StoreOp::AddBlock { typed, rejected } | StoreOp::RemoveBlock { typed, rejected } => {
+            out.push(format!(
+                "blk:{}->{}",
+                typed.to_lowercase(),
+                rejected.to_lowercase()
+            ));
+        }
+        StoreOp::AddPassthrough { raw } | StoreOp::RemovePassthrough { raw } => {
+            out.push(format!("pt:{}", raw.to_lowercase()));
+        }
+        StoreOp::SetSetting { key, .. } => {
+            out.push(format!("set:{key}"));
+        }
+        StoreOp::SetAppProfile { app, .. } => {
+            out.push(format!("app:{}", normalize_program_id(app)));
+        }
+        StoreOp::KeepRule { stat_key, inner } | StoreOp::DeleteRule { stat_key, inner } => {
+            if let Some(k) = stat_key {
+                out.push(format!("stat:{k}"));
+            }
+            op_target_keys(inner, out);
+        }
+        StoreOp::RestoreRuleStat { stat_key, .. } => {
+            out.push(format!("stat:{stat_key}"));
+        }
+        StoreOp::PromoteStaged { queue, key, .. }
+        | StoreOp::DismissStaged { queue, key }
+        | StoreOp::RestoreStaged { queue, key, .. } => {
+            out.push(format!("staged:{queue}:{key}"));
+        }
+        StoreOp::Batch(ops) => {
+            for inner in ops {
+                op_target_keys(inner, out);
+            }
+        }
+    }
+}
+
+/// Returns true if an active history entry's target was overwritten by a later active entry.
+pub fn is_change_superseded(history: &[ChangeEntry], hist_idx: usize) -> bool {
+    let Some(entry) = history.get(hist_idx) else {
+        return false;
+    };
+    if entry.reverted || entry.forward_ops.is_empty() {
+        return false;
+    }
+    let mut keys = Vec::new();
+    for op in &entry.forward_ops {
+        op_target_keys(op, &mut keys);
+    }
+    if keys.is_empty() {
+        return false;
+    }
+    history[hist_idx + 1..].iter().any(|later| {
+        if later.reverted {
+            return false;
+        }
+        let mut later_keys = Vec::new();
+        for op in &later.forward_ops {
+            op_target_keys(op, &mut later_keys);
+        }
+        later_keys.iter().any(|k| keys.contains(k))
+    })
 }

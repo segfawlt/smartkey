@@ -188,13 +188,26 @@ impl LexiconRegistry {
     pub fn languages(&self) -> impl Iterator<Item = &str> {
         self.packs.keys().map(String::as_str)
     }
+
+    pub fn data_languages(&self) -> Vec<String> {
+        self.packs
+            .iter()
+            .filter_map(|(lang, pack)| match pack {
+                LoadedPack::Data(_) => Some(lang.clone()),
+                LoadedPack::Bridge(_) => None,
+            })
+            .collect()
+    }
 }
 
 /// Shared process-wide engine owning the zero-copy Layer 1 registry and comment-preserving `RuleStore`.
 pub struct SmartKeyEngine {
     registry: LexiconRegistry,
     vi_runtime_syllables: Option<Vec<Box<str>>>,
+    runtime_lotus_options: Option<crate::vi_telex::LotusOptions>,
     emitted_notices: BTreeSet<(String, String)>,
+    custom_dict_dirs: Option<Vec<PathBuf>>,
+    custom_bundled_fallback: bool,
     store: RuleStore,
 }
 
@@ -212,7 +225,10 @@ impl SmartKeyEngine {
         let mut engine = Self {
             registry,
             vi_runtime_syllables: None,
+            runtime_lotus_options: None,
             emitted_notices: BTreeSet::new(),
+            custom_dict_dirs: None,
+            custom_bundled_fallback: cfg!(any(feature = "bundled-en", feature = "bundled-vi")),
             store,
         };
         engine.refresh_vi_authority();
@@ -222,8 +238,35 @@ impl SmartKeyEngine {
     pub fn new_from_dirs(dirs: &[PathBuf], bundled_fallback: bool, store: RuleStore) -> Self {
         let (registry, notices) = LexiconRegistry::scan_dirs(dirs, bundled_fallback);
         let mut engine = Self::from_registry(registry, store);
+        engine.custom_dict_dirs = Some(dirs.to_vec());
+        engine.custom_bundled_fallback = bundled_fallback;
         engine.emit_notices(notices);
         engine
+    }
+
+    pub fn new_with_dict_dirs(
+        dirs: Vec<PathBuf>,
+        store: RuleStore,
+        bundled_fallback: bool,
+    ) -> Self {
+        Self::new_from_dirs(&dirs, bundled_fallback, store)
+    }
+
+    pub fn loaded_data_langs(&self) -> Vec<String> {
+        self.registry.data_languages()
+    }
+
+    pub fn set_runtime_lotus_options(&mut self, opts: Option<crate::vi_telex::LotusOptions>) {
+        self.runtime_lotus_options = opts;
+    }
+
+    pub fn effective_lotus_options(&self) -> crate::vi_telex::LotusOptions {
+        self.runtime_lotus_options
+            .unwrap_or_else(|| self.store.lotus_options())
+    }
+
+    pub fn has_vi_pack(&self) -> bool {
+        !self.active_vi_syllables().is_empty()
     }
 
     #[cfg(feature = "bundled-en")]
@@ -345,7 +388,10 @@ impl SmartKeyEngine {
 
     pub fn reload_dicts(&mut self) -> bool {
         self.store.reload_if_modified();
-        let (registry, notices) = LexiconRegistry::load_default();
+        let (registry, notices) = match &self.custom_dict_dirs {
+            Some(dirs) => LexiconRegistry::scan_dirs(dirs, self.custom_bundled_fallback),
+            None => LexiconRegistry::load_default(),
+        };
         self.emit_notices(notices);
         let loaded_any = registry.has_disk_pack();
         self.registry = registry;
@@ -493,16 +539,23 @@ impl SmartKeyEngine {
     }
 
     pub fn evaluate_token(&self, token: &str, ctx: &EvalContext<'_>) -> EvalOutcome {
-        self.evaluate_token_internal(token, ctx, true)
+        self.evaluate_token_internal_with_config(token, ctx, self.store.scorer_config(), true)
     }
 
-    /// Evaluates `token` knowing whether the host observed `fcitx5-lotus` actually mutating/composing
-    /// keys during this word (`lotus_active_on_word == false` when Lotus is in `Off`/`Default` mode
-    /// and forwarded raw ASCII keys without composing).
-    fn evaluate_token_internal(
+    pub fn evaluate_token_with_config(
         &self,
         token: &str,
         ctx: &EvalContext<'_>,
+        config: &crate::types::ScorerConfig,
+    ) -> EvalOutcome {
+        self.evaluate_token_internal_with_config(token, ctx, config, true)
+    }
+
+    fn evaluate_token_internal_with_config(
+        &self,
+        token: &str,
+        ctx: &EvalContext<'_>,
+        config: &crate::types::ScorerConfig,
         lotus_active_on_word: bool,
     ) -> EvalOutcome {
         if !self.store.compiled().enabled
@@ -516,11 +569,11 @@ impl SmartKeyEngine {
         }
 
         if self.store.active_lang().as_str() == "vi" && self.store.compiled().vi_lotus_enabled {
-            return self.evaluate_vi_lotus_token(token, ctx, lotus_active_on_word);
+            return self.evaluate_vi_lotus_token(token, ctx, config, lotus_active_on_word);
         }
 
         if let Some(scorer) = self.scorer_for(self.store.active_lang().as_str()) {
-            return scorer.evaluate(token, ctx, self.store.scorer_config(), &self.store);
+            return scorer.evaluate(token, ctx, config, &self.store);
         }
 
         self.evaluate_user_rules_only(token, ctx)
@@ -574,6 +627,7 @@ impl SmartKeyEngine {
         &self,
         token: &str,
         ctx: &EvalContext<'_>,
+        config: &crate::types::ScorerConfig,
         lotus_composing: bool,
     ) -> EvalOutcome {
         // 1. User explicit rules (`[snippets]`, `[context_corrections]`, `[corrections]`, `[lang.vi.corrections]`)
@@ -593,13 +647,15 @@ impl SmartKeyEngine {
         }
 
         let lower = token.to_lowercase();
-        let lotus_opts = self.store.lotus_options();
+        let lotus_opts = self.effective_lotus_options();
         let sim = self.simulate_vi_lotus(token, lotus_opts);
+        let sentence_cap =
+            ctx.at_sentence_start && !ctx.suppress_sentence_cap && config.auto_capitalize_sentence;
 
         // 1b. Built-in Vietnamese Shorthand Auto-Expansion (`ko -> không`, `dc -> được`, `ntn -> như thế nào`)
         //     Enabled when `expand_shorthand = true` (default). `1x BackSpace` reverts the entire expanded
         //     phrase back to the raw shorthand trigger (`is_snippet = true` when expansion contains spaces).
-        if self.store.scorer_config().expand_shorthand {
+        if config.expand_shorthand {
             let char_len = token.chars().count();
             let is_all_caps_acronym = char_len >= 2
                 && token
@@ -627,7 +683,7 @@ impl SmartKeyEngine {
                     {
                         let cap_initial = ctx.at_sentence_start
                             && !ctx.suppress_sentence_cap
-                            && self.store.scorer_config().auto_capitalize_sentence;
+                            && config.auto_capitalize_sentence;
                         return EvalOutcome::Autocorrect {
                             replacement: crate::vi_telex::project_shorthand_case(
                                 token,
@@ -661,6 +717,29 @@ impl SmartKeyEngine {
                     score: 9.5,
                     margin: 9.5,
                 };
+            }
+            if sentence_cap && ((lotus_composing && sim.is_valid_vietnamese) || self.is_vi_dict_word(&lower))
+            {
+                let base = if lotus_composing {
+                    sim.committed_at_break.as_str()
+                } else {
+                    token
+                };
+                if !base.is_empty() && base.chars().all(|c| c.is_alphabetic() && c.is_lowercase()) {
+                    let cap = crate::casing::project_case(base, true);
+                    if cap != base
+                        && !self
+                            .store
+                            .is_pair_blocked(&base.to_lowercase(), &cap.to_lowercase())
+                    {
+                        return EvalOutcome::Autocorrect {
+                            replacement: cap,
+                            kind: MatchKind::ShiftSlip,
+                            score: 3.5,
+                            margin: 3.5,
+                        };
+                    }
+                }
             }
             return EvalOutcome::Unchanged {
                 reason: MatchKind::ValidWord,
@@ -729,7 +808,7 @@ impl SmartKeyEngine {
                     {
                         if let Some(scorer) = self.scorer() {
                             if let outcome @ EvalOutcome::Autocorrect { kind, score, .. } =
-                                scorer.evaluate(token, ctx, self.store.scorer_config(), &self.store)
+                                scorer.evaluate(token, ctx, config, &self.store)
                             {
                                 if score >= 0.34
                                     && !(token.chars().count() <= 3
@@ -740,8 +819,16 @@ impl SmartKeyEngine {
                             }
                         }
                     }
+                    let mut final_rep = rescue.replacement;
+                    if sentence_cap && token.chars().all(|c| c.is_alphabetic() && c.is_lowercase())
+                    {
+                        let capped = crate::casing::project_case(&final_rep, true);
+                        if !self.store.is_pair_blocked(&lower, &capped.to_lowercase()) {
+                            final_rep = capped;
+                        }
+                    }
                     return EvalOutcome::Autocorrect {
-                        replacement: rescue.replacement,
+                        replacement: final_rep,
                         kind: MatchKind::VietnameseTelexRescue,
                         score: 9.2,
                         margin: 9.2,
@@ -771,7 +858,7 @@ impl SmartKeyEngine {
         //    `cso -> soc`, `nso -> son`, `ceo -> eco`, `prm -> rpm`) while preserving `KnownTypoDict`,
         //    contractions, shorthands, shift-slips, and `PersonalDict`.
         if let Some(scorer) = self.scorer() {
-            let outcome = scorer.evaluate(token, ctx, self.store.scorer_config(), &self.store);
+            let outcome = scorer.evaluate(token, ctx, config, &self.store);
             if token.chars().count() <= 3
                 && matches!(
                     outcome,
@@ -800,8 +887,17 @@ impl SmartKeyEngine {
     }
 
     pub fn explain_token(&self, token: &str, ctx: &EvalContext<'_>) -> Explanation {
+        self.explain_token_with_config(token, ctx, self.store.scorer_config())
+    }
+
+    pub fn explain_token_with_config(
+        &self,
+        token: &str,
+        ctx: &EvalContext<'_>,
+        config: &crate::types::ScorerConfig,
+    ) -> Explanation {
         if self.store.active_lang().as_str() == "vi" && self.store.compiled().vi_lotus_enabled {
-            let outcome = self.evaluate_token(token, ctx);
+            let outcome = self.evaluate_token_with_config(token, ctx, config);
             let mut top_candidates = Vec::new();
             if let EvalOutcome::Autocorrect {
                 ref replacement,
@@ -820,7 +916,7 @@ impl SmartKeyEngine {
                 });
             }
             if let Some(scorer) = self.scorer() {
-                let en_exp = scorer.explain(token, ctx, self.store.scorer_config(), &self.store);
+                let en_exp = scorer.explain(token, ctx, config, &self.store);
                 top_candidates.extend(en_exp.top_candidates);
             }
             return Explanation {
@@ -833,13 +929,13 @@ impl SmartKeyEngine {
         }
 
         if let Some(scorer) = self.scorer_for(self.store.active_lang().as_str()) {
-            return scorer.explain(token, ctx, self.store.scorer_config(), &self.store);
+            return scorer.explain(token, ctx, config, &self.store);
         }
         Explanation {
             input: token.to_string(),
             prev_word: ctx.prev_word.map(str::to_string),
             boundary_punct: ctx.boundary_punct,
-            outcome: self.evaluate_token(token, ctx),
+            outcome: self.evaluate_token_with_config(token, ctx, config),
             top_candidates: Vec::new(),
         }
     }
@@ -867,7 +963,7 @@ impl SmartKeyEngine {
                     .iter()
                     .any(|(k, &v)| v >= 1 && k.starts_with(&undo_prefix));
                 if !has_prior_undo {
-                    let sim = self.simulate_vi_lotus(&lower, self.store.lotus_options());
+                    let sim = self.simulate_vi_lotus(&lower, self.effective_lotus_options());
                     if sim.is_valid_vietnamese && sim.is_composed_vietnamese {
                         return LearnEvent::None;
                     }
@@ -1097,6 +1193,15 @@ pub struct SmartKeySession {
     last_contiguous: Option<ContiguousPrevWord>,
     /// Deferred manual edit waiting one word to detect `orig -> "w1 w2"` missed-space splits.
     pending_split: Option<PendingSplit>,
+    /// Mobile runtime override for sentence-start auto-capitalization (`None` = defer to `rules.toml`).
+    mobile_auto_cap_sentence: Option<bool>,
+    /// Mobile runtime toggle for double-space period insertion (`"word  "` -> `"word. "`).
+    mobile_double_space_period: bool,
+    /// When true on mobile with `lang == "vi"`, SmartKey composes Vietnamese Telex directly inside
+    /// `SmartKeySession` instead of delegating composition to an external IME like `fcitx5-lotus`.
+    mobile_self_compose_vi: bool,
+    /// Timestamp of the immediately preceding single space commit for double-space period detection.
+    last_space_ms: Option<u64>,
 }
 
 impl Default for SmartKeySession {
@@ -1122,6 +1227,142 @@ impl SmartKeySession {
             mobile_pending_undo: None,
             last_contiguous: None,
             pending_split: None,
+            mobile_auto_cap_sentence: None,
+            mobile_double_space_period: false,
+            mobile_self_compose_vi: false,
+            last_space_ms: None,
+        }
+    }
+
+    pub fn set_mobile_options(
+        &mut self,
+        auto_cap_sentence: Option<bool>,
+        double_space_period: bool,
+    ) {
+        self.mobile_auto_cap_sentence = auto_cap_sentence;
+        self.mobile_double_space_period = double_space_period;
+        if !double_space_period {
+            self.last_space_ms = None;
+        }
+    }
+
+    pub fn set_mobile_vi_composing(&mut self, enabled: bool) {
+        self.mobile_self_compose_vi = enabled;
+    }
+
+    #[inline]
+    fn is_self_composed_vi(&self, engine: &SmartKeyEngine) -> bool {
+        self.mobile_self_compose_vi
+            && self.lang.as_str() == "vi"
+            && self.lotus_composing
+            && engine.store.compiled().vi_lotus_enabled
+    }
+
+    /// Returns the inline composing preedit string for mobile adapters (`fcitx5-android`),
+    /// composing Vietnamese Telex on screen when self-composed mode is active.
+    pub fn composing_preedit(&self, engine: &SmartKeyEngine) -> Option<String> {
+        let self_vi = self.is_self_composed_vi(engine);
+        match &self.mode {
+            Mode::Composing { buf, .. } => Some(if self_vi {
+                engine
+                    .simulate_vi_lotus(buf, engine.effective_lotus_options())
+                    .preedit_before_break
+            } else {
+                buf.clone()
+            }),
+            Mode::PendingTrailingDot {
+                word,
+                dot_char,
+                post_autocorrect: None,
+                ..
+            } => {
+                let mut out = if self_vi {
+                    engine
+                        .simulate_vi_lotus(word, engine.effective_lotus_options())
+                        .committed_at_break
+                } else {
+                    word.clone()
+                };
+                out.push(*dot_char);
+                Some(out)
+            }
+            Mode::PendingSemicolon {
+                word,
+                post_autocorrect: None,
+                ..
+            } => {
+                let mut out = if self_vi {
+                    engine
+                        .simulate_vi_lotus(word, engine.effective_lotus_options())
+                        .committed_at_break
+                } else {
+                    word.clone()
+                };
+                out.push(';');
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the committed flush string when ending composition abruptly (`Enter` / `Tab` / nav),
+    /// applying auto-non-Vietnamese restoration for self-composed Vietnamese preedits.
+    pub fn composing_flush_text(&self, engine: &SmartKeyEngine) -> Option<String> {
+        let self_vi = self.is_self_composed_vi(engine);
+        match &self.mode {
+            Mode::Composing { buf, .. } => Some(if self_vi {
+                engine
+                    .simulate_vi_lotus(buf, engine.effective_lotus_options())
+                    .committed_at_break
+            } else {
+                buf.clone()
+            }),
+            Mode::PendingTrailingDot {
+                word,
+                dot_char,
+                post_autocorrect: None,
+                ..
+            } => {
+                let mut out = if self_vi {
+                    engine
+                        .simulate_vi_lotus(word, engine.effective_lotus_options())
+                        .committed_at_break
+                } else {
+                    word.clone()
+                };
+                out.push(*dot_char);
+                Some(out)
+            }
+            Mode::PendingSemicolon {
+                word,
+                post_autocorrect: None,
+                ..
+            } => {
+                let mut out = if self_vi {
+                    engine
+                        .simulate_vi_lotus(word, engine.effective_lotus_options())
+                        .committed_at_break
+                } else {
+                    word.clone()
+                };
+                out.push(';');
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    fn effective_scorer_config<'a>(
+        &self,
+        base: &'a crate::types::ScorerConfig,
+    ) -> std::borrow::Cow<'a, crate::types::ScorerConfig> {
+        match self.mobile_auto_cap_sentence {
+            Some(v) if v != base.auto_capitalize_sentence => {
+                let mut cfg = base.clone();
+                cfg.auto_capitalize_sentence = v;
+                std::borrow::Cow::Owned(cfg)
+            }
+            _ => std::borrow::Cow::Borrowed(base),
         }
     }
 
@@ -1256,6 +1497,7 @@ impl SmartKeySession {
         self.mobile_pending_undo = None;
         self.last_contiguous = None;
         self.pending_split = None;
+        self.last_space_ms = None;
     }
 
     /// Reconciles the shadow buffer when the client notifies `InputContextSurroundingTextUpdated`
@@ -1366,7 +1608,7 @@ impl SmartKeySession {
                         .unwrap_or("");
                     if self.lang.as_str() == "vi" && self.lotus_composing {
                         let preedit = engine
-                            .simulate_vi_lotus(buf, engine.store.lotus_options())
+                            .simulate_vi_lotus(buf, engine.effective_lotus_options())
                             .preedit_before_break;
                         !tail_token_matches(tail_token, buf)
                             && !tail_token_matches(tail_token, &preedit)
@@ -1625,6 +1867,7 @@ impl SmartKeySession {
 
         match key {
             KeyInput::NavOrClick | KeyInput::Tab => {
+                self.last_space_ms = None;
                 let mut events = Vec::new();
                 self.flush_pending_split(engine, None, &mut events);
                 if let Mode::EditingRestored {
@@ -1645,10 +1888,12 @@ impl SmartKeySession {
                 SessionOutput::with_events(events)
             }
             KeyInput::FocusLost => {
+                self.last_space_ms = None;
                 let events = self.reset(engine);
                 SessionOutput::with_events(events)
             }
             KeyInput::Enter => {
+                self.last_space_ms = None;
                 // Never mutate text on `Enter` so chat messages (Discord/Telegram/Slack) are never
                 // unexpectedly altered at submit time without an undo opportunity.
                 let mut events = Vec::new();
@@ -1663,8 +1908,14 @@ impl SmartKeySession {
                 self.in_markdown_code = false;
                 SessionOutput::with_events(events)
             }
-            KeyInput::BackSpace => self.handle_backspace(engine, now_ms),
-            KeyInput::CtrlBackSpace => self.handle_ctrl_backspace(engine),
+            KeyInput::BackSpace => {
+                self.last_space_ms = None;
+                self.handle_backspace(engine, now_ms)
+            }
+            KeyInput::CtrlBackSpace => {
+                self.last_space_ms = None;
+                self.handle_ctrl_backspace(engine)
+            }
             KeyInput::Char(ch) => self.handle_char(engine, ch, now_ms),
         }
     }
@@ -1744,11 +1995,16 @@ impl SmartKeySession {
                             in_markdown_code: self.in_markdown_code,
                             profile: self.profile,
                         };
+                        let eff_cfg = self.effective_scorer_config(engine.store.scorer_config());
                         if let EvalOutcome::Unchanged {
                             do_not_learn: false,
                             ..
-                        } = engine.evaluate_token_internal(&buf, &ctx, self.lotus_composing)
-                        {
+                        } = engine.evaluate_token_internal_with_config(
+                            &buf,
+                            &ctx,
+                            &eff_cfg,
+                            self.lotus_composing,
+                        ) {
                             self.flush_pending_unknown(engine, events);
                             self.pending_unknown = Some((self.lang.clone(), buf));
                         }
@@ -1821,10 +2077,12 @@ impl SmartKeySession {
                                 in_markdown_code: self.in_markdown_code,
                                 profile: self.profile,
                             };
+                            let eff_cfg =
+                                self.effective_scorer_config(engine.store.scorer_config());
                             if let EvalOutcome::Unchanged {
                                 do_not_learn: false,
                                 ..
-                            } = engine.evaluate_token(&buf, &ctx)
+                            } = engine.evaluate_token_with_config(&buf, &ctx, &eff_cfg)
                             {
                                 self.flush_pending_unknown(engine, events);
                                 self.pending_unknown = Some((self.lang.clone(), buf));
@@ -1840,10 +2098,11 @@ impl SmartKeySession {
                         in_markdown_code: self.in_markdown_code,
                         profile: self.profile,
                     };
+                    let eff_cfg = self.effective_scorer_config(engine.store.scorer_config());
                     if let EvalOutcome::Unchanged {
                         do_not_learn: false,
                         ..
-                    } = engine.evaluate_token(&buf, &ctx)
+                    } = engine.evaluate_token_with_config(&buf, &ctx, &eff_cfg)
                     {
                         self.flush_pending_unknown(engine, events);
                         self.pending_unknown = Some((self.lang.clone(), buf));
@@ -2222,23 +2481,31 @@ impl SmartKeySession {
                         }
                     }
                     if self.lang.as_str() == "vi" && self.lotus_composing {
-                        let opts = engine.store.lotus_options();
-                        let before_screen = engine
-                            .simulate_vi_lotus(&buf, opts)
-                            .preedit_before_break
-                            .chars()
-                            .count();
-                        buf.pop();
-                        while !buf.is_empty() {
-                            let after_screen = engine
+                        let opts = engine.effective_lotus_options();
+                        if self.mobile_self_compose_vi {
+                            buf = crate::vi_telex::backspace_telex_keys(
+                                &buf,
+                                opts,
+                                engine.active_vi_syllables(),
+                            );
+                        } else {
+                            let before_screen = engine
                                 .simulate_vi_lotus(&buf, opts)
                                 .preedit_before_break
                                 .chars()
                                 .count();
-                            if after_screen < before_screen {
-                                break;
-                            }
                             buf.pop();
+                            while !buf.is_empty() {
+                                let after_screen = engine
+                                    .simulate_vi_lotus(&buf, opts)
+                                    .preedit_before_break
+                                    .chars()
+                                    .count();
+                                if after_screen < before_screen {
+                                    break;
+                                }
+                                buf.pop();
+                            }
                         }
                     } else {
                         buf.pop();
@@ -2434,6 +2701,7 @@ impl SmartKeySession {
     }
 
     fn handle_char(&mut self, engine: &mut SmartKeyEngine, ch: char, now_ms: u64) -> SessionOutput {
+        let prev_space_ms = self.last_space_ms.take();
         // Backtick toggles inline Markdown code immunity (`` `code` ``)
         if ch == '`' {
             let mut learn_events = Vec::new();
@@ -2597,6 +2865,9 @@ impl SmartKeySession {
                         self.last_contiguous = None;
                     }
                     if is_space && !buf.is_empty() {
+                        if is_pure_space {
+                            self.last_space_ms = Some(now_ms);
+                        }
                         self.mode = Mode::AfterWord {
                             word: buf,
                             prev_word_before,
@@ -2669,11 +2940,17 @@ impl SmartKeySession {
                                     in_markdown_code: self.in_markdown_code,
                                     profile: self.profile,
                                 };
+                                let eff_cfg =
+                                    self.effective_scorer_config(engine.store.scorer_config());
                                 if let EvalOutcome::Unchanged {
                                     do_not_learn: false,
                                     ..
-                                } = engine.evaluate_token_internal(&buf, &ctx, self.lotus_composing)
-                                {
+                                } = engine.evaluate_token_internal_with_config(
+                                    &buf,
+                                    &ctx,
+                                    &eff_cfg,
+                                    self.lotus_composing,
+                                ) {
                                     self.flush_pending_unknown(engine, &mut learn_events);
                                     self.pending_unknown = Some((self.lang.clone(), buf.clone()));
                                 }
@@ -2697,6 +2974,9 @@ impl SmartKeySession {
                         self.last_contiguous = None;
                     }
                     if is_space && !buf.is_empty() {
+                        if is_pure_space {
+                            self.last_space_ms = Some(now_ms);
+                        }
                         self.mode = Mode::AfterWord {
                             word: buf,
                             prev_word_before,
@@ -2870,20 +3150,34 @@ impl SmartKeySession {
                 origin,
             } => {
                 if ch == '.' || ch == ':' {
+                    let on_screen_word_chars = self.is_self_composed_vi(engine).then(|| {
+                        engine
+                            .simulate_vi_lotus(&buf, engine.effective_lotus_options())
+                            .committed_at_break
+                            .chars()
+                            .count()
+                    });
                     self.mode = Mode::PendingTrailingDot {
                         word: buf,
                         peak_before_bs,
                         dot_char: ch,
-                        on_screen_word_chars: None,
+                        on_screen_word_chars,
                         post_autocorrect: None,
                     };
                     return SessionOutput::passthrough();
                 }
                 if ch == ';' {
+                    let on_screen_word_chars = self.is_self_composed_vi(engine).then(|| {
+                        engine
+                            .simulate_vi_lotus(&buf, engine.effective_lotus_options())
+                            .committed_at_break
+                            .chars()
+                            .count()
+                    });
                     self.mode = Mode::PendingSemicolon {
                         word: buf,
                         peak_before_bs,
-                        on_screen_word_chars: None,
+                        on_screen_word_chars,
                         post_autocorrect: None,
                     };
                     return SessionOutput::passthrough();
@@ -2922,6 +3216,34 @@ impl SmartKeySession {
                 corrected_at_ms,
                 was_space_fix,
             } => {
+                if ch == ' '
+                    && self.mobile_double_space_period
+                    && self.profile != AppProfile::Bypass
+                    && !self.in_markdown_code
+                    && prev_space_ms.is_some_and(|t| now_ms.saturating_sub(t) <= 500)
+                    && trailing_boundaries == " "
+                    && applied.chars().last().is_some_and(char::is_alphanumeric)
+                {
+                    self.last_contiguous = None;
+                    self.update_context_after_commit(engine, &applied, Some('.'), true);
+                    self.mode = Mode::JustAutocorrected {
+                        raw_typed,
+                        applied,
+                        prev_word_before,
+                        trailing_boundaries: ". ".to_string(),
+                        is_snippet,
+                        corrected_at_ms,
+                        was_space_fix,
+                    };
+                    return SessionOutput {
+                        action: SessionAction::Replace {
+                            delete_chars: 1,
+                            insert: ". ".to_string(),
+                        },
+                        matched_kind: None,
+                        learn_events,
+                    };
+                }
                 if (ch == ' ' || ch == '\t')
                     && !trailing_boundaries.ends_with(' ')
                     && !trailing_boundaries.ends_with('\t')
@@ -3026,6 +3348,28 @@ impl SmartKeySession {
                 prev_pair,
                 trailing_spaces,
             } => {
+                if ch == ' '
+                    && trailing_spaces == 1
+                    && self.mobile_double_space_period
+                    && self.profile != AppProfile::Bypass
+                    && !self.in_markdown_code
+                    && prev_space_ms.is_some_and(|t| now_ms.saturating_sub(t) <= 500)
+                    && word.chars().last().is_some_and(char::is_alphanumeric)
+                {
+                    self.flush_pending_split(engine, None, &mut learn_events);
+                    self.flush_pending_unknown(engine, &mut learn_events);
+                    self.last_contiguous = None;
+                    self.update_context_after_commit(engine, &word, Some('.'), true);
+                    self.mode = Mode::Idle;
+                    return SessionOutput {
+                        action: SessionAction::Replace {
+                            delete_chars: 1,
+                            insert: ". ".to_string(),
+                        },
+                        matched_kind: None,
+                        learn_events,
+                    };
+                }
                 if ch == ' ' || ch == '\t' {
                     self.flush_pending_split(engine, None, &mut learn_events);
                     self.last_contiguous = None;
@@ -3098,7 +3442,7 @@ impl SmartKeySession {
         if self.lang.as_str() != "vi" || !crate::vi_telex::has_any_vietnamese_rune(orig_word) {
             return;
         }
-        let opts = engine.store.lotus_options();
+        let opts = engine.effective_lotus_options();
         let buf_sim = engine.simulate_vi_lotus(new_buf, opts);
         let cand_ascii =
             if !buf_sim.is_composed_vietnamese && buf_sim.preedit_before_break.is_ascii() {
@@ -3198,7 +3542,7 @@ impl SmartKeySession {
             }
         };
 
-        let opts = engine.store.lotus_options();
+        let opts = engine.effective_lotus_options();
         let sim = engine.simulate_vi_lotus(&word, opts);
         let mut expected_commit = String::with_capacity(sim.committed_at_break.len() + 4);
         expected_commit.push_str(&sim.committed_at_break);
@@ -3275,6 +3619,7 @@ impl SmartKeySession {
         mut learn_events: Vec<LearnEvent>,
     ) -> SessionOutput {
         self.flush_pending_unknown(engine, &mut learn_events);
+        let self_vi = self.is_self_composed_vi(engine);
         let is_trigger_space = trigger_ch == ' ' || trigger_ch == '\t';
         let is_pure_space = trigger_ch == ' ' && prior_punct.is_none();
         let effective_punct = prior_punct.or(if is_trigger_space {
@@ -3282,6 +3627,14 @@ impl SmartKeySession {
         } else {
             Some(trigger_ch)
         });
+        let make_trailing_boundaries = |prior: Option<char>, trig: char| -> String {
+            let mut tb = String::with_capacity(2);
+            if let Some(p) = prior {
+                tb.push(p);
+            }
+            tb.push(trig);
+            tb
+        };
         let prev_before = self.prev_word.clone();
         let prev_at_sentence_start = self.at_sentence_start && !self.suppress_sentence_cap;
         let prev_pair_for_after = self
@@ -3294,8 +3647,14 @@ impl SmartKeySession {
         // The user ALREADY manually edited this word mid-flight; learn from `(peak -> word)` and
         // do not overwrite their fresh manual edit with statistical guesses!
         if let Some(peak) = peak_before_bs {
-            if !word.is_empty() {
-                self.flush_pending_split(engine, Some(&word), &mut learn_events);
+            let self_vi_sim = self_vi
+                .then(|| engine.simulate_vi_lotus(&word, engine.effective_lotus_options()));
+            let final_word = self_vi_sim
+                .as_ref()
+                .map(|s| s.committed_at_break.clone())
+                .unwrap_or_else(|| word.clone());
+            if !final_word.is_empty() {
+                self.flush_pending_split(engine, Some(&final_word), &mut learn_events);
             } else {
                 self.flush_pending_split(engine, None, &mut learn_events);
             }
@@ -3341,26 +3700,33 @@ impl SmartKeySession {
                     in_markdown_code: self.in_markdown_code,
                     profile: self.profile,
                 };
+                let eff_cfg = self.effective_scorer_config(engine.store.scorer_config());
                 if let EvalOutcome::Unchanged {
                     do_not_learn: false,
                     ..
-                } = engine.evaluate_token_internal(&word, &ctx, self.lotus_composing)
-                {
-                    self.pending_unknown = Some((self.lang.clone(), word.clone()));
+                } = engine.evaluate_token_internal_with_config(
+                    &word,
+                    &ctx,
+                    &eff_cfg,
+                    self.lotus_composing,
+                ) {
+                    self.pending_unknown = Some((self.lang.clone(), final_word.clone()));
                 }
             }
             self.update_context_after_commit(
                 engine,
-                &word,
+                &final_word,
                 effective_punct,
                 is_trigger_space && prior_punct.is_none(),
             );
-            if is_pure_space && !word.is_empty() && !word.chars().any(char::is_whitespace)
+            if is_pure_space
+                && !final_word.is_empty()
+                && !final_word.chars().any(char::is_whitespace)
                 && self.lang.as_str() != "vi"
             {
                 self.last_contiguous = Some(ContiguousPrevWord {
-                    raw_typed: word.clone(),
-                    on_screen: word.clone(),
+                    raw_typed: final_word.clone(),
+                    on_screen: final_word.clone(),
                     prev_before: prev_before.clone(),
                     space_count: 1,
                     at_sentence_start: prev_at_sentence_start,
@@ -3369,11 +3735,30 @@ impl SmartKeySession {
                 self.last_contiguous = None;
             }
             if is_trigger_space && prior_punct.is_none() {
+                if is_pure_space {
+                    self.last_space_ms = Some(now_ms);
+                }
                 self.mode = Mode::AfterWord {
-                    word,
+                    word: final_word.clone(),
                     prev_word_before: prev_before,
                     prev_pair: prev_pair_for_after,
                     trailing_spaces: 1,
+                };
+            }
+            if let Some(sim) = self_vi_sim {
+                let trailing_boundaries = make_trailing_boundaries(prior_punct, trigger_ch);
+                let delete_chars =
+                    on_screen_word_override.unwrap_or(sim.screen_chars) + extra_buffered_chars;
+                return SessionOutput {
+                    action: SessionAction::Replace {
+                        delete_chars,
+                        insert: format!("{final_word}{trailing_boundaries}"),
+                    },
+                    matched_kind: None,
+                    learn_events: learn_events
+                        .into_iter()
+                        .filter(|e| !matches!(e, LearnEvent::None))
+                        .collect(),
                 };
             }
             return SessionOutput::with_events(learn_events);
@@ -3387,14 +3772,15 @@ impl SmartKeySession {
             in_markdown_code: self.in_markdown_code,
             profile: self.profile,
         };
+        let eff_cfg = self.effective_scorer_config(engine.store.scorer_config()).into_owned();
 
         let is_vi_lotus = self.lang.as_str() == "vi" && engine.store.compiled().vi_lotus_enabled;
-        let lotus_opts = engine.store.lotus_options();
+        let lotus_opts = engine.effective_lotus_options();
         let vi_sim = if is_vi_lotus && self.lotus_composing {
             let sim = engine.simulate_vi_lotus(&word, lotus_opts);
             // If Lotus itself is performing a uinput fallback burst on an unfiltered test path,
             // step aside until `on_lotus_boundary_commit` delivers the completed commit.
-            if sim.needs_uinput_restore_on_break && !boundary_already_committed {
+            if sim.needs_uinput_restore_on_break && !boundary_already_committed && !self_vi {
                 self.update_context_after_commit(
                     engine,
                     &sim.committed_at_break,
@@ -3404,12 +3790,27 @@ impl SmartKeySession {
                 return SessionOutput::with_events(learn_events);
             }
             let composed_lower = sim.committed_at_break.to_lowercase();
+            let needs_sentence_cap = prev_at_sentence_start
+                && eff_cfg.auto_capitalize_sentence
+                && sim
+                    .committed_at_break
+                    .chars()
+                    .all(|c| c.is_alphabetic() && c.is_lowercase());
             // If Lotus already composed a valid Vietnamese word with Vietnamese runes (e.g. `"tiếng"`),
-            // leave it untouched unless `telex_passthrough` or the English-Sentence Momentum Shield applies.
+            // leave it untouched unless `telex_passthrough`, sentence auto-cap, or the Momentum Shield applies.
             if sim.is_valid_vietnamese
                 && sim.is_composed_vietnamese
+                && !needs_sentence_cap
                 && !engine.should_passthrough_telex(&word, &ctx, &composed_lower)
             {
+                let trailing_boundaries = make_trailing_boundaries(prior_punct, trigger_ch);
+                let insert = if self_vi {
+                    Some(format!("{}{trailing_boundaries}", sim.committed_at_break))
+                } else {
+                    None
+                };
+                let delete_chars =
+                    on_screen_word_override.unwrap_or(sim.screen_chars) + extra_buffered_chars;
                 self.update_context_after_commit(
                     engine,
                     &sim.committed_at_break,
@@ -3417,6 +3818,9 @@ impl SmartKeySession {
                     is_trigger_space && prior_punct.is_none(),
                 );
                 if is_trigger_space && prior_punct.is_none() {
+                    if is_pure_space {
+                        self.last_space_ms = Some(now_ms);
+                    }
                     self.mode = Mode::AfterWord {
                         word: sim.committed_at_break,
                         prev_word_before: prev_before,
@@ -3424,14 +3828,28 @@ impl SmartKeySession {
                         trailing_spaces: 1,
                     };
                 }
-                return SessionOutput::with_events(learn_events);
+                return match insert {
+                    Some(insert) => SessionOutput {
+                        action: SessionAction::Replace {
+                            delete_chars,
+                            insert,
+                        },
+                        matched_kind: None,
+                        learn_events: learn_events
+                            .into_iter()
+                            .filter(|e| !matches!(e, LearnEvent::None))
+                            .collect(),
+                    },
+                    None => SessionOutput::with_events(learn_events),
+                };
             }
             Some(sim)
         } else {
             None
         };
 
-        let outcome = engine.evaluate_token_internal(&word, &ctx, self.lotus_composing);
+        let outcome =
+            engine.evaluate_token_internal_with_config(&word, &ctx, &eff_cfg, self.lotus_composing);
 
         // Layer 1 cross-space resegmentation (`addi n -> add in`, `theo ther -> the other`,
         // `cany ou -> can you`, `th e -> the`) for direct-keyboard Latin/English.
@@ -3456,7 +3874,7 @@ impl SmartKeySession {
                     &word,
                     last.prev_before.as_deref(),
                     last.at_sentence_start,
-                    engine.store.scorer_config(),
+                    &eff_cfg,
                     &engine.store,
                 ) {
                     let wins = match &outcome {
@@ -3590,9 +4008,17 @@ impl SmartKeySession {
                     base_chars + extra_buffered_chars + usize::from(boundary_already_committed);
 
                 // For a `telex_passthrough` / Momentum-Shield restore (`"of"` replacing `"ò"`),
-                // `1x BackSpace` should revert back to Lotus's Vietnamese rune (`"ò"`).
+                // or sentence-start auto-capitalization of a valid Vietnamese word (`"Chào"` from `"chào"`),
+                // `1x BackSpace` reverts to the lowercase/composed form.
                 let undo_raw_typed = match &vi_sim {
-                    Some(s) if s.is_composed_vietnamese && replacement == word => {
+                    Some(s)
+                        if s.is_composed_vietnamese
+                            && (replacement == word
+                                || (kind == MatchKind::ShiftSlip
+                                    && s.is_valid_vietnamese
+                                    && replacement.to_lowercase()
+                                        == s.committed_at_break.to_lowercase())) =>
+                    {
                         s.committed_at_break.clone()
                     }
                     _ => word,
@@ -3621,6 +4047,9 @@ impl SmartKeySession {
                 }
                 let was_space_fix =
                     matches!(kind, MatchKind::SpaceShift | MatchKind::MissedSpaceSplit);
+                if is_pure_space {
+                    self.last_space_ms = Some(now_ms);
+                }
                 self.mode = Mode::JustAutocorrected {
                     raw_typed: undo_raw_typed,
                     applied: replacement,
@@ -3685,12 +4114,11 @@ impl SmartKeySession {
                                 let explanation = scorer.explain(
                                     &word,
                                     &ctx,
-                                    engine.store.scorer_config(),
+                                    &eff_cfg,
                                     &engine.store,
                                 );
-                                let (thresh, _) = crate::scorer::LatinScorer::thresholds(
-                                    engine.store.scorer_config().aggressiveness,
-                                );
+                                let (thresh, _) =
+                                    crate::scorer::LatinScorer::thresholds(eff_cfg.aggressiveness);
                                 let (cand, score) = match explanation.top_candidates.first() {
                                     Some(c) => (Some(c.replacement.clone()), c.score),
                                     None => (None, 0.0),
@@ -3716,7 +4144,7 @@ impl SmartKeySession {
                                 let alt = scorer.find_real_word_context_alternative(
                                     &word,
                                     prev,
-                                    engine.store.scorer_config(),
+                                    &eff_cfg,
                                     &engine.store,
                                 );
                                 if let Some((cand, cand_bg, typed_bg)) = alt {
@@ -3734,6 +4162,12 @@ impl SmartKeySession {
                         engine.store.log_word_unchanged(&word, reason);
                     }
                 }
+                let base_chars = on_screen_word_override.unwrap_or_else(|| {
+                    vi_sim
+                        .as_ref()
+                        .map(|s| s.screen_chars)
+                        .unwrap_or_else(|| word.chars().count())
+                });
                 let on_screen_final = vi_sim
                     .as_ref()
                     .map(|s| s.committed_at_break.clone())
@@ -3764,7 +4198,16 @@ impl SmartKeySession {
                 } else {
                     self.last_contiguous = None;
                 }
+                let insert_self_vi = if self_vi {
+                    let trailing_boundaries = make_trailing_boundaries(prior_punct, trigger_ch);
+                    Some(format!("{on_screen_final}{trailing_boundaries}"))
+                } else {
+                    None
+                };
                 if is_trigger_space && prior_punct.is_none() {
+                    if is_pure_space {
+                        self.last_space_ms = Some(now_ms);
+                    }
                     self.mode = Mode::AfterWord {
                         word: on_screen_final,
                         prev_word_before: prev_before,
@@ -3772,9 +4215,291 @@ impl SmartKeySession {
                         trailing_spaces: 1,
                     };
                 }
-                SessionOutput::with_events(learn_events)
+                match insert_self_vi {
+                    Some(insert) => SessionOutput {
+                        action: SessionAction::Replace {
+                            delete_chars: base_chars + extra_buffered_chars,
+                            insert,
+                        },
+                        matched_kind: None,
+                        learn_events: learn_events
+                            .into_iter()
+                            .filter(|e| !matches!(e, LearnEvent::None))
+                            .collect(),
+                    },
+                    None => SessionOutput::with_events(learn_events),
+                }
             }
         }
+    }
+
+    // =========================================================================
+    // Mobile Preedit Candidate Bar Helpers (`fcitx5-android` / candidate strip)
+    // =========================================================================
+
+    pub fn suggest_composing_candidates(
+        &self,
+        engine: &SmartKeyEngine,
+        max_candidates: usize,
+    ) -> Vec<String> {
+        if max_candidates == 0
+            || !engine.store.compiled().enabled
+            || self.profile == AppProfile::Bypass
+            || self.in_markdown_code
+        {
+            return Vec::new();
+        }
+        let buf = match &self.mode {
+            Mode::Composing { buf, .. }
+            | Mode::EditingRestored { buf, .. }
+            | Mode::EditingPrevious { buf, .. } => buf.as_str(),
+            _ => return Vec::new(),
+        };
+        if buf.is_empty() {
+            return Vec::new();
+        }
+
+        let self_vi_composing =
+            self.is_self_composed_vi(engine) && matches!(self.mode, Mode::Composing { .. });
+        let display_preedit: std::borrow::Cow<'_, str> = if self_vi_composing {
+            std::borrow::Cow::Owned(
+                engine
+                    .simulate_vi_lotus(buf, engine.effective_lotus_options())
+                    .preedit_before_break,
+            )
+        } else {
+            std::borrow::Cow::Borrowed(buf)
+        };
+
+        let ctx = EvalContext {
+            prev_word: self.prev_word.as_deref(),
+            boundary_punct: None,
+            at_sentence_start: self.at_sentence_start,
+            suppress_sentence_cap: self.suppress_sentence_cap,
+            in_markdown_code: self.in_markdown_code,
+            profile: self.profile,
+        };
+        let eff_cfg = self.effective_scorer_config(engine.store.scorer_config());
+        let exp = engine.explain_token_with_config(buf, &ctx, &eff_cfg);
+        let buf_lower = buf.to_lowercase();
+        let display_lower = display_preedit.to_lowercase();
+
+        let mut out = Vec::with_capacity(max_candidates);
+        if let EvalOutcome::Autocorrect { replacement, .. } = exp.outcome {
+            if replacement != buf
+                && replacement != display_preedit.as_ref()
+                && !engine
+                    .store
+                    .is_pair_blocked(&buf_lower, &replacement.to_lowercase())
+            {
+                out.push(replacement);
+            }
+        }
+        let known_english_escape = self_vi_composing
+            && buf != display_preedit.as_ref()
+            && engine.is_known_english_or_personal_for_passthrough(&buf_lower)
+            && !engine.store.is_pair_blocked(&display_lower, &buf_lower);
+        if known_english_escape && !out.iter().any(|existing| existing == buf) {
+            out.push(buf.to_string());
+        }
+        for cand in exp.top_candidates {
+            if out.len() >= max_candidates {
+                break;
+            }
+            if cand.replacement == buf
+                || cand.replacement == display_preedit.as_ref()
+                || out.iter().any(|existing| existing == &cand.replacement)
+                || engine
+                    .store
+                    .is_pair_blocked(&buf_lower, &cand.replacement.to_lowercase())
+            {
+                continue;
+            }
+            out.push(cand.replacement);
+        }
+        if self_vi_composing
+            && !known_english_escape
+            && buf != display_preedit.as_ref()
+            && out.len() < max_candidates
+            && !out.iter().any(|existing| existing == buf)
+        {
+            out.push(buf.to_string());
+        }
+        out.truncate(max_candidates);
+        out
+    }
+
+    pub fn select_composing_candidate(
+        &mut self,
+        engine: &mut SmartKeyEngine,
+        selected: &str,
+        append_space: bool,
+        now_ms: u64,
+    ) -> Option<String> {
+        if selected.is_empty() {
+            return None;
+        }
+        let self_vi_composing =
+            self.is_self_composed_vi(engine) && matches!(self.mode, Mode::Composing { .. });
+        let mode = std::mem::replace(&mut self.mode, Mode::Idle);
+        let (raw_typed, prev_word_before) = match mode {
+            Mode::Composing { buf, .. } => (buf, self.prev_word.clone()),
+            Mode::EditingRestored {
+                raw_typed,
+                prev_word_before,
+                ..
+            } => (raw_typed, prev_word_before),
+            Mode::EditingPrevious {
+                orig_word,
+                prev_word_before,
+                ..
+            } => (orig_word, prev_word_before),
+            other => {
+                self.mode = other;
+                return None;
+            }
+        };
+
+        engine.store.set_active_lang(self.lang.clone());
+        engine.store.set_current_app(self.app.as_deref());
+        let ctx = EvalContext {
+            prev_word: prev_word_before.as_deref(),
+            boundary_punct: None,
+            at_sentence_start: self.at_sentence_start,
+            suppress_sentence_cap: self.suppress_sentence_cap,
+            in_markdown_code: self.in_markdown_code,
+            profile: self.profile,
+        };
+        let eff_cfg = self
+            .effective_scorer_config(engine.store.scorer_config())
+            .into_owned();
+        let auto_outcome = engine.evaluate_token_with_config(&raw_typed, &ctx, &eff_cfg);
+
+        let mut dummy = Vec::new();
+        self.flush_pending_split(engine, None, &mut dummy);
+        self.flush_pending_unknown(engine, &mut dummy);
+        self.last_key_ms = now_ms;
+        self.last_contiguous = None;
+
+        if self_vi_composing {
+            let sim = engine.simulate_vi_lotus(&raw_typed, engine.effective_lotus_options());
+            let preedit = sim.preedit_before_break;
+            if selected == raw_typed && raw_typed != preedit {
+                if sim.is_composed_vietnamese {
+                    Self::maybe_stage_vi_passthrough_candidate(
+                        engine,
+                        &raw_typed,
+                        &sim.committed_at_break.to_lowercase(),
+                    );
+                }
+                if let EvalOutcome::Autocorrect { replacement, .. } = &auto_outcome {
+                    if replacement != selected {
+                        let _ = self.on_mobile_undo_keep(engine, &raw_typed, replacement);
+                    }
+                }
+                self.update_context_after_commit(engine, selected, None, append_space);
+                self.mode = if append_space {
+                    Mode::AfterWord {
+                        word: selected.to_string(),
+                        prev_word_before,
+                        prev_pair: None,
+                        trailing_spaces: 1,
+                    }
+                } else {
+                    Mode::Idle
+                };
+            } else if selected == preedit {
+                if let EvalOutcome::Autocorrect { replacement, .. } = &auto_outcome {
+                    if replacement != selected {
+                        let _ = self.on_mobile_undo_keep(engine, &raw_typed, replacement);
+                    }
+                } else if !sim.is_valid_vietnamese {
+                    let _ = engine.record_untouched_unknown_token(&self.lang, &preedit);
+                    let _ = engine.store.flush_dirty_state();
+                }
+                self.update_context_after_commit(engine, selected, None, append_space);
+                self.mode = if append_space {
+                    Mode::AfterWord {
+                        word: selected.to_string(),
+                        prev_word_before,
+                        prev_pair: None,
+                        trailing_spaces: 1,
+                    }
+                } else {
+                    Mode::Idle
+                };
+            } else {
+                let undo_raw = if sim.is_valid_vietnamese && sim.is_composed_vietnamese {
+                    preedit
+                } else {
+                    raw_typed
+                };
+                self.update_context_after_commit(engine, selected, None, append_space);
+                self.mode = Mode::JustAutocorrected {
+                    raw_typed: undo_raw,
+                    applied: selected.to_string(),
+                    prev_word_before,
+                    trailing_boundaries: if append_space {
+                        " ".to_string()
+                    } else {
+                        String::new()
+                    },
+                    is_snippet: selected.contains(' '),
+                    corrected_at_ms: now_ms,
+                    was_space_fix: false,
+                };
+                let _ = engine.store.flush_dirty_state();
+            }
+        } else if selected == raw_typed {
+            if let EvalOutcome::Autocorrect { replacement, .. } = auto_outcome {
+                if replacement != raw_typed {
+                    let _ = self.on_mobile_undo_keep(engine, &raw_typed, &replacement);
+                }
+            } else if matches!(
+                auto_outcome,
+                EvalOutcome::Unchanged {
+                    do_not_learn: false,
+                    ..
+                }
+            ) {
+                let _ = engine.record_untouched_unknown_token(&self.lang, &raw_typed);
+                let _ = engine.store.flush_dirty_state();
+            }
+            self.update_context_after_commit(engine, selected, None, append_space);
+            self.mode = if append_space {
+                Mode::AfterWord {
+                    word: selected.to_string(),
+                    prev_word_before,
+                    prev_pair: None,
+                    trailing_spaces: 1,
+                }
+            } else {
+                Mode::Idle
+            };
+        } else {
+            self.update_context_after_commit(engine, selected, None, append_space);
+            self.mode = Mode::JustAutocorrected {
+                raw_typed,
+                applied: selected.to_string(),
+                prev_word_before,
+                trailing_boundaries: if append_space {
+                    " ".to_string()
+                } else {
+                    String::new()
+                },
+                is_snippet: selected.contains(' '),
+                corrected_at_ms: now_ms,
+                was_space_fix: false,
+            };
+            let _ = engine.store.flush_dirty_state();
+        }
+        self.last_space_ms = if append_space { Some(now_ms) } else { None };
+
+        Some(if append_space {
+            format!("{selected} ")
+        } else {
+            selected.to_string()
+        })
     }
 
     // =========================================================================
@@ -4325,5 +5050,381 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dict_dir);
         let _ = std::fs::remove_dir_all(&legacy_dir);
         let _ = std::fs::remove_dir_all(&log_dir);
+    }
+
+    #[test]
+    fn mobile_double_space_period_and_auto_cap_sentence_override() {
+        fn feed_at(
+            session: &mut SmartKeySession,
+            engine: &mut SmartKeyEngine,
+            buf: &mut String,
+            text: &str,
+            mut t_ms: u64,
+        ) -> u64 {
+            for ch in text.chars() {
+                t_ms += 40;
+                let out = session.process_key(engine, KeyInput::Char(ch), t_ms);
+                apply_key_to_buffer(buf, KeyInput::Char(ch), &out.action);
+            }
+            t_ms
+        }
+
+        let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+        let mut session = SmartKeySession::new();
+        session.set_mobile_options(Some(true), true);
+
+        let mut buf = String::new();
+        let mut t = feed_at(&mut session, &mut engine, &mut buf, "hello  world ", 100);
+        assert_eq!(buf, "Hello. World ");
+
+        // Triple space must NOT emit a second period (`hello   ` -> `Hello.  `).
+        buf.clear();
+        session.reset(&mut engine);
+        session.set_mobile_options(Some(true), true);
+        t = feed_at(&mut session, &mut engine, &mut buf, "hello   ", t + 100);
+        assert_eq!(buf, "Hello.  ");
+
+        // Double space right after autocorrected word: `teh  ` -> `The. `
+        buf.clear();
+        session.reset(&mut engine);
+        session.set_mobile_options(Some(true), true);
+        t = feed_at(&mut session, &mut engine, &mut buf, "teh  next ", t + 100);
+        assert_eq!(buf, "The. Next ");
+
+        // Abbreviation suppresses sentence auto-cap after double-space period (`e.g  foo `).
+        buf.clear();
+        session.reset(&mut engine);
+        session.set_mobile_options(Some(true), true);
+        let _ = feed_at(&mut session, &mut engine, &mut buf, "e.g  foo ", t + 100);
+        assert_eq!(buf, "e.g. foo ");
+    }
+
+    #[test]
+    fn mobile_pending_dot_preserves_domains_and_fixes_sentence_dot() {
+        let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+        let mut session = SmartKeySession::new();
+
+        assert_eq!(feed_text(&mut session, &mut engine, "teh.com "), "teh.com ");
+
+        let mut buf = String::new();
+        for (idx, ch) in "chagnes.".chars().enumerate() {
+            let out = session.process_key(&mut engine, KeyInput::Char(ch), (idx as u64 + 1) * 10);
+            apply_key_to_buffer(&mut buf, KeyInput::Char(ch), &out.action);
+            assert_eq!(out.action, SessionAction::PassThrough);
+        }
+        let space_out = session.process_key(&mut engine, KeyInput::Char(' '), 500);
+        assert_eq!(
+            space_out.action,
+            SessionAction::Replace {
+                delete_chars: 8,
+                insert: "changes. ".to_string(),
+            }
+        );
+        apply_key_to_buffer(&mut buf, KeyInput::Char(' '), &space_out.action);
+        assert_eq!(buf, "changes. ");
+    }
+
+    #[test]
+    fn mobile_candidate_suggestions_and_chip_selection_shield_and_undo() {
+        let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+        let mut session = SmartKeySession::new();
+
+        for (idx, ch) in "teh".chars().enumerate() {
+            let out = session.process_key(&mut engine, KeyInput::Char(ch), (idx as u64 + 1) * 20);
+            assert_eq!(out.action, SessionAction::PassThrough);
+        }
+        let cands = session.suggest_composing_candidates(&engine, 4);
+        assert_eq!(cands.first().map(String::as_str), Some("the"));
+
+        // Selecting Chip 0 (`"teh"` verbatim) immediately shields `teh -> the` in this session.
+        let committed0 = session
+            .select_composing_candidate(&mut engine, "teh", true, 200)
+            .expect("selected chip 0");
+        assert_eq!(committed0, "teh ");
+        assert_eq!(feed_text(&mut session, &mut engine, "teh "), "teh ");
+
+        // Selecting Chip 1 (`"the"` for `"tge"`) supports immediate Step undo back to `"tge"`.
+        for (idx, ch) in "tge".chars().enumerate() {
+            let out =
+                session.process_key(&mut engine, KeyInput::Char(ch), 300 + idx as u64 * 20);
+            assert_eq!(out.action, SessionAction::PassThrough);
+        }
+        let cands2 = session.suggest_composing_candidates(&engine, 4);
+        assert!(cands2.iter().any(|c| c == "the"));
+        let committed1 = session
+            .select_composing_candidate(&mut engine, "the", true, 400)
+            .expect("selected chip 1");
+        assert_eq!(committed1, "the ");
+
+        let bs1 = session.process_key(&mut engine, KeyInput::BackSpace, 450);
+        assert_eq!(bs1.action, SessionAction::PassThrough);
+        let bs2 = session.process_key(&mut engine, KeyInput::BackSpace, 470);
+        assert_eq!(
+            bs2.action,
+            SessionAction::Replace {
+                delete_chars: 3,
+                insert: "tge".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn mobile_self_composed_vi_typing_rescue_backspace_and_chips() {
+        fn feed_vi(
+            session: &mut SmartKeySession,
+            engine: &mut SmartKeyEngine,
+            committed: &mut String,
+            preedit: &mut String,
+            keys: &[KeyInput],
+            t_ms: &mut u64,
+        ) {
+            for &k in keys {
+                *t_ms += 30;
+                if preedit.is_empty() {
+                    let out = session.process_key(engine, k, *t_ms);
+                    match &out.action {
+                        SessionAction::Replace {
+                            delete_chars,
+                            insert,
+                        } => {
+                            for _ in 0..*delete_chars {
+                                committed.pop();
+                            }
+                            committed.push_str(insert);
+                        }
+                        SessionAction::PassThrough => {
+                            if let Some(p) = session.composing_preedit(engine) {
+                                *preedit = p;
+                            } else {
+                                apply_key_to_buffer(committed, k, &SessionAction::PassThrough);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let pre_chars = preedit.chars().count();
+                if k == KeyInput::BackSpace {
+                    let _ = session.process_key(engine, k, *t_ms);
+                    *preedit = session.composing_preedit(engine).unwrap_or_default();
+                    continue;
+                }
+                let out = session.process_key(engine, k, *t_ms);
+                match &out.action {
+                    SessionAction::Replace {
+                        delete_chars,
+                        insert,
+                    } => {
+                        if *delete_chars == pre_chars {
+                            preedit.clear();
+                            committed.push_str(insert);
+                        } else if *delete_chars < pre_chars {
+                            let keep = pre_chars - *delete_chars;
+                            let head: String = preedit.chars().take(keep).collect();
+                            preedit.clear();
+                            committed.push_str(&head);
+                            committed.push_str(insert);
+                        } else {
+                            let extra = *delete_chars - pre_chars;
+                            preedit.clear();
+                            for _ in 0..extra {
+                                committed.pop();
+                            }
+                            committed.push_str(insert);
+                        }
+                    }
+                    SessionAction::PassThrough => {
+                        if let Some(p) = session.composing_preedit(engine) {
+                            *preedit = p;
+                        } else if let KeyInput::Char(ch) = k {
+                            committed.push_str(preedit);
+                            preedit.clear();
+                            committed.push(ch);
+                        }
+                    }
+                }
+            }
+        }
+
+        let char_keys = |s: &str| -> Vec<KeyInput> { s.chars().map(KeyInput::Char).collect() };
+
+        let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+        let mut session = SmartKeySession::new();
+        session.set_lang(LangId::vi());
+        session.set_mobile_vi_composing(true);
+        session.set_mobile_options(Some(false), true);
+
+        let mut committed = String::new();
+        let mut preedit = String::new();
+        let mut t = 100u64;
+
+        // 1. Live Vietnamese Telex composition in preedit + Space commit:
+        feed_vi(
+            &mut session,
+            &mut engine,
+            &mut committed,
+            &mut preedit,
+            &char_keys("vieetj"),
+            &mut t,
+        );
+        assert_eq!(preedit, "việt");
+        feed_vi(
+            &mut session,
+            &mut engine,
+            &mut committed,
+            &mut preedit,
+            &char_keys(" "),
+            &mut t,
+        );
+        assert_eq!(preedit, "");
+        assert_eq!(committed, "việt ");
+
+        // 2. Sentence-start auto-cap on Vietnamese word + 2x BackSpace undo preserves accents:
+        session.reset(&mut engine);
+        session.set_mobile_vi_composing(true);
+        session.set_mobile_options(Some(true), true);
+        committed.clear();
+        preedit.clear();
+        feed_vi(
+            &mut session,
+            &mut engine,
+            &mut committed,
+            &mut preedit,
+            &char_keys("chaof "),
+            &mut t,
+        );
+        assert_eq!(committed, "Chào ");
+        feed_vi(
+            &mut session,
+            &mut engine,
+            &mut committed,
+            &mut preedit,
+            &[KeyInput::BackSpace, KeyInput::BackSpace],
+            &mut t,
+        );
+        assert_eq!(committed, "chào");
+
+        // 3. Double-space period + next-word auto-cap in Vietnamese mode:
+        session.reset(&mut engine);
+        session.set_mobile_vi_composing(true);
+        session.set_mobile_options(Some(true), true);
+        committed.clear();
+        preedit.clear();
+        feed_vi(
+            &mut session,
+            &mut engine,
+            &mut committed,
+            &mut preedit,
+            &char_keys("vieetj  nam "),
+            &mut t,
+        );
+        assert_eq!(committed, "Việt. Nam ");
+
+        // 4. Restore-class rescue, shorthand, non-VN auto-restore, URL shield, sentence dot:
+        session.reset(&mut engine);
+        session.set_mobile_vi_composing(true);
+        session.set_mobile_options(Some(false), true);
+        committed.clear();
+        preedit.clear();
+        feed_vi(
+            &mut session,
+            &mut engine,
+            &mut committed,
+            &mut preedit,
+            &char_keys("tienf tieeengs hoagfn ko duonxg issue "),
+            &mut t,
+        );
+        assert_eq!(committed, "tiền tiếng hoàng không duonxg issue ");
+
+        committed.clear();
+        feed_vi(
+            &mut session,
+            &mut engine,
+            &mut committed,
+            &mut preedit,
+            &char_keys("vieetj.com tienf. "),
+            &mut t,
+        );
+        assert_eq!(committed, "vieetj.com tiền. ");
+
+        // 5. Mid-word BackSpace re-composition preserves tone/mark:
+        committed.clear();
+        preedit.clear();
+        feed_vi(
+            &mut session,
+            &mut engine,
+            &mut committed,
+            &mut preedit,
+            &[
+                KeyInput::Char('v'),
+                KeyInput::Char('i'),
+                KeyInput::Char('e'),
+                KeyInput::Char('e'),
+                KeyInput::Char('t'),
+                KeyInput::Char('j'),
+                KeyInput::BackSpace,
+                KeyInput::Char('c'),
+                KeyInput::Char(' '),
+            ],
+            &mut t,
+        );
+        assert_eq!(committed, "việc ");
+
+        // 6. Bilingual English-sentence momentum (`"hello is "` -> `"hello is "`, not `"hello í "`),
+        //    raw-ASCII escape chip (`"of"` on `"ò"`), and Chip 0 composed pick (`"việt"` on `"vieetj"`):
+        session.reset(&mut engine);
+        session.set_mobile_vi_composing(true);
+        session.set_mobile_options(Some(false), true);
+        committed.clear();
+        preedit.clear();
+        feed_vi(
+            &mut session,
+            &mut engine,
+            &mut committed,
+            &mut preedit,
+            &char_keys("hello is "),
+            &mut t,
+        );
+        assert_eq!(committed, "hello is ");
+
+        // Standalone `"of"` composes `"ò"`, offers `"of"` escape chip, and commits `"of "`:
+        feed_vi(
+            &mut session,
+            &mut engine,
+            &mut committed,
+            &mut preedit,
+            &char_keys("of"),
+            &mut t,
+        );
+        assert_eq!(preedit, "ò");
+        let cands = session.suggest_composing_candidates(&engine, 5);
+        assert!(
+            cands.iter().any(|c| c == "of"),
+            "expected raw ASCII 'of' escape chip in {cands:?}"
+        );
+        let picked = session
+            .select_composing_candidate(&mut engine, "of", true, t + 50)
+            .expect("select of chip");
+        assert_eq!(picked, "of ");
+
+        // Selecting Chip 0 (`"việt"` for `"vieetj"`) commits `"việt "` and does not undo on BackSpace:
+        preedit.clear();
+        feed_vi(
+            &mut session,
+            &mut engine,
+            &mut committed,
+            &mut preedit,
+            &char_keys("vieetj"),
+            &mut t,
+        );
+        assert_eq!(preedit, "việt");
+        let picked_vi = session
+            .select_composing_candidate(&mut engine, "việt", true, t + 80)
+            .expect("select việt chip");
+        assert_eq!(picked_vi, "việt ");
+        assert!(matches!(
+            session.debug_snapshot().mode,
+            "AfterWord"
+        ));
     }
 }

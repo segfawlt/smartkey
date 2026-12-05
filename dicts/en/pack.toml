@@ -58,11 +58,11 @@ capture_bigrams = false
 
 [sources.bigram_counts]
 format = "bigram_counts"
-url = "https://norvig.com/ngrams/count_2w.txt"
-cache_file = "count_2w.txt"
+url = "https://raw.githubusercontent.com/wolfgarbe/SymSpell/91fe939e9c1259813ee817e95239629c5badf8ec/SymSpell/frequency_bigramdictionary_en_243_342.txt"
+cache_file = "frequency_bigramdictionary_en_243_342.txt"
 decompress = "none"
-sha256 = "781c0596c3eea532d30bef9f3dba1d5137d652f00376260822c761a7584dfb8c"
-license = "UNVERIFIED"
+sha256 = "fd892a160184101dd7ae807ac5a302d01fcea1c47304181a8ed7ed9c94545bcd"
+license = "MIT"
 variants = ["en_US", "en_GB"]
 capture_bigrams = false
 

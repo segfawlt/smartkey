@@ -8,8 +8,8 @@ description = "Control CLI (`smartkey` / `smartkeyctl`) and maintainer corpus to
 
 [features]
 default = ["bundled-en", "bundled-vi"]
-bundled-en = ["smartkey-core/bundled-en"]
-bundled-vi = ["smartkey-core/bundled-vi"]
+bundled-en = ["smartkey-core/bundled-en", "smartkey-ui/bundled-en"]
+bundled-vi = ["smartkey-core/bundled-vi", "smartkey-ui/bundled-vi"]
 
 [[bin]]
 name = "smartkey"
@@ -21,6 +21,7 @@ path = "src/dev.rs"
 
 [dependencies]
 smartkey-core = { path = "../smartkey-core", default-features = false }
+smartkey-ui = { path = "../smartkey-ui", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 ratatui = "0.30"

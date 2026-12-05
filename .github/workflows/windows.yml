@@ -1,9 +1,7 @@
+# Windows builds are paused while Linux (fcitx5) support stabilizes; keep manual dispatch available.
 name: Windows
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 jobs:

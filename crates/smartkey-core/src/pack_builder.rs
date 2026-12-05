@@ -1240,13 +1240,13 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
         let mut raw_counts: HashMap<u32, u64> = HashMap::new();
         for counts_text in &bigram_count_texts {
             for line in counts_text.lines() {
-                let Some((pair, count_str)) = line.split_once('\t') else {
+                let mut parts = line.split_whitespace();
+                let (Some(w1), Some(w2), Some(count_str), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
                     continue;
                 };
-                let Some((w1, w2)) = pair.split_once(' ') else {
-                    continue;
-                };
-                let Ok(cnt) = count_str.trim().parse::<u64>() else {
+                let Ok(cnt) = count_str.parse::<u64>() else {
                     continue;
                 };
                 let l1 = w1.to_lowercase();
@@ -1259,9 +1259,14 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
         }
         let mut ranked_bg: Vec<(u32, u64)> = raw_counts.into_iter().collect();
         ranked_bg.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let ln_max = ranked_bg
+            .first()
+            .map(|&(_, cnt)| (cnt.max(1) as f64).ln())
+            .unwrap_or(20.5);
+        let ln_base = (ln_max - 10.0).max(10.5);
         for (key, cnt) in ranked_bg.into_iter().take(recipe.build.bigram_top_n) {
-            let ln_val = (cnt as f64).ln();
-            let norm = ((ln_val - 10.5) / 10.0).clamp(0.0, 1.0);
+            let ln_val = (cnt.max(1) as f64).ln();
+            let norm = ((ln_val - ln_base) / 10.0).clamp(0.0, 1.0);
             let q = (80.0 + norm * 175.0).round() as u8;
             let e = bigram_map.entry(key).or_insert(0);
             *e = (*e).max(q);

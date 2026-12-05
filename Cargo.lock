@@ -1467,6 +1467,7 @@ dependencies = [
  "serde_json",
  "smartkey-core",
  "smartkey-tsf",
+ "smartkey-ui",
  "windows",
 ]
 
@@ -1498,6 +1499,16 @@ dependencies = [
  "smartkey-ffi",
  "windows",
  "windows-core",
+]
+
+[[package]]
+name = "smartkey-ui"
+version = "0.4.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "smartkey-core",
+ "smartkey-tsf",
 ]
 
 [[package]]

@@ -12,16 +12,17 @@ SmartKey fixes everyday typing slips (transpositions, doubled letters, pinky mis
 
 ## Supported platforms
 
-| OS | Backend | Architectures | Status |
+| OS / Session | Backend | Architectures | Status |
 |---|---|---|---|
-| **Linux** (Wayland & X11) | [Fcitx5](https://github.com/fcitx/fcitx5) (`>= 5.0.20`) | `x86_64`, `aarch64` (source) | Primary |
-| **Windows 10 / 11** | Windows Text Services Framework (TSF) | `x86_64` | Alpha ([Windows guide](./packaging/windows/README.md)) |
+| **Linux** (KDE Plasma, Hyprland, Sway, Niri, X11) | [Fcitx5](https://github.com/fcitx/fcitx5) (`>= 5.0.20`) | `x86_64` (prebuilt), `aarch64` (source) | Primary |
+| **Linux** (GNOME Wayland / X11) | [IBus](https://github.com/ibus/ibus) (`>= 1.5.22`) | `x86_64`, `aarch64` (`packaging/arch/PKGBUILD-ibus` / source) | Experimental (Latin-only) |
 
-**Languages:** English (`mixed`, `en_US`, `en_GB`) and Vietnamese Telex rescue (`vi-lotus`) are built in; experimental Spanish (`es`) and French (`fr`) packs are available via `smartkey-dev build-pack`.
+> [!NOTE]
+> Windows (TSF) support is currently paused and not supported in prebuilt releases while Linux support is finalized. Experimental Windows adapter source remains in-tree (`adapters/windows-smartkey`).
 
-## Install
+**Languages:** English (`mixed`, `en_US`, `en_GB`) is required via `smartkey-dict-en`; Vietnamese Telex rescue (`smartkey-dict-vi` / `vi-lotus` on Fcitx5) is optional, and experimental Spanish (`es`) and French (`fr`) packs are available via `smartkey-dev build-pack`.
 
-### Linux
+## Install (Linux)
 
 ```bash
 curl -fsSL https://github.com/segfawlt/smartkey/releases/latest/download/install.sh | bash
@@ -41,13 +42,19 @@ Install Fcitx5 from your distribution (`sudo pacman -S fcitx5`, `sudo apt instal
 
 Run `smartkey status` after installing to verify the daemon, addon, and IM routing.
 
-#### 2. Manual prebuilt install (Arch `x86_64`)
+#### 2. Manual prebuilt install (Arch `x86_64` split packages)
 
 ```bash
-curl -LO https://github.com/segfawlt/smartkey/releases/latest/download/fcitx5-smartkey-0.4.0-1-x86_64.pkg.tar.zst
-curl -LO https://github.com/segfawlt/smartkey/releases/latest/download/fcitx5-smartkey-0.4.0-1-x86_64.pkg.tar.zst.sha256
-sha256sum -c fcitx5-smartkey-0.4.0-1-x86_64.pkg.tar.zst.sha256
-sudo pacman -U ./fcitx5-smartkey-0.4.0-1-x86_64.pkg.tar.zst
+for f in \
+  smartkey-0.4.1-1-x86_64.pkg.tar.zst \
+  fcitx5-smartkey-0.4.1-1-x86_64.pkg.tar.zst \
+  smartkey-dict-en-0.4.1-1-any.pkg.tar.zst; do
+  curl -LO "https://github.com/segfawlt/smartkey/releases/latest/download/$f"
+  curl -LO "https://github.com/segfawlt/smartkey/releases/latest/download/$f.sha256"
+  sha256sum -c "$f.sha256"
+done
+# Optional Vietnamese Telex rescue pack (`smartkey-dict-vi-0.4.1-1-any.pkg.tar.zst`)
+sudo pacman -U smartkey-0.4.1-1-x86_64.pkg.tar.zst fcitx5-smartkey-0.4.1-1-x86_64.pkg.tar.zst smartkey-dict-en-0.4.1-1-any.pkg.tar.zst
 fcitx5 -r -d
 smartkey status
 ```
@@ -57,11 +64,11 @@ smartkey status
 Installs to `~/.local` with no root (Debian 12+, Ubuntu 24.04+, Fedora 39+, openSUSE):
 
 ```bash
-curl -LO https://github.com/segfawlt/smartkey/releases/latest/download/fcitx5-smartkey-0.4.0-linux-x86_64.tar.zst
-curl -LO https://github.com/segfawlt/smartkey/releases/latest/download/fcitx5-smartkey-0.4.0-linux-x86_64.tar.zst.sha256
-sha256sum -c fcitx5-smartkey-0.4.0-linux-x86_64.tar.zst.sha256
-zstd -d -c fcitx5-smartkey-0.4.0-linux-x86_64.tar.zst | tar -xf -
-cd fcitx5-smartkey-0.4.0-linux-x86_64
+curl -LO https://github.com/segfawlt/smartkey/releases/latest/download/fcitx5-smartkey-0.4.1-linux-x86_64.tar.zst
+curl -LO https://github.com/segfawlt/smartkey/releases/latest/download/fcitx5-smartkey-0.4.1-linux-x86_64.tar.zst.sha256
+sha256sum -c fcitx5-smartkey-0.4.1-linux-x86_64.tar.zst.sha256
+zstd -d -c fcitx5-smartkey-0.4.1-linux-x86_64.tar.zst | tar -xf -
+cd fcitx5-smartkey-0.4.1-linux-x86_64
 ./install.sh
 smartkey status
 ```
@@ -81,27 +88,24 @@ smartkey status
 
 Other build targets:
 - **Arch package:** `./scripts/build-arch-pkg.sh`
-- **Portable tarball:** `./scripts/package-portable.sh --container` (`dist/fcitx5-smartkey-0.4.0-linux-x86_64.tar.zst`)
+- **Portable tarball:** `./scripts/package-portable.sh --container` (`dist/fcitx5-smartkey-0.4.1-linux-x86_64.tar.zst`)
 - **Tests & corpus eval:** `cargo test --workspace` and `cargo run --release -p smartkey-cli --bin smartkey-dev -- eval`
 
 </details>
 
-### Windows
-
-Download `smartkey-windows-x86_64.zip` from [GitHub Releases](https://github.com/segfawlt/smartkey/releases/latest), extract it, and run `.\install.ps1` in PowerShell (or `.\install.ps1 -User` without Administrator), then press `Win+Space` to pick **SmartKey Autocorrect**. See [packaging/windows/README.md](./packaging/windows/README.md) for details.
-
 ## How it works
 
-SmartKey runs a pure-Rust engine inside your OS input method (`fcitx5` on Linux, TSF COM DLL on Windows):
+SmartKey runs a pure-Rust engine inside your Linux `fcitx5` input method:
 
 1. **Autocorrect engine (Layer 1).** When you finish a word, a zero-copy `.skdict` lexicon checks it against real words and ~96,000 curated keyboard typos using Damerau–Levenshtein automata and a character-multiset rescue pass (~1 µs median, < 1 ms p99). Terminals, IDEs, URLs, inline code, mixed-case identifiers (`useState`, `iOS`), and ALL-CAPS tokens are shielded by design.
 2. **Deterministic learning (Layer 2).** One `BackSpace` within 5 s reverts an unwanted correction; fixing the same typo twice promotes it to your personal dictionary/rules in `rules.toml` (inspectable, editable, Git-friendly).
-3. **Bilingual Vietnamese bridge.** Detects Vietnamese input (`fcitx5-lotus` on Linux; UniKey/EVKey/OpenKey coexistence on Windows) to rescue broken Telex sequences (`nuowcss` → `nước`) without interfering with English prose.
+3. **Bilingual Vietnamese bridge.** Detects `fcitx5-lotus` input to rescue broken Telex sequences (`nuowcss` → `nước`) without interfering with English prose.
 
-Includes an interactive TUI & control CLI (`smartkey status | toggle | rules | app | log | explain | repl`). Full reference: [docs/usage.md](./docs/usage.md).
+Manage learning, review staged candidates, and configure settings via the interactive TUI (`smartkey tui` / `smartkey ui`) or CLI (`smartkey status | toggle | rules | config | plugin | dict | app | log | trace | explain | repl`).
 
 ## Documentation
 
+- [TUI guide](./docs/tui.md) — interactive screens (Activity, Review, Dictionary, Settings), keyboard/mouse controls, and learning management.
 - [Usage & CLI reference](./docs/usage.md) — commands, app profiles, behavior boundaries, IM environment detail.
 - [Architecture & implementation plan](./docs/architecture-and-plan.md) — scorer waterfall, learning loop, pack format.
 - [Competitor & ecosystem analysis](./docs/competitor-analysis.md).

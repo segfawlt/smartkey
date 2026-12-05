@@ -1,0 +1,19 @@
+[package]
+name = "smartkey-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared UI-agnostic manager backend, domain types, and store operations for SmartKey TUI and GUI"
+
+[features]
+default = ["bundled-en", "bundled-vi"]
+bundled-en = ["smartkey-core/bundled-en"]
+bundled-vi = ["smartkey-core/bundled-vi"]
+
+[dependencies]
+smartkey-core = { path = "../smartkey-core", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+smartkey-tsf = { path = "../../adapters/windows-smartkey" }

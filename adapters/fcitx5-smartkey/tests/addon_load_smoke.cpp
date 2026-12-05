@@ -804,16 +804,136 @@ int main(int argc, char *argv[]) {
         assert(addon->getConfig() != nullptr &&
                "SmartKeyAddon::getConfig() must expose SmartKeyConfig");
 
-        fcitx::RawConfig raw;
-        raw.setValueByPath("ToggleKey/0", "Control+Alt+d");
-        addon->setConfig(raw);
-        assert(fs::exists(cfgHome / "fcitx5" / "conf" / "smartkey.conf") &&
-               "SmartKeyAddon::setConfig() did not write conf/smartkey.conf");
+        const fs::path iniPath = cfgHome / "fcitx5" / "conf" / "smartkey.conf";
+        const fs::path rulesPath = cfgHome / "smartkey" / "rules.toml";
+        const auto readText = [](const fs::path &p) {
+            std::ifstream in(p);
+            return std::string((std::istreambuf_iterator<char>(in)),
+                               std::istreambuf_iterator<char>());
+        };
 
-        fcitx::smartkey::SmartKeyConfig reloaded{};
-        fcitx::readAsIni(reloaded, "conf/smartkey.conf");
-        assert(!reloaded.toggleKey->empty() &&
-               "Reloaded SmartKeyConfig lost ToggleKey");
+        // 1. ToggleKey-only setConfig persists ToggleKey to conf/smartkey.conf without leaking
+        //    rules.toml groups and without resetting rules.toml settings.
+        {
+            fcitx::RawConfig raw;
+            raw.setValueByPath("ToggleKey/0", "Control+Alt+d");
+            addon->setConfig(raw);
+            assert(fs::exists(iniPath) &&
+                   "SmartKeyAddon::setConfig() did not write conf/smartkey.conf");
+
+            const std::string iniText = readText(iniPath);
+            assert(iniText.find("ToggleKey") != std::string::npos);
+            assert(iniText.find("Enabled") == std::string::npos);
+            assert(iniText.find("Correction") == std::string::npos);
+            assert(iniText.find("Undo") == std::string::npos);
+            assert(iniText.find("Vietnamese") == std::string::npos);
+            assert(iniText.find("Apps") == std::string::npos);
+            assert(iniText.find("Diagnostics") == std::string::npos);
+
+            fcitx::smartkey::SmartKeyIniConfig reloaded{};
+            fcitx::readAsIni(reloaded, "conf/smartkey.conf");
+            assert(!reloaded.toggleKey->empty() &&
+                   "Reloaded SmartKeyIniConfig lost ToggleKey");
+        }
+
+        const auto assertRawEq = [](const fcitx::RawConfig &cfg,
+                                    const char *path,
+                                    const std::string &expected) {
+            const auto *val = cfg.valueByPath(path);
+            assert(val != nullptr && *val == expected);
+        };
+
+        // 2. Full grouped settings round-trip: getConfig() -> edit -> setConfig() -> verify
+        //    rules.toml + getConfig() + conf/smartkey.conf isolation + comment preservation.
+        {
+            const std::string originalRules = readText(rulesPath);
+            {
+                std::ofstream out(rulesPath, std::ios::trunc);
+                out << "# preserve smoke comment\n" << originalRules;
+            }
+
+            const fcitx::Configuration *cfg = addon->getConfig();
+            assert(cfg != nullptr);
+            fcitx::RawConfig raw;
+            cfg->save(raw);
+            assertRawEq(raw, "Enabled", "True");
+            assertRawEq(raw, "Correction/Strength", "Balanced");
+            assertRawEq(raw, "Undo/UndoWindowMs", "5000");
+
+            raw.setValueByPath("Enabled", "False");
+            raw.setValueByPath("Correction/Strength", "Eager");
+            raw.setValueByPath("Correction/Spelling", "UK English");
+            raw.setValueByPath("Correction/CapitaliseSentences", "True");
+            raw.setValueByPath("Undo/BackspaceUndo", "Instant");
+            raw.setValueByPath("Undo/UndoWindowMs", "3500");
+            raw.setValueByPath("Vietnamese/ViLotus", "False");
+            raw.setValueByPath("Apps/UnlistedApps", "Chat");
+            raw.setValueByPath("Diagnostics/KeyTrace", "True");
+            raw.setValueByPath("Diagnostics/NearMissRangePct", "25");
+            addon->setConfig(raw);
+
+            fcitx::RawConfig afterSave;
+            addon->getConfig()->save(afterSave);
+            assertRawEq(afterSave, "Enabled", "False");
+            assertRawEq(afterSave, "Correction/Strength", "Eager");
+            assertRawEq(afterSave, "Correction/Spelling", "UK English");
+            assertRawEq(afterSave, "Correction/CapitaliseSentences", "True");
+            assertRawEq(afterSave, "Undo/BackspaceUndo", "Instant");
+            assertRawEq(afterSave, "Undo/UndoWindowMs", "3500");
+            assertRawEq(afterSave, "Vietnamese/ViLotus", "False");
+            assertRawEq(afterSave, "Apps/UnlistedApps", "Chat");
+            assertRawEq(afterSave, "Diagnostics/KeyTrace", "True");
+            assertRawEq(afterSave, "Diagnostics/NearMissRangePct", "25");
+
+            const std::string rulesText = readText(rulesPath);
+            assert(rulesText.find("# preserve smoke comment") != std::string::npos);
+            assert(rulesText.find("enabled = false") != std::string::npos);
+            assert(rulesText.find("aggressiveness = \"aggressive\"") != std::string::npos);
+            assert(rulesText.find("undo_window_ms = 3500") != std::string::npos);
+            assert(rulesText.find("unknown_app_policy = \"chat\"") != std::string::npos);
+
+            const std::string iniText = readText(iniPath);
+            assert(iniText.find("Enabled") == std::string::npos);
+            assert(iniText.find("Correction") == std::string::npos);
+        }
+
+        // 3. External edit to rules.toml appears immediately on next getConfig().
+        {
+            std::string rulesText = readText(rulesPath);
+            const auto pos = rulesText.find("undo_window_ms = 3500");
+            assert(pos != std::string::npos);
+            rulesText.replace(pos, std::string("undo_window_ms = 3500").size(),
+                              "undo_window_ms = 2500");
+            rulesText.append("\n# external CLI edit\n");
+            {
+                std::ofstream out(rulesPath, std::ios::trunc);
+                out << rulesText;
+            }
+            fcitx::RawConfig refreshed;
+            addon->getConfig()->save(refreshed);
+            assertRawEq(refreshed, "Undo/UndoWindowMs", "2500");
+        }
+
+        // 4. Corrupt rules.toml refuses setting writes while still persisting ToggleKey.
+        {
+            const std::string broken = "[settings\nundo_window_ms = 2500\n";
+            {
+                std::ofstream out(rulesPath, std::ios::trunc);
+                out << broken;
+            }
+            fcitx::RawConfig raw;
+            addon->getConfig()->save(raw);
+            raw.setValueByPath("ToggleKey/0", "Control+Alt+x");
+            raw.setValueByPath("Undo/UndoWindowMs", "9000");
+            addon->setConfig(raw);
+
+            assert(readText(rulesPath) == broken &&
+                   "Corrupt rules.toml must not be overwritten by setConfig()");
+            fcitx::smartkey::SmartKeyIniConfig reloaded{};
+            fcitx::readAsIni(reloaded, "conf/smartkey.conf");
+            assert(!reloaded.toggleKey->empty() &&
+                   reloaded.toggleKey->front().toString() == "Control+Alt+x");
+        }
 
         addon->reloadConfig();
         addon->save();

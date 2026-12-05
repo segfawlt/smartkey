@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -9,47 +11,102 @@ use crate::format_age_ago;
 
 use super::app::App;
 use super::theme::{panel, selected_style, truncate, warn_line, ACCENT, MUTED};
-use super::types::{ActivityLayout, Modal, ReviewTab, Screen};
+use super::types::{ActivityLayout, LayoutRects, Modal, ReviewTab, Screen};
 
 impl App {
-    pub(super) fn banner_lines(&self) -> Vec<Line<'static>> {
+    pub(super) fn banner_lines(&self, width: u16) -> Vec<Line<'static>> {
+        let tight = width < 60;
         let mut out = Vec::new();
         if self.parse_locked {
             let detail = self
                 .parse_error
-                .clone()
-                .unwrap_or_else(|| "syntax error".to_string());
+                .as_deref()
+                .and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty()))
+                .unwrap_or("syntax error");
+            let msg = if tight {
+                format!(" rules.toml error (read-only): {detail}")
+            } else {
+                format!(" rules.toml can't be read, so changes are blocked: {detail}")
+            };
             out.push(Line::from(Span::styled(
-                format!(" rules.toml can't be read, so changes are blocked: {detail}"),
+                msg,
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             )));
         }
-        if !self.fcitx5_running {
-            out.push(warn_line(
-                "Fcitx5 is not running, so SmartKey is not fixing anything right now",
-            ));
-        } else if self.vi_lotus && !self.lotus_installed {
-            out.push(warn_line(
-                "Vietnamese support is on, but fcitx5-lotus is not installed",
-            ));
+        let ibus_primary = self.ibus_running && !self.fcitx5_running;
+        if !self.fcitx5_running && !self.ibus_running {
+            out.push(warn_line(if tight {
+                "Fcitx5 stopped — not fixing"
+            } else {
+                "Fcitx5 is not running, so SmartKey is not fixing anything right now"
+            }));
+        } else if !ibus_primary && self.vi_lotus && !self.lotus_installed {
+            out.push(warn_line(if tight {
+                "fcitx5-lotus missing"
+            } else {
+                "Vietnamese support is on, but fcitx5-lotus is not installed"
+            }));
         }
         out.truncate(2);
         out
     }
 
-    /// One-row screen switcher used when zoomed or too narrow for the sidebar.
-    pub(super) fn render_header(&self, frame: &mut Frame, area: Rect) {
+    pub(super) fn banner_height(
+        &self,
+        banners: &[Line<'static>],
+        width: u16,
+        term_height: u16,
+    ) -> u16 {
+        if banners.is_empty() {
+            return 0;
+        }
+        let max_rows = if term_height >= 12 { 2 } else { 1 };
+        let wrapped = super::theme::wrapped_line_count(banners, width);
+        wrapped.clamp(1, max_rows)
+    }
+
+    /// One-row screen switcher used when zoomed or too narrow/short for the sidebar.
+    pub(super) fn render_header(&self, frame: &mut Frame, area: Rect, rects: &mut LayoutRects) {
+        let ultra_compact = area.width < 44;
         let short = area.width < 72;
-        let mut spans = vec![Span::styled(
-            if short { " SK " } else { " SmartKey " },
-            Style::default().add_modifier(Modifier::BOLD),
-        )];
-        spans.push(if self.enabled {
-            Span::styled("● on ", Style::default().fg(Color::Green))
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut col = area.x;
+        let push = |spans: &mut Vec<Span<'static>>, col: &mut u16, span: Span<'static>| {
+            *col = col.saturating_add(span.width() as u16);
+            spans.push(span);
+        };
+
+        if ultra_compact {
+            push(
+                &mut spans,
+                &mut col,
+                if self.enabled {
+                    Span::styled("● ", Style::default().fg(Color::Green))
+                } else {
+                    Span::styled("● ", Style::default().fg(Color::Red))
+                },
+            );
         } else {
-            Span::styled("● off ", Style::default().fg(Color::Red))
-        });
-        spans.push(Span::raw("  "));
+            push(
+                &mut spans,
+                &mut col,
+                Span::styled(
+                    if short { " SK " } else { " SmartKey " },
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+            );
+            push(
+                &mut spans,
+                &mut col,
+                if self.enabled {
+                    Span::styled("● on ", Style::default().fg(Color::Green))
+                } else {
+                    Span::styled("● off ", Style::default().fg(Color::Red))
+                },
+            );
+            push(&mut spans, &mut col, Span::raw("  "));
+        }
+
         for s in Screen::ALL {
             let selected = s == self.screen;
             let style = if selected {
@@ -59,20 +116,63 @@ impl App {
             } else {
                 Style::default().fg(MUTED)
             };
-            spans.push(Span::styled(
-                format!(" {} {}", s.index() + 1, s.label(short)),
-                style,
-            ));
-            if s == Screen::Review && !self.review.is_empty() {
-                spans.push(Span::styled(
-                    format!(" {}", self.review.len()),
-                    Style::default().fg(Color::Yellow),
-                ));
+            let start = col;
+            if ultra_compact {
+                let tag = format!("{}{}", s.index() + 1, &s.label(true)[..3]);
+                push(&mut spans, &mut col, Span::styled(tag, style));
+            } else {
+                push(
+                    &mut spans,
+                    &mut col,
+                    Span::styled(format!(" {} {}", s.index() + 1, s.label(short)), style),
+                );
+                if s == Screen::Review && !self.review.is_empty() {
+                    push(
+                        &mut spans,
+                        &mut col,
+                        Span::styled(
+                            format!(" {}", self.review.len()),
+                            Style::default().fg(Color::Yellow),
+                        ),
+                    );
+                }
             }
-            spans.push(Span::raw(" "));
+            let end = col.min(area.right());
+            if end > start && start < area.right() {
+                rects.header_tabs[s.index()] = Rect::new(start, area.y, end - start, 1);
+            }
+            if !ultra_compact || s.index() < 3 {
+                push(&mut spans, &mut col, Span::raw(" "));
+            }
         }
-        if self.layout.zoomed {
-            spans.push(Span::styled(" [zoom]", Style::default().fg(ACCENT)));
+        if self.layout.zoomed && col + 7 <= area.right() {
+            push(
+                &mut spans,
+                &mut col,
+                Span::styled(" [zoom]", Style::default().fg(ACCENT)),
+            );
+        } else if !short {
+            let pill = if !self.fcitx5_running && !self.ibus_running {
+                Some((" · Fcitx5 off", Style::default().fg(Color::Yellow)))
+            } else if self.day_fixes > 0 {
+                None
+            } else {
+                None
+            };
+            if let Some((text, style)) = pill {
+                if col + text.len() as u16 <= area.right() {
+                    push(&mut spans, &mut col, Span::styled(text, style));
+                }
+            } else if self.day_fixes > 0 {
+                let text = format!(" · {} fixes", self.day_fixes);
+                if col + text.len() as u16 <= area.right() {
+                    push(
+                        &mut spans,
+                        &mut col,
+                        Span::styled(text, Style::default().fg(MUTED)),
+                    );
+                }
+            }
         }
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
@@ -122,7 +222,9 @@ impl App {
 
         if rows[1].height >= 3 {
             let block = panel(Line::from(" Status "), false);
-            let inner_w = block.inner(rows[1]).width as usize;
+            let inner_area = block.inner(rows[1]);
+            let inner_w = inner_area.width as usize;
+            let inner_h = inner_area.height as usize;
             let muted = Style::default().fg(MUTED);
             let kv = |k: &str, v: String, color: Option<Color>| {
                 let val_w = inner_w.saturating_sub(10).max(4);
@@ -162,74 +264,143 @@ impl App {
             } else {
                 Color::Green
             };
+            let active_changes = self.active_change_count();
 
-            let mut lines = vec![
-                kv(
-                    "Fcitx5",
-                    if self.fcitx5_running {
+            let ibus_primary = self.ibus_running && !self.fcitx5_running;
+            let lines = if inner_h < 15 {
+                let im_label = if ibus_primary { " IBus " } else { " Fcitx5 " };
+                let im_active = self.fcitx5_running || self.ibus_running;
+                let im_short = if im_active { "on" } else { "off" };
+                let im_color = if im_active {
+                    Color::Green
+                } else {
+                    Color::Yellow
+                };
+                let mut status_spans = vec![
+                    Span::styled(im_label, muted),
+                    Span::styled(im_short, Style::default().fg(im_color)),
+                ];
+                if !ibus_primary {
+                    status_spans.push(Span::styled(" · ", muted));
+                    status_spans.push(Span::styled(
+                        lotus.0,
+                        Style::default().fg(lotus.1.unwrap_or(Color::Reset)),
+                    ));
+                }
+                let mut compact_lines = vec![
+                    Line::from(status_spans),
+                    Line::from(Span::styled(
+                        truncate(&format!(" {} · {}", self.mode_summary, self.undo_summary), inner_w),
+                        Style::default(),
+                    )),
+                    Line::from(vec![
+                        Span::styled(format!(" {}f", self.day_fixes), Style::default().add_modifier(Modifier::BOLD)),
+                        if total_outcomes > 0 {
+                            Span::styled(format!(" {ok_pct}%"), Style::default().fg(rate_color))
+                        } else {
+                            Span::raw("")
+                        },
+                        Span::styled(
+                            format!(" · {}u {}h", self.day_undone, self.day_by_hand),
+                            muted,
+                        ),
+                    ]),
+                    Line::from(Span::styled(
+                        truncate(
+                            &format!(
+                                " {}w {}f {}b · {} stg",
+                                self.brain_words, self.brain_fixes, self.brain_blocks, self.review_hidden
+                            ),
+                            inner_w,
+                        ),
+                        muted,
+                    )),
+                    Line::from(Span::styled(
+                        truncate(&format!(" {updated} · {last_app}"), inner_w),
+                        muted,
+                    )),
+                ];
+                if active_changes > 0 {
+                    compact_lines.push(Line::from(Span::styled(
+                        format!(" {active_changes} saved"),
+                        Style::default().fg(ACCENT),
+                    )));
+                }
+                compact_lines
+            } else {
+                let im_key = if ibus_primary { "IBus" } else { "Fcitx5" };
+                let im_active = self.fcitx5_running || self.ibus_running;
+                let mut full = vec![kv(
+                    im_key,
+                    if im_active {
                         "running".to_string()
                     } else {
                         "stopped".to_string()
                     },
-                    Some(if self.fcitx5_running {
+                    Some(if im_active {
                         Color::Green
                     } else {
                         Color::Yellow
                     }),
-                ),
-                kv("Lotus", lotus.0, lotus.1),
-                kv("Updated", updated, Some(MUTED)),
-                Line::from(""),
-                kv("Mode", self.mode_summary.clone(), None),
-                kv("Undo", self.undo_summary.clone(), Some(MUTED)),
-                kv("Last app", last_app, Some(MUTED)),
-                Line::from(""),
-                Line::from(Span::styled(" Last 24 hours", muted)),
-                Line::from(vec![
-                    Span::styled(
-                        format!(" {} fixes", self.day_fixes),
-                        Style::default().add_modifier(Modifier::BOLD),
+                )];
+                if !ibus_primary {
+                    full.push(kv("Lotus", lotus.0, lotus.1));
+                }
+                full.extend([
+                    kv("Updated", updated, Some(MUTED)),
+                    Line::from(""),
+                    kv("Mode", self.mode_summary.clone(), None),
+                    kv("Undo", self.undo_summary.clone(), Some(MUTED)),
+                    kv("Last app", last_app, Some(MUTED)),
+                    Line::from(""),
+                    Line::from(Span::styled(" Last 24 hours", muted)),
+                    Line::from(vec![
+                        Span::styled(
+                            format!(" {} fixes", self.day_fixes),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        if total_outcomes > 0 {
+                            Span::styled(format!(" · {ok_pct}% ok"), Style::default().fg(rate_color))
+                        } else {
+                            Span::raw("")
+                        },
+                    ]),
+                    Line::from(Span::styled(
+                        format!(" {} undone · {} you", self.day_undone, self.day_by_hand),
+                        muted,
+                    )),
+                    Line::from(""),
+                    kv(
+                        "Brain",
+                        format!(
+                            "{}w {}f {}b",
+                            self.brain_words, self.brain_fixes, self.brain_blocks
+                        ),
+                        Some(MUTED),
                     ),
-                    if total_outcomes > 0 {
-                        Span::styled(format!(" · {ok_pct}% ok"), Style::default().fg(rate_color))
-                    } else {
-                        Span::raw("")
-                    },
-                ]),
-                Line::from(Span::styled(
-                    format!(" {} undone · {} you", self.day_undone, self.day_by_hand),
-                    muted,
-                )),
-                Line::from(""),
-                kv(
-                    "Brain",
-                    format!(
-                        "{}w {}f {}b",
-                        self.brain_words, self.brain_fixes, self.brain_blocks
+                    kv(
+                        "Watching",
+                        format!("{} staged", self.review_hidden),
+                        Some(MUTED),
                     ),
-                    Some(MUTED),
-                ),
-                kv(
-                    "Watching",
-                    format!("{} staged", self.review_hidden),
-                    Some(MUTED),
-                ),
-            ];
-            let active_changes = self.active_change_count();
-            if active_changes > 0 {
-                lines.push(kv(
-                    "Changes",
-                    format!("{active_changes} saved"),
-                    Some(ACCENT),
-                ));
-            }
+                ]);
+                if active_changes > 0 {
+                    full.push(kv(
+                        "Changes",
+                        format!("{active_changes} saved"),
+                        Some(ACCENT),
+                    ));
+                }
+                full
+            };
             frame.render_widget(Paragraph::new(lines).block(block), rows[1]);
         }
         nav_inner
     }
 
     pub(super) fn render_toast(&self, frame: &mut Frame, area: Rect) {
-        let line = match &self.toast {
+        let now = Instant::now();
+        let line = match self.toast.as_ref().filter(|t| now < t.expires_at) {
             Some(t) if t.error => Line::from(Span::styled(
                 format!(" {}", t.text),
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
@@ -249,7 +420,9 @@ impl App {
     pub(super) fn hint_pairs(&self) -> Vec<(&'static str, &'static str)> {
         if let Some(modal) = &self.modal {
             return match modal {
-                Modal::Help | Modal::Info { .. } => vec![("esc", "close")],
+                Modal::Help { .. } | Modal::Info { .. } => {
+                    vec![("↑↓", "scroll"), ("esc", "close")]
+                }
                 Modal::Actions { .. } => {
                     vec![("letter/⏎", "choose"), ("↑↓", "move"), ("esc", "close")]
                 }
@@ -340,16 +513,68 @@ impl App {
     }
 
     pub(super) fn render_hints(&self, frame: &mut Frame, area: Rect) {
+        let pairs = self.hint_pairs();
+        let avail = area.width as usize;
+        if avail <= 1 {
+            return;
+        }
+        let item_width = |k: &str, l: &str| {
+            k.chars().count() + if l.is_empty() { 0 } else { 1 + l.chars().count() }
+        };
+        let (head, tail): (&[(&str, &str)], Vec<(&str, &str)>) =
+            if pairs.ends_with(&[("?", "help"), ("q", "quit")]) {
+                let compact_tail = area.width < 32;
+                let t = if compact_tail {
+                    vec![("?", ""), ("q", "")]
+                } else {
+                    vec![("?", "help"), ("q", "quit")]
+                };
+                (&pairs[..pairs.len() - 2], t)
+            } else {
+                (&pairs[..], Vec::new())
+            };
+
+        let tail_w: usize = tail
+            .iter()
+            .enumerate()
+            .map(|(i, (k, l))| item_width(k, l) + if i > 0 { 3 } else { 0 })
+            .sum();
+
+        let mut chosen: Vec<(&str, &str)> = Vec::new();
+        let mut used = 1usize; // leading space
+        for &(k, l) in head {
+            let gap = if chosen.is_empty() { 0 } else { 3 };
+            let w = gap + item_width(k, l);
+            let reserve = if tail.is_empty() { 0 } else { 3 + tail_w };
+            if used + w + reserve <= avail {
+                used += w;
+                chosen.push((k, l));
+            }
+        }
+        for (k, l) in tail {
+            let gap = if chosen.is_empty() { 0 } else { 3 };
+            let w = gap + item_width(k, l);
+            if used + w <= avail {
+                used += w;
+                chosen.push((k, l));
+            }
+        }
+
         let mut spans = vec![Span::raw(" ")];
-        for (k, label) in self.hint_pairs() {
+        for (i, (k, label)) in chosen.into_iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::raw("   "));
+            }
             spans.push(Span::styled(
                 k,
                 Style::default().add_modifier(Modifier::BOLD),
             ));
-            spans.push(Span::styled(
-                format!(" {label}   "),
-                Style::default().fg(MUTED),
-            ));
+            if !label.is_empty() {
+                spans.push(Span::styled(
+                    format!(" {label}"),
+                    Style::default().fg(MUTED),
+                ));
+            }
         }
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }

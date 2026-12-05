@@ -27,6 +27,14 @@
 namespace fcitx::smartkey {
 namespace {
 
+std::string_view contextFrontendName(const InputContext *ic) {
+    if (ic == nullptr) {
+        return {};
+    }
+    const char *fe = ic->frontend();
+    return fe != nullptr ? std::string_view(fe) : std::string_view{};
+}
+
 uint64_t monotonicNowMs() {
     using namespace std::chrono;
     return static_cast<uint64_t>(
@@ -109,7 +117,7 @@ void emitTraceRecord(TraceLogger &trace, InputContext *ic, SmartKeyState *state,
     line.append(",\"app\":");
     appendJsonString(line, appName);
     line.append(",\"fe\":");
-    appendJsonString(line, ic->frontendName());
+    appendJsonString(line, contextFrontendName(ic));
     line.append(",\"im\":");
     appendJsonString(line, imName);
     line.append(",\"ev\":");
@@ -251,12 +259,203 @@ struct ScopedPacedReplay {
     ScopedPacedReplay &operator=(const ScopedPacedReplay &) = delete;
 };
 
+void applySettingsToConfig(const SmartKeySettings &s, SmartKeyConfig &cfg) {
+    cfg.enabled.setValue(s.enabled);
+
+    auto corr = *cfg.correction;
+    switch (s.aggressiveness) {
+    case SMARTKEY_AGGRESSIVENESS_CONSERVATIVE:
+        corr.strength.setValue(AggressivenessOption::Conservative);
+        break;
+    case SMARTKEY_AGGRESSIVENESS_AGGRESSIVE:
+        corr.strength.setValue(AggressivenessOption::Aggressive);
+        break;
+    default:
+        corr.strength.setValue(AggressivenessOption::Balanced);
+        break;
+    }
+    switch (s.dialect) {
+    case SMARTKEY_DIALECT_EN_US:
+        corr.spelling.setValue(DialectOption::EnUs);
+        break;
+    case SMARTKEY_DIALECT_EN_GB:
+        corr.spelling.setValue(DialectOption::EnGb);
+        break;
+    default:
+        corr.spelling.setValue(DialectOption::Mixed);
+        break;
+    }
+    corr.fixMissedSpaces.setValue(s.enable_missed_space_split);
+    corr.addApostrophes.setValue(s.enable_contractions);
+    corr.fixShiftSlips.setValue(s.fix_shift_slips);
+    corr.capitaliseNames.setValue(s.fix_proper_nouns);
+    corr.expandShorthand.setValue(s.expand_shorthand);
+    corr.capitaliseI.setValue(s.auto_capitalize_i);
+    corr.capitaliseSentences.setValue(s.auto_capitalize_sentence);
+    cfg.correction.setValue(corr);
+
+    auto undo = *cfg.undo;
+    switch (s.undo_mode) {
+    case SMARTKEY_UNDO_IMMEDIATE:
+        undo.backspaceUndo.setValue(UndoModeOption::Immediate);
+        break;
+    case SMARTKEY_UNDO_OFF:
+        undo.backspaceUndo.setValue(UndoModeOption::Off);
+        break;
+    default:
+        undo.backspaceUndo.setValue(UndoModeOption::Step);
+        break;
+    }
+    undo.undoWindowMs.setValue(
+        std::clamp(static_cast<int>(s.undo_window_ms), 100, 60000));
+    cfg.undo.setValue(undo);
+
+    auto vi = *cfg.vietnamese;
+    vi.viLotus.setValue(s.vi_lotus);
+    cfg.vietnamese.setValue(vi);
+
+    auto apps = *cfg.apps;
+    switch (s.unknown_app_policy) {
+    case SMARTKEY_UNKNOWN_APP_BYPASS:
+        apps.unlistedApps.setValue(UnknownAppPolicyOption::Bypass);
+        break;
+    case SMARTKEY_UNKNOWN_APP_BROWSER:
+        apps.unlistedApps.setValue(UnknownAppPolicyOption::Browser);
+        break;
+    case SMARTKEY_UNKNOWN_APP_CHAT:
+        apps.unlistedApps.setValue(UnknownAppPolicyOption::Chat);
+        break;
+    case SMARTKEY_UNKNOWN_APP_PROSE:
+        apps.unlistedApps.setValue(UnknownAppPolicyOption::Prose);
+        break;
+    default:
+        apps.unlistedApps.setValue(UnknownAppPolicyOption::Default);
+        break;
+    }
+    cfg.apps.setValue(apps);
+
+    auto diag = *cfg.diagnostics;
+    diag.activityLog.setValue(s.event_log);
+    diag.logDetail.setValue(s.log_level == SMARTKEY_LOG_LEVEL_ALL
+                                ? LogLevelOption::All
+                                : LogLevelOption::Interesting);
+    diag.keepLogsDays.setValue(
+        std::clamp(static_cast<int>(s.keep_days), 0, 3650));
+    diag.nearMissRangePct.setValue(
+        std::clamp(static_cast<int>(s.near_miss_band_pct), 0, 100));
+    diag.keyTrace.setValue(s.trace_log);
+    diag.annotateRules.setValue(s.annotate_rules);
+    cfg.diagnostics.setValue(diag);
+}
+
+SmartKeySettings extractSettingsFromConfig(const SmartKeyConfig &cfg) {
+    SmartKeySettings s{};
+    s.enabled = *cfg.enabled;
+
+    switch (*cfg.correction->strength) {
+    case AggressivenessOption::Conservative:
+        s.aggressiveness = SMARTKEY_AGGRESSIVENESS_CONSERVATIVE;
+        break;
+    case AggressivenessOption::Aggressive:
+        s.aggressiveness = SMARTKEY_AGGRESSIVENESS_AGGRESSIVE;
+        break;
+    default:
+        s.aggressiveness = SMARTKEY_AGGRESSIVENESS_BALANCED;
+        break;
+    }
+    switch (*cfg.correction->spelling) {
+    case DialectOption::EnUs:
+        s.dialect = SMARTKEY_DIALECT_EN_US;
+        break;
+    case DialectOption::EnGb:
+        s.dialect = SMARTKEY_DIALECT_EN_GB;
+        break;
+    default:
+        s.dialect = SMARTKEY_DIALECT_MIXED;
+        break;
+    }
+    s.enable_missed_space_split = *cfg.correction->fixMissedSpaces;
+    s.enable_contractions = *cfg.correction->addApostrophes;
+    s.fix_shift_slips = *cfg.correction->fixShiftSlips;
+    s.fix_proper_nouns = *cfg.correction->capitaliseNames;
+    s.expand_shorthand = *cfg.correction->expandShorthand;
+    s.auto_capitalize_i = *cfg.correction->capitaliseI;
+    s.auto_capitalize_sentence = *cfg.correction->capitaliseSentences;
+
+    switch (*cfg.undo->backspaceUndo) {
+    case UndoModeOption::Immediate:
+        s.undo_mode = SMARTKEY_UNDO_IMMEDIATE;
+        break;
+    case UndoModeOption::Off:
+        s.undo_mode = SMARTKEY_UNDO_OFF;
+        break;
+    default:
+        s.undo_mode = SMARTKEY_UNDO_STEP;
+        break;
+    }
+    s.undo_window_ms = static_cast<uint32_t>(
+        std::clamp(*cfg.undo->undoWindowMs, 100, 60000));
+
+    s.vi_lotus = *cfg.vietnamese->viLotus;
+
+    switch (*cfg.apps->unlistedApps) {
+    case UnknownAppPolicyOption::Bypass:
+        s.unknown_app_policy = SMARTKEY_UNKNOWN_APP_BYPASS;
+        break;
+    case UnknownAppPolicyOption::Browser:
+        s.unknown_app_policy = SMARTKEY_UNKNOWN_APP_BROWSER;
+        break;
+    case UnknownAppPolicyOption::Chat:
+        s.unknown_app_policy = SMARTKEY_UNKNOWN_APP_CHAT;
+        break;
+    case UnknownAppPolicyOption::Prose:
+        s.unknown_app_policy = SMARTKEY_UNKNOWN_APP_PROSE;
+        break;
+    default:
+        s.unknown_app_policy = SMARTKEY_UNKNOWN_APP_DEFAULT;
+        break;
+    }
+
+    s.event_log = *cfg.diagnostics->activityLog;
+    s.log_level = (*cfg.diagnostics->logDetail == LogLevelOption::All)
+                      ? SMARTKEY_LOG_LEVEL_ALL
+                      : SMARTKEY_LOG_LEVEL_INTERESTING;
+    s.keep_days = static_cast<uint32_t>(
+        std::clamp(*cfg.diagnostics->keepLogsDays, 0, 3650));
+    s.near_miss_band_pct = static_cast<uint8_t>(
+        std::clamp(*cfg.diagnostics->nearMissRangePct, 0, 100));
+    s.trace_log = *cfg.diagnostics->keyTrace;
+    s.annotate_rules = *cfg.diagnostics->annotateRules;
+    return s;
+}
+
+void showNotificationTip(Instance *instance, const std::string &tag,
+                         const std::string &body, int32_t timeoutMs) {
+    if (instance == nullptr) {
+        return;
+    }
+    auto *notif = instance->addonManager().addon("notifications", true);
+    if (notif == nullptr) {
+        return;
+    }
+    notif->callWithSignature<void(const std::string &, const std::string &,
+                                  const std::string &, const std::string &,
+                                  const std::string &, int32_t)>(
+        "Notifications::showTip", tag, std::string("SmartKey"),
+        std::string("input-keyboard"), std::string("SmartKey"), body,
+        timeoutMs);
+}
+
 } // namespace
 
 SmartKeyAddon::SmartKeyAddon(Instance *instance)
     : instance_(instance),
       factory_([](InputContext &) { return new SmartKeyState(); }) {
-    readAsIni(config_, "conf/smartkey.conf");
+    {
+        SmartKeyIniConfig iniCfg{};
+        readAsIni(iniCfg, "conf/smartkey.conf");
+        config_.toggleKey.setValue(*iniCfg.toggleKey);
+    }
 
     const auto cfgDir = resolveConfigDir();
     const auto rulesPath = (cfgDir / "rules.toml").string();
@@ -271,6 +470,7 @@ SmartKeyAddon::SmartKeyAddon(Instance *instance)
     }
     smartkey_engine_set_log_dir(engine_, logDir.c_str());
     trace_.setLogDir(resolveStateLogDir());
+    syncConfigFromEngine();
 
     FCITX_INFO() << "SmartKey loaded (rules: " << rulesPath
                  << ", state: " << statePath << ")";
@@ -354,18 +554,73 @@ SmartKeyAddon::~SmartKeyAddon() {
     }
 }
 
+void SmartKeyAddon::syncConfigFromEngine() const {
+    if (engine_ == nullptr) {
+        return;
+    }
+    SmartKeySettings snap{};
+    if (smartkey_engine_get_settings(engine_, &snap)) {
+        applySettingsToConfig(snap, config_);
+    }
+}
+
+const Configuration *SmartKeyAddon::getConfig() const {
+    syncConfigFromEngine();
+    return &config_;
+}
+
 void SmartKeyAddon::setConfig(const RawConfig &config) {
-    config_.load(config, true);
-    safeSaveAsIni(config_, "conf/smartkey.conf");
+    SmartKeyIniConfig iniCfg{};
+    iniCfg.toggleKey.setValue(*config_.toggleKey);
+    iniCfg.load(config, true);
+    safeSaveAsIni(iniCfg, "conf/smartkey.conf");
+
+    syncConfigFromEngine();
+    config_.toggleKey.setValue(*iniCfg.toggleKey);
+
+    const bool prevEnabled = *config_.enabled;
+    const bool prevTrace = *config_.diagnostics->keyTrace;
+
+    SmartKeyConfig next = config_;
+    next.load(config, true);
+    const SmartKeySettings desired = extractSettingsFromConfig(next);
+
+    if (engine_ != nullptr) {
+        const bool ok = smartkey_engine_apply_settings(engine_, &desired);
+        syncConfigFromEngine();
+        if (!ok) {
+            FCITX_ERROR() << "SmartKey failed to save settings to rules.toml "
+                             "(check for syntax errors)";
+            showSaveErrorTip();
+            return;
+        }
+        if (prevTrace && !*config_.diagnostics->keyTrace) {
+            trace_.closeIfOpen();
+        }
+        if (prevEnabled != *config_.enabled && instance_ != nullptr) {
+            instance_->inputContextManager().foreach([this](InputContext *ic) {
+                resetContext(ic);
+                return true;
+            });
+        }
+    } else {
+        config_ = next;
+    }
 }
 
 void SmartKeyAddon::reloadConfig() {
-    readAsIni(config_, "conf/smartkey.conf");
+    {
+        SmartKeyIniConfig iniCfg{};
+        readAsIni(iniCfg, "conf/smartkey.conf");
+        config_.toggleKey.setValue(*iniCfg.toggleKey);
+    }
     trace_.closeIfOpen();
     if (engine_ == nullptr || instance_ == nullptr) {
+        syncConfigFromEngine();
         return;
     }
     smartkey_engine_reload_dicts(engine_);
+    syncConfigFromEngine();
     bool reloadedViaContext = false;
     instance_->inputContextManager().foreach([this, &reloadedViaContext](InputContext *ic) {
         if (ic != nullptr && factory_.registered()) {
@@ -388,23 +643,17 @@ void SmartKeyAddon::reloadConfig() {
 void SmartKeyAddon::save() {}
 
 void SmartKeyAddon::showToggleTip(bool enabled, bool ok) {
-    if (instance_ == nullptr) {
-        return;
-    }
-    auto *notif = instance_->addonManager().addon("notifications", true);
-    if (notif == nullptr) {
-        return;
-    }
     const std::string body = !ok
         ? "Cannot toggle SmartKey (rules.toml has syntax errors)"
         : (enabled ? "SmartKey Autocorrect: Enabled"
                    : "SmartKey Autocorrect: Disabled");
-    notif->callWithSignature<void(const std::string &, const std::string &,
-                                  const std::string &, const std::string &,
-                                  const std::string &, int32_t)>(
-        "Notifications::showTip", std::string("smartkey-toggle"),
-        std::string("SmartKey"), std::string("input-keyboard"),
-        std::string("SmartKey"), body, 1500);
+    showNotificationTip(instance_, "smartkey-toggle", body, 1500);
+}
+
+void SmartKeyAddon::showSaveErrorTip() {
+    showNotificationTip(
+        instance_, "smartkey-save-error",
+        "Cannot save SmartKey settings (rules.toml has syntax errors)", 3000);
 }
 
 bool SmartKeyAddon::isTraceActive() {
@@ -638,7 +887,7 @@ uint8_t SmartKeyAddon::classifyProfile(InputContext *ic,
         flags.test(CapabilityFlag::SurroundingText) &&
         ic->surroundingText().isValid() &&
         (state == nullptr || !state->isSurroundingUntrusted());
-    if (!canForwardBackspace(ic->frontendName(), flags) && !canSurround) {
+    if (!canForwardBackspace(contextFrontendName(ic), flags) && !canSurround) {
         setReason("dbus-no-surrounding-text");
         return SMARTKEY_PROFILE_BYPASS;
     }
@@ -904,15 +1153,15 @@ void SmartKeyAddon::applyDeleteAndCommit(InputContext *ic, SmartKeyState *state,
     // `commitString` by 15ms so `zwp_virtual_keyboard_v1` BackSpaces arrive in Gecko/Zen
     // before `zwp_input_method_v2.commit_string`.
     if (act.delete_chars > 0) {
+        const std::string_view feName = contextFrontendName(ic);
         const bool fallbackAvailable =
-            canForwardBackspace(ic->frontendName(), ic->capabilityFlags());
+            canForwardBackspace(feName, ic->capabilityFlags());
         state->checkUnansweredBeforeDelete(fallbackAvailable);
         state->markSelfReplace(monotonicNowMs());
         if (state->canUseDeleteSurrounding(
                 ic->capabilityFlags().test(CapabilityFlag::SurroundingText),
                 ic->surroundingText().isValid(),
-                ic->surroundingText().cursor(), act.delete_chars,
-                ic->frontendName())) {
+                ic->surroundingText().cursor(), act.delete_chars, feName)) {
             replaceOut = "delete_surround";
             const std::string preTextCopy = ic->surroundingText().text();
             const uint32_t preCursor = ic->surroundingText().cursor();
@@ -933,8 +1182,7 @@ void SmartKeyAddon::applyDeleteAndCommit(InputContext *ic, SmartKeyState *state,
             }
             state->markClientMutated();
             if (!insertStr.empty()) {
-                if (isWaylandFrontend(ic->frontendName()) &&
-                    instance_ != nullptr) {
+                if (isWaylandFrontend(feName) && instance_ != nullptr) {
                     constexpr uint64_t kWaylandPostBackspaceDelayUsec = 15000;
                     auto timer = instance_->eventLoop().addTimeEvent(
                         CLOCK_MONOTONIC,
@@ -994,13 +1242,14 @@ void SmartKeyAddon::applyReplaceAction(InputContext *ic, SmartKeyState *state,
                                        KeyEvent &keyEvent,
                                        const SmartKeyAction &act) {
     if (act.delete_chars > 0) {
+        const std::string_view feName = contextFrontendName(ic);
         const bool fallbackAvailable =
-            canForwardBackspace(ic->frontendName(), ic->capabilityFlags());
+            canForwardBackspace(feName, ic->capabilityFlags());
         state->checkUnansweredBeforeDelete(fallbackAvailable);
         const bool surroundUsable = state->canUseDeleteSurrounding(
             ic->capabilityFlags().test(CapabilityFlag::SurroundingText),
             ic->surroundingText().isValid(), ic->surroundingText().cursor(),
-            act.delete_chars, ic->frontendName());
+            act.delete_chars, feName);
         auto abortReplace = [&](std::string_view traceOut) {
             flushPendingDelayedCommit(ic, state);
             state->markClientMutated();
@@ -1836,7 +2085,7 @@ void SmartKeyAddon::onSurroundingTextUpdated(Event &event) {
             appName.empty() ? normalizeProgramId(ic->program()) : appName;
         FCITX_WARN() << "SmartKey detected dropped SurroundingText delete in "
                         "app="
-                     << appLabel << " fe=" << ic->frontendName()
+                     << appLabel << " fe=" << contextFrontendName(ic)
                      << "; disabling SurroundingText delete for context";
         const char *reason = "prose";
         const uint8_t newProfile = classifyProfile(ic, appLabel, &reason);
@@ -1924,4 +2173,14 @@ void SmartKeyAddon::onSurroundingTextUpdated(Event &event) {
 
 } // namespace fcitx::smartkey
 
+#ifdef FCITX_ADDON_FACTORY_V2_BACKWARDS
 FCITX_ADDON_FACTORY_V2_BACKWARDS(smartkey, fcitx::smartkey::SmartKeyAddonFactory)
+#else
+FCITX_ADDON_FACTORY(fcitx::smartkey::SmartKeyAddonFactory)
+extern "C" {
+FCITXCORE_EXPORT ::fcitx::AddonFactory *
+fcitx_addon_factory_instance_smartkey() {
+    return fcitx_addon_factory_instance();
+}
+}
+#endif

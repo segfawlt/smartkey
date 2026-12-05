@@ -168,7 +168,7 @@ impl App {
             area.width < SPLIT_GRID_MIN_WIDTH || area.height < SPLIT_GRID_MIN_HEIGHT;
         if self.layout.zoomed || narrow_single {
             let tag = if self.layout.zoomed {
-                Some("[zoom]".to_string())
+                Some(format!("[{}/4] [zoom]", self.activity_pane.index() + 1))
             } else {
                 Some(format!("[{}/4 · h/l]", self.activity_pane.index() + 1))
             };

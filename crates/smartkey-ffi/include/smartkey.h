@@ -51,6 +51,55 @@ typedef struct SmartKeySessionHandle SmartKeySessionHandle;
 #define SMARTKEY_ACTION_PASS_THROUGH 0
 #define SMARTKEY_ACTION_REPLACE      1
 
+/* Setting enum constants for `SmartKeySettings` */
+#define SMARTKEY_DIALECT_MIXED 0
+#define SMARTKEY_DIALECT_EN_US 1
+#define SMARTKEY_DIALECT_EN_GB 2
+
+#define SMARTKEY_AGGRESSIVENESS_CONSERVATIVE 0
+#define SMARTKEY_AGGRESSIVENESS_BALANCED     1
+#define SMARTKEY_AGGRESSIVENESS_AGGRESSIVE   2
+
+#define SMARTKEY_UNDO_STEP      0
+#define SMARTKEY_UNDO_IMMEDIATE 1
+#define SMARTKEY_UNDO_OFF       2
+
+#define SMARTKEY_UNKNOWN_APP_DEFAULT 0
+#define SMARTKEY_UNKNOWN_APP_BYPASS  1
+#define SMARTKEY_UNKNOWN_APP_BROWSER 2
+#define SMARTKEY_UNKNOWN_APP_CHAT    3
+#define SMARTKEY_UNKNOWN_APP_PROSE   4
+
+#define SMARTKEY_LOG_LEVEL_INTERESTING 0
+#define SMARTKEY_LOG_LEVEL_ALL         1
+
+/*
+ * Snapshot of all 20 canonical settings backed by `rules.toml`.
+ * `near_miss_band_pct` maps integer `0..=100` to `0.00..=1.00`.
+ */
+typedef struct SmartKeySettings {
+    bool enabled;
+    uint8_t aggressiveness;
+    uint8_t dialect;
+    bool enable_missed_space_split;
+    bool enable_contractions;
+    bool fix_shift_slips;
+    bool fix_proper_nouns;
+    bool expand_shorthand;
+    bool auto_capitalize_i;
+    bool auto_capitalize_sentence;
+    uint8_t undo_mode;
+    uint32_t undo_window_ms;
+    bool vi_lotus;
+    uint8_t unknown_app_policy;
+    bool event_log;
+    uint8_t log_level;
+    uint32_t keep_days;
+    uint8_t near_miss_band_pct;
+    bool trace_log;
+    bool annotate_rules;
+} SmartKeySettings;
+
 /*
  * Result of processing a single keystroke.
  * When `kind == SMARTKEY_ACTION_REPLACE`:
@@ -93,6 +142,8 @@ bool smartkey_engine_reload_dicts(SmartKeyEngineHandle* engine);
 bool smartkey_engine_is_enabled(const SmartKeyEngineHandle* engine);
 bool smartkey_engine_set_enabled(SmartKeyEngineHandle* engine, bool enabled);
 bool smartkey_engine_toggle_enabled(SmartKeyEngineHandle* engine, bool* out_enabled);
+bool smartkey_engine_get_settings(SmartKeyEngineHandle* engine, SmartKeySettings* out_settings);
+bool smartkey_engine_apply_settings(SmartKeyEngineHandle* engine, const SmartKeySettings* settings);
 
 /* Session lifecycle & context */
 SmartKeySessionHandle* smartkey_session_new(void);
@@ -250,6 +301,80 @@ void smartkey_mobile_on_untouched_commit(
     SmartKeySessionHandle* session,
     SmartKeyEngineHandle* engine,
     const char* word_utf8
+);
+
+/* Explicit dict-dir discovery & mobile preedit/candidate strip API (`fcitx5-android`) */
+SmartKeyEngineHandle* smartkey_engine_new_with_dict_dirs(
+    const char* dict_dirs_utf8,
+    const char* rules_path_utf8,
+    const char* state_path_utf8,
+    uint8_t preset
+);
+
+uint32_t smartkey_engine_get_data_langs(
+    const SmartKeyEngineHandle* engine,
+    char* out_buf,
+    size_t out_cap
+);
+
+void smartkey_session_set_mobile_options(
+    SmartKeySessionHandle* session,
+    int8_t auto_cap_sentence_override,
+    bool double_space_period
+);
+
+uint32_t smartkey_session_suggest_candidates(
+    SmartKeySessionHandle* session,
+    const SmartKeyEngineHandle* engine,
+    uint32_t max_candidates,
+    const char** out_utf8_ptrs,
+    uint32_t* out_byte_lens
+);
+
+bool smartkey_session_select_candidate(
+    SmartKeySessionHandle* session,
+    SmartKeyEngineHandle* engine,
+    const char* selected_utf8,
+    bool append_space,
+    uint64_t now_ms,
+    SmartKeyAction* out_action
+);
+
+/* Vietnamese W2U (`w -> ư`) modes for `smartkey_engine_set_vi_options` */
+#define SMARTKEY_W2U_DISABLED   0
+#define SMARTKEY_W2U_NON_START  1
+#define SMARTKEY_W2U_EVERYWHERE 2
+
+bool smartkey_engine_has_vi_pack(const SmartKeyEngineHandle* engine);
+
+void smartkey_engine_set_vi_options(
+    SmartKeyEngineHandle* engine,
+    bool modern_style,
+    bool free_marking,
+    bool auto_non_vn_restore,
+    bool dd_free_style,
+    bool spell_check_with_dicts,
+    uint8_t w2u_mode,
+    bool bracket_transform
+);
+
+void smartkey_session_set_mobile_vi_composing(
+    SmartKeySessionHandle* session,
+    bool enabled
+);
+
+uint32_t smartkey_session_get_composing_preedit(
+    const SmartKeySessionHandle* session,
+    const SmartKeyEngineHandle* engine,
+    char* out_buf,
+    size_t out_cap
+);
+
+uint32_t smartkey_session_get_composing_flush(
+    const SmartKeySessionHandle* session,
+    const SmartKeyEngineHandle* engine,
+    char* out_buf,
+    size_t out_cap
 );
 
 #ifdef __cplusplus

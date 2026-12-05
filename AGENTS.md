@@ -51,3 +51,9 @@ After completing and verifying a development iteration on `main` (in the primary
 - **XDG / Fcitx5 Path Contract:** Keep user-local install paths aligned with Fcitx5 `StandardPaths` and XDG (`~/.local/bin/smartkey`, `~/.local/lib/fcitx5/libsmartkey.so`, `~/.local/share/fcitx5/addon/smartkey.conf`, `~/.local/share/smartkey/dicts/{en,vi}.skdict`, `~/.config/smartkey/rules.toml`, `~/.local/state/smartkey/`).
 - **Zero False-Positive Guardrails:** Changes to `crates/smartkey-core/src/scorer.rs`, `casing.rs`, or `vi_telex.rs` must preserve English and Vietnamese valid-word shields (`corpus_eval`, `learning_eval`, `vi_lotus_eval`).
 - **Moving the Repository Checkout:** If the repository folder is moved on disk, delete `adapters/fcitx5-smartkey/build/` once before running `install-local.sh` so CMake regenerates its cached absolute source path.
+
+## Documentation Hygiene (`docs/`)
+
+- **Keep in `docs/`:** Living reference guides (`usage.md`, `tui.md`, `architecture-and-plan.md`, `competitor-analysis.md`, `future-work.md`), durable lessons (`docs/learnings/`), and active or paused specs/scouting reports.
+- **Keep ephemeral prompts out:** Do not commit one-off delegated worker prompts (`prompt-*.md`) into `docs/`; keep them in session scratch or artifacts.
+- **Delete on close-out:** When an audit (`findings-*.md`, `*-audit.md`), handoff (`handoff-*.md`), or completed RFC finishes, extract durable invariants into `docs/learnings/` (via `compound`) and remove the working doc in the same commit—git history preserves the archive without polluting agent search.

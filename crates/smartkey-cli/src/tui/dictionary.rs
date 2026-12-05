@@ -6,19 +6,29 @@ use ratatui::Frame;
 
 use super::app::App;
 use super::theme::{empty_state, panel, selected_style, visual_style, ACCENT, MUTED, RULE};
-use super::types::{range_indices, DictSection, LayoutRects};
+use super::types::{dict_section_widths, range_indices, DictSection, LayoutRects};
 
 impl App {
     pub(super) fn render_dictionary(&self, frame: &mut Frame, area: Rect, rects: &mut LayoutRects) {
         let focused = !self.focus_sidebar;
         rects.list_box = area;
-        rects.dict_title = Rect::new(area.x, area.y, area.width, 1);
 
         let visual_set = range_indices(self.visual_anchor, self.dict_idx);
-        let mut spans = vec![Span::raw(" ")];
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut col = area.x.saturating_add(1);
+        let max_x = area.right().saturating_sub(1);
+        let push = |spans: &mut Vec<Span<'static>>, col: &mut u16, span: Span<'static>| {
+            *col = col.saturating_add(span.width() as u16);
+            spans.push(span);
+        };
+        push(&mut spans, &mut col, Span::raw(" "));
         for (i, s) in DictSection::ALL.iter().enumerate() {
             if i > 0 {
-                spans.push(Span::styled(" · ", Style::default().fg(RULE)));
+                push(
+                    &mut spans,
+                    &mut col,
+                    Span::styled(" · ", Style::default().fg(RULE)),
+                );
             }
             let style = if *s == self.dict_section {
                 Style::default()
@@ -27,10 +37,19 @@ impl App {
             } else {
                 Style::default().fg(MUTED)
             };
-            spans.push(Span::styled(
-                format!("{} {}", s.label(), self.dict_counts[s.index()]),
-                style,
-            ));
+            let start = col;
+            push(
+                &mut spans,
+                &mut col,
+                Span::styled(
+                    format!("{} {}", s.label(), self.dict_counts[s.index()]),
+                    style,
+                ),
+            );
+            let end = col.min(max_x);
+            if end > start && start < max_x {
+                rects.dict_tabs[i] = Rect::new(start, area.y, end - start, 1);
+            }
         }
         spans.push(Span::raw(" "));
         let mut block = panel(Line::from(spans), focused);
@@ -95,7 +114,7 @@ impl App {
         } else {
             selected_style()
         };
-        let table = Table::new(rows, self.dict_section.widths())
+        let table = Table::new(rows, dict_section_widths(self.dict_section))
             .header(
                 Row::new(self.dict_section.headers().to_vec()).style(Style::default().fg(MUTED)),
             )

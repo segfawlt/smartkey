@@ -10,7 +10,9 @@ use super::theme::{
     panel, profile_label, reason_label, selected_style, setting_value_spans, truncate, ACCENT,
     MUTED,
 };
-use super::types::{LayoutRects, SettingsRow, DETAIL_MIN_WIDTH, SPLIT_PCT_MAX, SPLIT_PCT_MIN};
+use super::types::{
+    LayoutRects, SettingsRow, APP_CHOICES, DETAIL_MIN_WIDTH, SPLIT_PCT_MAX, SPLIT_PCT_MIN,
+};
 
 impl App {
     pub(super) fn render_settings(&self, frame: &mut Frame, area: Rect, rects: &mut LayoutRects) {
@@ -77,21 +79,58 @@ impl App {
                     reason,
                     chosen,
                 } => {
-                    let value_style = if *profile == AppProfile::Bypass {
-                        Style::default().fg(Color::Yellow)
+                    let mut spans = vec![Span::raw(format!(
+                        "   {:<label_w$}",
+                        truncate(app, label_w - 1)
+                    ))];
+                    if room_for_options && idx == self.settings_idx {
+                        spans.push(Span::styled("‹ ", Style::default().fg(MUTED)));
+                        for (opt_p, opt_label, _) in APP_CHOICES {
+                            let label_text = if opt_p.is_none() {
+                                if inner.width >= 72 {
+                                    format!("built-in ({})", profile_label(*profile))
+                                } else {
+                                    "built-in".to_string()
+                                }
+                            } else {
+                                opt_label.to_lowercase()
+                            };
+                            if opt_p == *chosen {
+                                let style = if opt_p == Some(AppProfile::Bypass) {
+                                    Style::default()
+                                        .fg(Color::Yellow)
+                                        .add_modifier(Modifier::BOLD)
+                                } else {
+                                    Style::default().add_modifier(Modifier::BOLD)
+                                };
+                                spans.push(Span::styled(format!("[{label_text}]"), style));
+                            } else {
+                                spans.push(Span::styled(
+                                    label_text,
+                                    Style::default().fg(MUTED),
+                                ));
+                            }
+                            spans.push(Span::raw(" "));
+                        }
+                        spans.push(Span::styled("›", Style::default().fg(MUTED)));
                     } else {
-                        Style::default()
-                    };
-                    let source = if chosen.is_some() {
-                        "your choice"
-                    } else {
-                        reason_label(reason)
-                    };
-                    ListItem::new(Line::from(vec![
-                        Span::raw(format!("   {:<label_w$}", truncate(app, label_w - 1))),
-                        Span::styled(profile_label(*profile), value_style),
-                        Span::styled(format!(" · {source}"), Style::default().fg(MUTED)),
-                    ]))
+                        let value_style = if *profile == AppProfile::Bypass {
+                            Style::default().fg(Color::Yellow)
+                        } else {
+                            Style::default()
+                        };
+                        let source = if chosen.is_some() {
+                            "your choice"
+                        } else {
+                            reason_label(reason)
+                        };
+                        spans.push(Span::styled(profile_label(*profile), value_style));
+                        spans.push(Span::styled(
+                            format!(" · {source}"),
+                            Style::default().fg(MUTED),
+                        ));
+                    }
+                    ListItem::new(Line::from(spans))
                 }
             })
             .collect();

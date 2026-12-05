@@ -547,6 +547,11 @@ pub fn classify_builtin_program(raw_program: &str) -> (AppProfile, &'static str)
         "openkey",
         "openkey64",
         "openkey32",
+        "termux",
+        "connectbot",
+        "juicessh",
+        "acode",
+        "spck",
     ];
     const BYPASS_SUBSTR: &[&str] = &["terminal", "jetbrains-", "jetbrains.", "androidstudio"];
 
@@ -612,6 +617,9 @@ pub fn classify_builtin_program(raw_program: &str) -> (AppProfile, &'static str)
         "teams",
         "ms-teams",
         "zalo",
+        "whatsapp",
+        "securesms",
+        "orca",
     ];
     const CHAT_SUBSTR: &[&str] = &["discord", "telegram", "slack", "signal"];
 
@@ -981,6 +989,14 @@ impl Drop for RuleStore {
     fn drop(&mut self) {
         let _ = self.flush_dirty_state();
     }
+}
+
+enum TomlPatch {
+    Bool(&'static str, &'static str, bool),
+    Int(&'static str, &'static str, i64),
+    Float(&'static str, &'static str, f64),
+    Str(&'static str, &'static str, &'static str),
+    RemoveKey(&'static str, &'static str),
 }
 
 impl RuleStore {
@@ -4015,6 +4031,57 @@ impl RuleStore {
                 format!("unknown config key {key:?}"),
             ));
         };
+        let patch = Self::parse_setting_patch(canon, raw_value)?;
+
+        self.with_file_lock(|this| {
+            this.sync_external_edits_before_write();
+            if this.parse_locked {
+                this.flush_rules()?;
+            }
+
+            Self::apply_toml_patch(&mut this.doc, patch);
+
+            this.compiled = Self::extract_compiled(&this.doc);
+            this.flush_rules()?;
+            let effective = this.get_setting(canon).unwrap_or_default();
+            Ok((canon, effective))
+        })
+    }
+
+    /// Atomically updates multiple canonical settings in `rules.toml` (preserving comments),
+    /// recompiling and flushing once after validating every `(key, value)` pair up front.
+    pub fn set_settings_batch(&mut self, updates: &[(&str, &str)]) -> io::Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+
+        let mut patches = Vec::with_capacity(updates.len());
+        for &(key, raw_value) in updates {
+            let Some(canon) = Self::normalize_setting_key(key) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unknown config key {key:?}"),
+                ));
+            };
+            patches.push(Self::parse_setting_patch(canon, raw_value)?);
+        }
+
+        self.with_file_lock(|this| {
+            this.sync_external_edits_before_write();
+            if this.parse_locked {
+                this.flush_rules()?;
+            }
+
+            for patch in patches {
+                Self::apply_toml_patch(&mut this.doc, patch);
+            }
+
+            this.compiled = Self::extract_compiled(&this.doc);
+            this.flush_rules()
+        })
+    }
+
+    fn parse_setting_patch(canon: &'static str, raw_value: &str) -> io::Result<TomlPatch> {
         let parse_bool = |raw: &str| -> io::Result<bool> {
             match raw.trim().to_ascii_lowercase().as_str() {
                 "true" | "1" | "on" | "yes" => Ok(true),
@@ -4026,16 +4093,7 @@ impl RuleStore {
             }
         };
 
-        // Validate value before touching disk or document.
-        enum TomlPatch {
-            Bool(&'static str, &'static str, bool),
-            Int(&'static str, &'static str, i64),
-            Float(&'static str, &'static str, f64),
-            Str(&'static str, &'static str, &'static str),
-            RemoveKey(&'static str, &'static str),
-        }
-
-        let patch = match canon {
+        Ok(match canon {
             "settings.enabled" => TomlPatch::Bool("settings", "enabled", parse_bool(raw_value)?),
             "settings.dialect" => {
                 let s = match raw_value.trim() {
@@ -4210,69 +4268,55 @@ impl RuleStore {
                 }
             }
             _ => unreachable!(),
-        };
-
-        self.with_file_lock(|this| {
-            this.sync_external_edits_before_write();
-            if this.parse_locked {
-                this.flush_rules()?;
-            }
-
-            match patch {
-                TomlPatch::Bool(sec, k, b) => {
-                    let tbl = this
-                        .doc
-                        .entry(sec)
-                        .or_insert(Item::Table(Table::new()))
-                        .as_table_mut()
-                        .unwrap();
-                    if sec == "settings" && k == "fix_shift_slips" {
-                        tbl.remove("fix_double_cap");
-                    }
-                    if sec == "plugins" && k == "vi_lotus" {
-                        tbl.remove("vi-lotus");
-                    }
-                    tbl[k] = toml_edit::value(b);
-                }
-                TomlPatch::Int(sec, k, n) => {
-                    let tbl = this
-                        .doc
-                        .entry(sec)
-                        .or_insert(Item::Table(Table::new()))
-                        .as_table_mut()
-                        .unwrap();
-                    tbl[k] = toml_edit::value(n);
-                }
-                TomlPatch::Float(sec, k, f) => {
-                    let tbl = this
-                        .doc
-                        .entry(sec)
-                        .or_insert(Item::Table(Table::new()))
-                        .as_table_mut()
-                        .unwrap();
-                    tbl[k] = toml_edit::value(f);
-                }
-                TomlPatch::Str(sec, k, s) => {
-                    let tbl = this
-                        .doc
-                        .entry(sec)
-                        .or_insert(Item::Table(Table::new()))
-                        .as_table_mut()
-                        .unwrap();
-                    tbl[k] = toml_edit::value(s);
-                }
-                TomlPatch::RemoveKey(sec, k) => {
-                    if let Some(tbl) = this.doc.get_mut(sec).and_then(Item::as_table_mut) {
-                        tbl.remove(k);
-                    }
-                }
-            }
-
-            this.compiled = Self::extract_compiled(&this.doc);
-            this.flush_rules()?;
-            let effective = this.get_setting(canon).unwrap_or_default();
-            Ok((canon, effective))
         })
+    }
+
+    fn apply_toml_patch(doc: &mut DocumentMut, patch: TomlPatch) {
+        match patch {
+            TomlPatch::Bool(sec, k, b) => {
+                let tbl = doc
+                    .entry(sec)
+                    .or_insert(Item::Table(Table::new()))
+                    .as_table_mut()
+                    .unwrap();
+                if sec == "settings" && k == "fix_shift_slips" {
+                    tbl.remove("fix_double_cap");
+                }
+                if sec == "plugins" && k == "vi_lotus" {
+                    tbl.remove("vi-lotus");
+                }
+                tbl[k] = toml_edit::value(b);
+            }
+            TomlPatch::Int(sec, k, n) => {
+                let tbl = doc
+                    .entry(sec)
+                    .or_insert(Item::Table(Table::new()))
+                    .as_table_mut()
+                    .unwrap();
+                tbl[k] = toml_edit::value(n);
+            }
+            TomlPatch::Float(sec, k, f) => {
+                let tbl = doc
+                    .entry(sec)
+                    .or_insert(Item::Table(Table::new()))
+                    .as_table_mut()
+                    .unwrap();
+                tbl[k] = toml_edit::value(f);
+            }
+            TomlPatch::Str(sec, k, s) => {
+                let tbl = doc
+                    .entry(sec)
+                    .or_insert(Item::Table(Table::new()))
+                    .as_table_mut()
+                    .unwrap();
+                tbl[k] = toml_edit::value(s);
+            }
+            TomlPatch::RemoveKey(sec, k) => {
+                if let Some(tbl) = doc.get_mut(sec).and_then(Item::as_table_mut) {
+                    tbl.remove(k);
+                }
+            }
+        }
     }
 
     fn extract_compiled(doc: &DocumentMut) -> CompiledRules {
@@ -5389,6 +5433,101 @@ fomr = \"from\"
             .compiled()
             .blocklist
             .contains(&("customkeep".to_string(), "time".to_string())));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_settings_batch_updates_atomically_and_preserves_comments() {
+        let dir = temp_store_dir("settings_batch_atomic");
+        let rules_path = dir.join("rules.toml");
+        let state_path = dir.join("learner_state.json");
+        fs::write(
+            &rules_path,
+            "# user header comment\n[settings]\n# keep enabled comment\nenabled = true\n",
+        )
+        .unwrap();
+
+        let mut store = RuleStore::load_or_init(rules_path.clone(), state_path.clone(), Preset::Balanced).unwrap();
+        store
+            .set_settings_batch(&[
+                ("settings.enabled", "false"),
+                ("settings.aggressiveness", "aggressive"),
+                ("settings.undo_window_ms", "2500"),
+                ("plugins.vi_lotus", "false"),
+                ("diagnostics.keep_days", "30"),
+                ("diagnostics.near_miss_band", "0.25"),
+                ("app_profiles.unknown_app_policy", "chat"),
+            ])
+            .unwrap();
+
+        let raw = fs::read_to_string(&rules_path).unwrap();
+        assert!(raw.contains("# user header comment"));
+        assert!(raw.contains("# keep enabled comment"));
+        assert!(!store.compiled().enabled);
+        assert_eq!(
+            store.compiled().scorer_config.aggressiveness,
+            Aggressiveness::Aggressive
+        );
+        assert_eq!(store.compiled().undo_window_ms, 2500);
+        assert!(!store.compiled().vi_lotus_enabled);
+        assert_eq!(store.compiled().diagnostics.keep_days, 30);
+        assert!((store.compiled().diagnostics.near_miss_band - 0.25).abs() < 1e-6);
+        assert_eq!(
+            store.compiled().app_profiles.unknown_app_policy,
+            Some(AppProfile::Chat)
+        );
+
+        let reloaded = RuleStore::load_or_init(rules_path.clone(), state_path, Preset::Balanced).unwrap();
+        assert_eq!(reloaded.get_setting("settings.enabled").as_deref(), Some("false"));
+        assert_eq!(
+            reloaded
+                .get_setting("app_profiles.unknown_app_policy")
+                .as_deref(),
+            Some("chat")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_settings_batch_rejects_invalid_without_partial_writes() {
+        let dir = temp_store_dir("settings_batch_invalid");
+        let rules_path = dir.join("rules.toml");
+        let state_path = dir.join("learner_state.json");
+
+        let mut store = RuleStore::load_or_init(rules_path.clone(), state_path, Preset::Balanced).unwrap();
+        let before = fs::read_to_string(&rules_path).unwrap();
+
+        let err = store
+            .set_settings_batch(&[
+                ("settings.enabled", "false"),
+                ("settings.undo_window_ms", "50"),
+            ])
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(store.compiled().enabled);
+        assert_eq!(fs::read_to_string(&rules_path).unwrap(), before);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_settings_batch_refuses_when_parse_locked() {
+        let dir = temp_store_dir("settings_batch_parse_locked");
+        let rules_path = dir.join("rules.toml");
+        let state_path = dir.join("learner_state.json");
+        let broken = "[settings\nenabled = true\n";
+        fs::write(&rules_path, broken).unwrap();
+
+        let mut store = RuleStore::load_or_init(rules_path.clone(), state_path, Preset::Balanced).unwrap();
+        assert!(store.is_parse_locked());
+
+        let err = store
+            .set_settings_batch(&[("settings.enabled", "false")])
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&rules_path).unwrap(), broken);
 
         let _ = fs::remove_dir_all(&dir);
     }

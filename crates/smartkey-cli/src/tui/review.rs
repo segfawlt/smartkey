@@ -20,7 +20,6 @@ impl App {
         let focused = !self.focus_sidebar;
         let (list_area, detail_area) = self.split_list_detail(area);
         rects.list_box = list_area;
-        rects.review_title = Rect::new(list_area.x, list_area.y, list_area.width.min(54), 1);
 
         let visual_set = if self.review_tab == ReviewTab::Queue {
             range_indices(self.visual_anchor, self.review_idx)
@@ -28,7 +27,15 @@ impl App {
             Default::default()
         };
 
-        let mut title_spans = vec![Span::raw(" Review · ")];
+        let mut title_spans: Vec<Span<'static>> = Vec::new();
+        let mut col = list_area.x.saturating_add(1);
+        let max_x = list_area.right().saturating_sub(1);
+        let push = |spans: &mut Vec<Span<'static>>, col: &mut u16, span: Span<'static>| {
+            *col = col.saturating_add(span.width() as u16);
+            spans.push(span);
+        };
+
+        push(&mut title_spans, &mut col, Span::raw(" Review · "));
         let queue_style = if self.review_tab == ReviewTab::Queue {
             Style::default()
                 .fg(ACCENT)
@@ -43,20 +50,47 @@ impl App {
         } else {
             Style::default().fg(MUTED)
         };
-        title_spans.push(Span::styled(
-            format!("Queue ({})", self.review.len()),
-            queue_style,
-        ));
-        title_spans.push(Span::styled(" · ", Style::default().fg(RULE)));
-        title_spans.push(Span::styled(
-            format!("Recent changes ({})", self.history.len()),
-            changes_style,
-        ));
+
+        let q_start = col;
+        push(
+            &mut title_spans,
+            &mut col,
+            Span::styled(format!("Queue ({})", self.review.len()), queue_style),
+        );
+        let q_end = col.min(max_x);
+        if q_end > q_start && q_start < max_x {
+            rects.review_tabs[0] = Rect::new(q_start, list_area.y, q_end - q_start, 1);
+        }
+
+        push(
+            &mut title_spans,
+            &mut col,
+            Span::styled(" · ", Style::default().fg(RULE)),
+        );
+
+        let c_start = col;
+        push(
+            &mut title_spans,
+            &mut col,
+            Span::styled(
+                format!("Recent changes ({})", self.history.len()),
+                changes_style,
+            ),
+        );
+        let c_end = col.min(max_x);
+        if c_end > c_start && c_start < max_x {
+            rects.review_tabs[1] = Rect::new(c_start, list_area.y, c_end - c_start, 1);
+        }
+
         if self.review_tab == ReviewTab::Queue && !self.review_marked.is_empty() {
-            title_spans.push(Span::styled(
-                format!(" · {} marked", self.review_marked.len()),
-                Style::default().fg(ACCENT),
-            ));
+            push(
+                &mut title_spans,
+                &mut col,
+                Span::styled(
+                    format!(" · {} marked", self.review_marked.len()),
+                    Style::default().fg(ACCENT),
+                ),
+            );
         }
         title_spans.push(Span::raw(" "));
 
@@ -355,49 +389,56 @@ impl App {
         }
 
         let now = current_epoch_ms();
-        let items: Vec<ListItem> =
-            self.history
-                .iter()
-                .rev()
-                .map(|e| {
-                    let badge_color = if e.reverted {
-                        MUTED
-                    } else {
-                        match e.kind {
-                            super::types::ChangeKind::Added => Color::Green,
-                            super::types::ChangeKind::Kept => ACCENT,
-                            super::types::ChangeKind::Removed
-                            | super::types::ChangeKind::Blocked => Color::Yellow,
-                            super::types::ChangeKind::Changed => Color::Reset,
+        let items: Vec<ListItem> = self
+            .history
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(rev_idx, e)| {
+                let hist_idx = self.history.len() - 1 - rev_idx;
+                let superseded = self.is_change_superseded(hist_idx);
+                let dimmed = e.reverted || superseded;
+                let badge_color = if dimmed {
+                    MUTED
+                } else {
+                    match e.kind {
+                        super::types::ChangeKind::Added => Color::Green,
+                        super::types::ChangeKind::Kept => ACCENT,
+                        super::types::ChangeKind::Removed | super::types::ChangeKind::Blocked => {
+                            Color::Yellow
                         }
-                    };
-                    let age = format_age_ago(now, e.ts_ms);
-                    let verb_prefix = format!("{} ", e.kind.verb());
-                    let summary = e.summary.strip_prefix(&verb_prefix).unwrap_or(&e.summary);
-                    let mut spans = vec![
-                        Span::styled(
-                            format!(" {} ", e.kind.badge()),
-                            Style::default().fg(badge_color),
-                        ),
-                        Span::styled(
-                            format!("{:<28} ", truncate(summary, 28)),
-                            if e.reverted {
-                                Style::default().fg(MUTED)
-                            } else {
-                                Style::default()
-                            },
-                        ),
-                        Span::styled(age, Style::default().fg(MUTED)),
-                    ];
-                    if e.reverted {
-                        spans.push(Span::styled(
-                            "  reverted",
-                            Style::default().fg(Color::Yellow),
-                        ));
+                        super::types::ChangeKind::Changed => Color::Reset,
                     }
-                    ListItem::new(Line::from(spans))
-                })
-                .collect();
+                };
+                let age = format_age_ago(now, e.ts_ms);
+                let verb_prefix = format!("{} ", e.kind.verb());
+                let summary = e.summary.strip_prefix(&verb_prefix).unwrap_or(&e.summary);
+                let mut spans = vec![
+                    Span::styled(
+                        format!(" {} ", e.kind.badge()),
+                        Style::default().fg(badge_color),
+                    ),
+                    Span::styled(
+                        format!("{:<28} ", truncate(summary, 28)),
+                        if dimmed {
+                            Style::default().fg(MUTED)
+                        } else {
+                            Style::default()
+                        },
+                    ),
+                    Span::styled(age, Style::default().fg(MUTED)),
+                ];
+                if e.reverted {
+                    spans.push(Span::styled(
+                        "  reverted",
+                        Style::default().fg(Color::Yellow),
+                    ));
+                } else if superseded {
+                    spans.push(Span::styled("  superseded", Style::default().fg(MUTED)));
+                }
+                ListItem::new(Line::from(spans))
+            })
+            .collect();
 
         let row_style = if self.focus_sidebar {
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
@@ -424,6 +465,7 @@ impl App {
         }
         let hist_idx = self.history.len() - 1 - self.changes_idx.min(self.history.len() - 1);
         let entry = &self.history[hist_idx];
+        let superseded = self.is_change_superseded(hist_idx);
         let age = format!("{} ago", format_age_ago(current_epoch_ms(), entry.ts_ms));
         let mut lines = vec![
             Line::from(Span::styled(
@@ -447,6 +489,8 @@ impl App {
                         "reverted (not currently active)",
                         Style::default().fg(Color::Yellow),
                     )
+                } else if superseded {
+                    Span::styled("superseded by a newer change", muted)
                 } else {
                     Span::styled("active on disk", Style::default().fg(Color::Green))
                 },
@@ -461,7 +505,7 @@ impl App {
                 ),
                 Span::raw("Reapply this change"),
             ]));
-        } else if !entry.reverted && !entry.inverse_ops.is_empty() {
+        } else if !entry.reverted && !superseded && !entry.inverse_ops.is_empty() {
             lines.push(Line::from(vec![
                 Span::styled(
                     " u / ⏎   ",

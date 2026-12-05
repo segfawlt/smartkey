@@ -110,7 +110,7 @@ while [ $# -gt 0 ]; do
             ;;
         --version)
             shift
-            [ $# -gt 0 ] || { echo "error: --version requires a value (e.g. v0.4.0)" >&2; exit 2; }
+            [ $# -gt 0 ] || { echo "error: --version requires a value (e.g. v0.4.1)" >&2; exit 2; }
             OPT_VERSION="$1"
             ;;
         --version=*)
@@ -401,6 +401,15 @@ PUBLISHED_AT=""
 PACMAN_URL=""
 PACMAN_SIZE=0
 PACMAN_FILE=""
+PACMAN_CLI_URL=""
+PACMAN_CLI_SIZE=0
+PACMAN_CLI_FILE=""
+PACMAN_DICT_EN_URL=""
+PACMAN_DICT_EN_SIZE=0
+PACMAN_DICT_EN_FILE=""
+PACMAN_DICT_VI_URL=""
+PACMAN_DICT_VI_SIZE=0
+PACMAN_DICT_VI_FILE=""
 PORTABLE_URL=""
 PORTABLE_SIZE=0
 PORTABLE_FILE=""
@@ -440,27 +449,29 @@ PY
 parse_release_asset() {
     local json_file="$1"
     local suffix="$2"
+    local prefix="${3:-}"
     if command -v jq >/dev/null 2>&1; then
-        jq -r --arg suf "${suffix}" '
+        jq -r --arg suf "${suffix}" --arg pre "${prefix}" '
             (.assets // [])[]
             | select(.name | endswith($suf))
+            | select($pre == "" or (.name | startswith($pre)))
             | select(.name | endswith(".sha256") | not)
             | "\(.browser_download_url)\t\(.size // 0)\t\(.name)"
         ' "${json_file}" | head -n1
     elif command -v python3 >/dev/null 2>&1; then
-        python3 - "${json_file}" "${suffix}" <<'PY'
+        python3 - "${json_file}" "${suffix}" "${prefix}" <<'PY'
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     d = json.load(fh)
-suf = sys.argv[2]
+suf, pre = sys.argv[2], sys.argv[3]
 for a in d.get("assets") or []:
     name = a.get("name") or ""
-    if name.endswith(suf) and not name.endswith(".sha256"):
+    if name.endswith(suf) and (not pre or name.startswith(pre)) and not name.endswith(".sha256"):
         print(f"{a.get('browser_download_url') or ''}\t{a.get('size') or 0}\t{name}")
         break
 PY
     else
-        awk -v suf="${suffix}" '
+        awk -v suf="${suffix}" -v pre="${prefix}" '
             /"assets"[[:space:]]*:/ { in_assets = 1; next }
             in_assets {
                 if ($0 ~ /"url"[[:space:]]*:[[:space:]]*"https:\/\/api\.github\.com\/repos\/.*\/releases\/assets\//) {
@@ -478,6 +489,7 @@ PY
                 if (cur_name != "" && cur_url != "" &&
                     length(cur_name) >= length(suf) &&
                     substr(cur_name, length(cur_name) - length(suf) + 1) == suf &&
+                    (pre == "" || substr(cur_name, 1, length(pre)) == pre) &&
                     cur_name !~ /\.sha256$/) {
                     printf "%s\t%s\t%s\n", cur_url, cur_size, cur_name
                     exit 0
@@ -523,12 +535,24 @@ fetch_release_metadata() {
     fi
     LATEST_VER="${TAG#v}"
 
-    local line_pacman line_portable
-    line_pacman="$(parse_release_asset "${RELEASE_JSON}" "${ASSET_ARCH}.pkg.tar.zst" || true)"
+    local line_pacman line_cli line_dict_en line_dict_vi line_portable
+    line_pacman="$(parse_release_asset "${RELEASE_JSON}" "${ASSET_ARCH}.pkg.tar.zst" "${PKGNAME}-" || true)"
+    line_cli="$(parse_release_asset "${RELEASE_JSON}" "${ASSET_ARCH}.pkg.tar.zst" "smartkey-" || true)"
+    line_dict_en="$(parse_release_asset "${RELEASE_JSON}" "any.pkg.tar.zst" "smartkey-dict-en-" || true)"
+    line_dict_vi="$(parse_release_asset "${RELEASE_JSON}" "any.pkg.tar.zst" "smartkey-dict-vi-" || true)"
     line_portable="$(parse_release_asset "${RELEASE_JSON}" "linux-${ASSET_ARCH}.tar.zst" || true)"
 
     if [ -n "${line_pacman}" ]; then
         IFS=$'\t' read -r PACMAN_URL PACMAN_SIZE PACMAN_FILE <<< "${line_pacman}"
+    fi
+    if [ -n "${line_cli}" ]; then
+        IFS=$'\t' read -r PACMAN_CLI_URL PACMAN_CLI_SIZE PACMAN_CLI_FILE <<< "${line_cli}"
+    fi
+    if [ -n "${line_dict_en}" ]; then
+        IFS=$'\t' read -r PACMAN_DICT_EN_URL PACMAN_DICT_EN_SIZE PACMAN_DICT_EN_FILE <<< "${line_dict_en}"
+    fi
+    if [ -n "${line_dict_vi}" ]; then
+        IFS=$'\t' read -r PACMAN_DICT_VI_URL PACMAN_DICT_VI_SIZE PACMAN_DICT_VI_FILE <<< "${line_dict_vi}"
     fi
     if [ -n "${line_portable}" ]; then
         IFS=$'\t' read -r PORTABLE_URL PORTABLE_SIZE PORTABLE_FILE <<< "${line_portable}"
@@ -607,7 +631,15 @@ remove_local_files() {
 }
 
 remove_pacman_pkg() {
-    local pac_flags=(-R "${PKGNAME}")
+    local installed_pkgs=()
+    local candidate
+    for candidate in fcitx5-smartkey ibus-smartkey smartkey smartkey-dict-vi smartkey-dict-en; do
+        if pacman -Q "${candidate}" >/dev/null 2>&1; then
+            installed_pkgs+=("${candidate}")
+        fi
+    done
+    [ "${#installed_pkgs[@]}" -gt 0 ] || installed_pkgs=("${PKGNAME}")
+    local pac_flags=(-R "${installed_pkgs[@]}")
     if [ "${ASSUME_YES}" -eq 1 ] || [ "${HAS_TTY}" -ne 1 ]; then
         sudo pacman "${pac_flags[@]}" --noconfirm
     else
@@ -857,36 +889,63 @@ install_via_pacman() {
         exit 1
     fi
 
+    local dl_urls=("${PACMAN_URL}")
+    local dl_files=("${PACMAN_FILE}")
+    local total_bytes="${PACMAN_SIZE:-0}"
+
+    if [ -n "${PACMAN_CLI_URL}" ] && [ -n "${PACMAN_DICT_EN_URL}" ]; then
+        dl_urls=("${PACMAN_CLI_URL}" "${PACMAN_URL}" "${PACMAN_DICT_EN_URL}")
+        dl_files=("${PACMAN_CLI_FILE}" "${PACMAN_FILE}" "${PACMAN_DICT_EN_FILE}")
+        total_bytes=$(( ${PACMAN_CLI_SIZE:-0} + ${PACMAN_SIZE:-0} + ${PACMAN_DICT_EN_SIZE:-0} ))
+
+        local want_vi=0
+        if pacman -Q fcitx5-lotus >/dev/null 2>&1 || pacman -Q smartkey-dict-vi >/dev/null 2>&1 || [ -f /usr/share/fcitx5/lotus/vietnamese.cm.dict ]; then
+            want_vi=1
+        fi
+        if [ "${want_vi}" -eq 1 ] && [ -n "${PACMAN_DICT_VI_URL}" ]; then
+            dl_urls+=("${PACMAN_DICT_VI_URL}")
+            dl_files+=("${PACMAN_DICT_VI_FILE}")
+            total_bytes=$(( total_bytes + ${PACMAN_DICT_VI_SIZE:-0} ))
+        fi
+    fi
+
     local size_human
-    size_human="$(format_bytes "${PACMAN_SIZE}")"
+    size_human="$(format_bytes "${total_bytes}")"
     mkdir -p "${CACHEDIR}"
+    rm -f "${CACHEDIR}/"*.pkg.tar.zst "${CACHEDIR}/"*.pkg.tar.zst.sha256
 
-    info "[1/4] Downloading ${PACMAN_FILE} (${size_human})..."
-    rm -f "${CACHEDIR}/${PKGNAME}"-*.pkg.tar.zst "${CACHEDIR}/${PKGNAME}"-*.pkg.tar.zst.sha256
-    download_file "${PACMAN_URL}" "${CACHEDIR}/${PACMAN_FILE}" 1
-    download_file "${PACMAN_URL}.sha256" "${CACHEDIR}/${PACMAN_FILE}.sha256" 0
+    info "[1/4] Downloading ${#dl_files[@]} Arch package(s) (${size_human})..."
+    local idx=0
+    local pac_paths=()
+    for idx in "${!dl_files[@]}"; do
+        local f="${dl_files[$idx]}"
+        local u="${dl_urls[$idx]}"
+        download_file "${u}" "${CACHEDIR}/${f}" 1
+        download_file "${u}.sha256" "${CACHEDIR}/${f}.sha256" 0
+        pac_paths+=("${CACHEDIR}/${f}")
+    done
 
-    info "[2/4] Verifying SHA-256 checksum..."
-    local sum_prefix
+    info "[2/4] Verifying SHA-256 checksums..."
     (
         cd "${CACHEDIR}"
-        sha256sum -c "${PACMAN_FILE}.sha256" >/dev/null
+        for f in "${dl_files[@]}"; do
+            sha256sum -c "${f}.sha256" >/dev/null
+        done
     )
-    sum_prefix="$(awk '{print substr($1, 1, 12)}' "${CACHEDIR}/${PACMAN_FILE}.sha256")"
-    ok "Verified SHA-256 (${sum_prefix}...)"
+    ok "Verified SHA-256 for ${#dl_files[@]} package(s)"
 
     if [ "${DRY_RUN}" -eq 1 ]; then
-        info "Dry run complete: verified ${CACHEDIR}/${PACMAN_FILE}; skipping pacman."
+        info "Dry run complete: verified ${dl_files[*]}; skipping pacman."
         exit 0
     fi
 
-    info "[3/4] Installing ${PACMAN_FILE} with pacman..."
+    info "[3/4] Installing with pacman..."
     local pac_args=(-U)
     [ "${FORCE}" -eq 1 ] || pac_args+=(--needed)
     if [ "${ASSUME_YES}" -eq 1 ] || [ "${HAS_TTY}" -ne 1 ]; then
-        sudo pacman "${pac_args[@]}" --noconfirm "${CACHEDIR}/${PACMAN_FILE}"
+        sudo pacman "${pac_args[@]}" --noconfirm "${pac_paths[@]}"
     else
-        sudo pacman "${pac_args[@]}" "${CACHEDIR}/${PACMAN_FILE}" < /dev/tty
+        sudo pacman "${pac_args[@]}" "${pac_paths[@]}" < /dev/tty
     fi
     ok "Installed $(pacman -Q "${PKGNAME}" 2>/dev/null || echo "${PKGNAME} ${LATEST_VER}")."
 

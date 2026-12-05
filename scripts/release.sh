@@ -39,7 +39,7 @@ OPTIONS:
 
 EXAMPLES:
   ./scripts/release.sh
-  ./scripts/release.sh 0.2.2 --title "DBus & SurroundingText Delete Guards"
+  ./scripts/release.sh 0.4.2 --title "Linux TUI & Packaging Polish"
   ./scripts/release.sh minor --dry-run
 EOF
 }
@@ -113,12 +113,21 @@ if [ "${BRANCH}" != "main" ]; then
 fi
 
 if [ -n "$(git -C "${ROOT}" status --porcelain --untracked-files=no)" ]; then
-    echo "error: tracked working tree changes present; commit or stash before releasing" >&2
-    git -C "${ROOT}" status --short --untracked-files=no >&2
-    exit 1
+    if [ "${DRY_RUN}" -eq 1 ]; then
+        echo "warning: tracked working tree changes present (allowed in --dry-run):" >&2
+        git -C "${ROOT}" status --short --untracked-files=no >&2
+    else
+        echo "error: tracked working tree changes present; commit or stash before releasing" >&2
+        git -C "${ROOT}" status --short --untracked-files=no >&2
+        exit 1
+    fi
 fi
 
 if [ "${DRY_RUN}" -eq 0 ]; then
+    if ! command -v docker >/dev/null 2>&1 && ! command -v podman >/dev/null 2>&1; then
+        echo "error: portable container build requires docker or podman in PATH" >&2
+        exit 1
+    fi
     if ! gh auth status >/dev/null 2>&1; then
         echo "error: gh CLI is not authenticated; run 'gh auth login' first" >&2
         exit 1
@@ -182,7 +191,10 @@ case "${HOST_UNAME}" in
 esac
 
 PORTABLE_ASSET="${PKGNAME}-${NEW_VER}-${PORTABLE_ARCH}.tar.zst"
+ARCH_CLI_ASSET="smartkey-${NEW_VER}-1-${HOST_ARCH}.pkg.tar.zst"
 ARCH_ASSET="${PKGNAME}-${NEW_VER}-1-${HOST_ARCH}.pkg.tar.zst"
+ARCH_DICT_EN_ASSET="smartkey-dict-en-${NEW_VER}-1-any.pkg.tar.zst"
+ARCH_DICT_VI_ASSET="smartkey-dict-vi-${NEW_VER}-1-any.pkg.tar.zst"
 
 PREV_TAG="$(git -C "${ROOT}" describe --tags --abbrev=0 2>/dev/null || true)"
 if [ -n "${NOTES_SOURCE_FILE}" ]; then
@@ -219,9 +231,12 @@ cleanup() {
             git -C "${ROOT}" checkout -- \
                 Cargo.toml \
                 Cargo.lock \
+                README.md \
                 adapters/fcitx5-smartkey/CMakeLists.txt \
+                adapters/ibus-smartkey/CMakeLists.txt \
                 crates/smartkey-ffi/include/smartkey.h \
-                packaging/arch/PKGBUILD >/dev/null 2>&1 || true
+                packaging/arch/PKGBUILD \
+                packaging/arch/PKGBUILD-ibus >/dev/null 2>&1 || true
         fi
     fi
 }
@@ -242,7 +257,9 @@ curl -fsSL https://github.com/${REPO}/releases/latest/download/install.sh | bash
 
 ### Manual: Arch Linux (pacman)
 \`\`\`bash
-sudo pacman -U ${ARCH_ASSET}
+sudo pacman -U ${ARCH_CLI_ASSET} ${ARCH_ASSET} ${ARCH_DICT_EN_ASSET}
+# Optional Vietnamese Telex rescue pack:
+sudo pacman -U ${ARCH_DICT_VI_ASSET}
 \`\`\`
 
 ### Manual: Portable Tarball (Any Linux distro with Fcitx5)
@@ -266,8 +283,18 @@ if [ "${DRY_RUN}" -eq 1 ]; then
     echo "  - scripts/install.sh"
     echo "  - dist/${PORTABLE_ASSET}"
     echo "  - dist/${PORTABLE_ASSET}.sha256"
+    echo "  - dist/${ARCH_CLI_ASSET}"
+    echo "  - dist/${ARCH_CLI_ASSET}.sha256"
     echo "  - dist/${ARCH_ASSET}"
     echo "  - dist/${ARCH_ASSET}.sha256"
+    echo "  - dist/${ARCH_DICT_EN_ASSET}"
+    echo "  - dist/${ARCH_DICT_EN_ASSET}.sha256"
+    echo "  - dist/${ARCH_DICT_VI_ASSET}"
+    echo "  - dist/${ARCH_DICT_VI_ASSET}.sha256"
+    echo "  - dist/en.skdict"
+    echo "  - dist/en.skdict.sha256"
+    echo "  - dist/vi.skdict"
+    echo "  - dist/vi.skdict.sha256"
     echo ""
     echo "=== Release Notes Preview ==="
     cat "${NOTES_FILE}"
@@ -280,9 +307,12 @@ if [ "${NEW_VER}" != "${CURRENT_VER}" ]; then
     echo "Bumping version across workspace manifests to ${NEW_VER}..."
     MODIFIED_FILES=1
     sed -i "0,/^version = \".*\"/s//version = \"${NEW_VER}\"/" "${ROOT}/Cargo.toml"
+    sed -i -E "s/(fcitx5-smartkey|smartkey|smartkey-dict-en|smartkey-dict-vi)-[0-9]+\.[0-9]+\.[0-9]+-/\1-${NEW_VER}-/g" "${ROOT}/README.md"
     sed -i "s/^project(fcitx5-smartkey VERSION [^ ]* LANGUAGES CXX)/project(fcitx5-smartkey VERSION ${NEW_VER} LANGUAGES CXX)/" "${ROOT}/adapters/fcitx5-smartkey/CMakeLists.txt"
+    sed -i "s/^project(ibus-smartkey VERSION [^ ]* LANGUAGES CXX)/project(ibus-smartkey VERSION ${NEW_VER} LANGUAGES CXX)/" "${ROOT}/adapters/ibus-smartkey/CMakeLists.txt"
     sed -i "s/^ \* SmartKey C\/C++ FFI Header (v[^)]*)/ * SmartKey C\/C++ FFI Header (v${NEW_VER})/" "${ROOT}/crates/smartkey-ffi/include/smartkey.h"
     sed -i -e "s/^pkgver=.*/pkgver=${NEW_VER}/" -e "s/^pkgrel=.*/pkgrel=1/" "${ROOT}/packaging/arch/PKGBUILD"
+    sed -i -e "s/^pkgver=.*/pkgver=${NEW_VER}/" -e "s/^pkgrel=.*/pkgrel=1/" "${ROOT}/packaging/arch/PKGBUILD-ibus"
 
     "${SCRIPT_DIR}/check-versions.sh"
     cargo metadata --format-version 1 --manifest-path "${ROOT}/Cargo.toml" >/dev/null
@@ -298,9 +328,12 @@ if [ "${NEW_VER}" != "${CURRENT_VER}" ]; then
     git -C "${ROOT}" add -- \
         Cargo.toml \
         Cargo.lock \
+        README.md \
         adapters/fcitx5-smartkey/CMakeLists.txt \
+        adapters/ibus-smartkey/CMakeLists.txt \
         crates/smartkey-ffi/include/smartkey.h \
-        packaging/arch/PKGBUILD
+        packaging/arch/PKGBUILD \
+        packaging/arch/PKGBUILD-ibus
     git -C "${ROOT}" commit -m "chore(release): bump version to ${NEW_VER}"
     CREATED_COMMIT=1
 fi
@@ -309,17 +342,35 @@ git -C "${ROOT}" tag -a "${TAG}" -m "${RELEASE_TITLE}"
 CREATED_TAG=1
 touch "${ROOT}/crates/smartkey-cli/build.rs"
 
-echo "Building portable & Arch release packages into ${DIST_DIR}..."
-rm -f "${DIST_DIR}/${PKGNAME}-${NEW_VER}-"*
-"${SCRIPT_DIR}/package-portable.sh"
+echo "Building portable (Debian 12 container) & Arch release packages into ${DIST_DIR}..."
+rm -f "${DIST_DIR}/${PKGNAME}-${NEW_VER}-"* "${DIST_DIR}/smartkey-${NEW_VER}-"* "${DIST_DIR}/smartkey-dict-"*"-${NEW_VER}-"* "${DIST_DIR}/en.skdict" "${DIST_DIR}/en.skdict.sha256" "${DIST_DIR}/vi.skdict" "${DIST_DIR}/vi.skdict.sha256"
+"${SCRIPT_DIR}/package-portable.sh" --container
 "${SCRIPT_DIR}/build-arch-pkg.sh"
+
+install -m 644 "${ROOT}/crates/smartkey-core/assets/en_lexicon.skdict" "${DIST_DIR}/en.skdict"
+install -m 644 "${ROOT}/crates/smartkey-core/assets/vi_lexicon.skdict" "${DIST_DIR}/vi.skdict"
+(
+    cd "${DIST_DIR}"
+    sha256sum "en.skdict" > "en.skdict.sha256"
+    sha256sum "vi.skdict" > "vi.skdict.sha256"
+)
 
 ASSETS=(
     "${SCRIPT_DIR}/install.sh"
     "${DIST_DIR}/${PORTABLE_ASSET}"
     "${DIST_DIR}/${PORTABLE_ASSET}.sha256"
+    "${DIST_DIR}/${ARCH_CLI_ASSET}"
+    "${DIST_DIR}/${ARCH_CLI_ASSET}.sha256"
     "${DIST_DIR}/${ARCH_ASSET}"
     "${DIST_DIR}/${ARCH_ASSET}.sha256"
+    "${DIST_DIR}/${ARCH_DICT_EN_ASSET}"
+    "${DIST_DIR}/${ARCH_DICT_EN_ASSET}.sha256"
+    "${DIST_DIR}/${ARCH_DICT_VI_ASSET}"
+    "${DIST_DIR}/${ARCH_DICT_VI_ASSET}.sha256"
+    "${DIST_DIR}/en.skdict"
+    "${DIST_DIR}/en.skdict.sha256"
+    "${DIST_DIR}/vi.skdict"
+    "${DIST_DIR}/vi.skdict.sha256"
 )
 for asset in "${ASSETS[@]}"; do
     [ -f "${asset}" ] || {
@@ -330,7 +381,14 @@ done
 
 (
     cd "${DIST_DIR}"
-    sha256sum -c "${PORTABLE_ASSET}.sha256" "${ARCH_ASSET}.sha256"
+    sha256sum -c \
+        "${PORTABLE_ASSET}.sha256" \
+        "${ARCH_CLI_ASSET}.sha256" \
+        "${ARCH_ASSET}.sha256" \
+        "${ARCH_DICT_EN_ASSET}.sha256" \
+        "${ARCH_DICT_VI_ASSET}.sha256" \
+        "en.skdict.sha256" \
+        "vi.skdict.sha256"
 )
 
 if [ "${NO_LOCAL_INSTALL}" -eq 0 ]; then
