@@ -141,6 +141,47 @@ pub fn damerau_levenshtein_chars(a: &str, b: &str) -> usize {
     dp[n * width + m]
 }
 
+#[inline]
+pub(crate) fn fold_latin_diacritic(ch: char) -> char {
+    match ch.to_lowercase().next().unwrap_or(ch) {
+        'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ầ' | 'ấ' | 'ẩ'
+        | 'ẫ' | 'ậ' | 'ä' | 'å' | 'æ' => 'a',
+        'đ' | 'ð' => 'd',
+        'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' | 'ë' => {
+            'e'
+        }
+        'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' | 'î' | 'ï' => 'i',
+        'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ờ' | 'ớ' | 'ở'
+        | 'ỡ' | 'ợ' | 'ö' | 'ø' => 'o',
+        'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' | 'ü' => {
+            'u'
+        }
+        'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' | 'ÿ' => 'y',
+        'ñ' => 'n',
+        'ç' => 'c',
+        other => other,
+    }
+}
+
+#[inline]
+fn folded_ascii_byte(ch: char) -> Option<u8> {
+    let base = fold_latin_diacritic(ch);
+    base.is_ascii().then_some(base as u8)
+}
+
+#[inline]
+fn are_folded_keys_adjacent(a: char, b: char) -> bool {
+    match (folded_ascii_byte(a), folded_ascii_byte(b)) {
+        (Some(ba), Some(bb)) => are_keys_adjacent(ba, bb),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_folded_vowel(c: char) -> bool {
+    folded_ascii_byte(c).is_some_and(is_ascii_vowel)
+}
+
 /// Physical 10-finger keyboard weighted edit cost `E_layout(typed, candidate)`.
 ///
 /// Models real desktop motor errors:
@@ -152,11 +193,12 @@ pub fn damerau_levenshtein_chars(a: &str, b: &str) -> usize {
 /// - Omitted letter in longer words (`len >= 5`, `implmenet`): `0.82`
 /// - Unrelated substitution or initial-letter deletion on short words (`khum -> hum`): `1.45+`
 pub fn weighted_keyboard_cost(typed: &str, cand: &str) -> f32 {
+    if !typed.is_ascii() || !cand.is_ascii() {
+        return weighted_keyboard_cost_unicode(typed, cand);
+    }
+
     let tb = typed.as_bytes();
     let cb = cand.as_bytes();
-    if !tb.iter().all(|b| b.is_ascii()) || !cb.iter().all(|b| b.is_ascii()) {
-        return damerau_levenshtein_chars(typed, cand) as f32;
-    }
 
     let n = tb.len();
     let m = cb.len();
@@ -282,4 +324,131 @@ pub fn weighted_keyboard_cost(typed: &str, cand: &str) -> f32 {
     }
 
     dp[n * width + m]
+}
+
+fn weighted_keyboard_cost_unicode(typed: &str, cand: &str) -> f32 {
+    let tc_vec: Vec<char> = typed.chars().flat_map(|c| c.to_lowercase()).collect();
+    let cc_vec: Vec<char> = cand.chars().flat_map(|c| c.to_lowercase()).collect();
+    let n = tc_vec.len();
+    let m = cc_vec.len();
+    if n == 0 {
+        return m as f32 * 1.2;
+    }
+    if m == 0 {
+        return n as f32 * 1.2;
+    }
+
+    let width = m + 1;
+    let mut dp = vec![f32::INFINITY; (n + 1) * width];
+    dp[0] = 0.0;
+
+    for i in 1..=n {
+        let extra = tc_vec[i - 1];
+        let is_bounce = (i > 1 && extra == tc_vec[i - 2]) || (i < n && extra == tc_vec[i]);
+        let del_cost = if is_bounce {
+            0.46
+        } else if i == 1 && n <= 4 {
+            1.55
+        } else {
+            0.88
+        };
+        dp[i * width] = dp[(i - 1) * width] + del_cost;
+    }
+    for j in 1..=m {
+        dp[j] = dp[j - 1] + if j == 1 { 1.35 } else { 0.95 };
+    }
+
+    let long_word = m >= 6;
+
+    for i in 1..=n {
+        let tc = tc_vec[i - 1];
+        for j in 1..=m {
+            let cc = cc_vec[j - 1];
+
+            let sub_cost = if tc == cc {
+                0.0
+            } else if fold_latin_diacritic(tc) == fold_latin_diacritic(cc) {
+                0.28
+            } else if are_folded_keys_adjacent(tc, cc) {
+                if i == 1 && m <= 4 {
+                    0.95
+                } else {
+                    0.68
+                }
+            } else if long_word && is_folded_vowel(tc) && is_folded_vowel(cc) {
+                0.72
+            } else if i == 1 && m <= 4 {
+                1.55
+            } else {
+                1.38
+            };
+            let mut best = dp[(i - 1) * width + (j - 1)] + sub_cost;
+
+            let is_bounce = (i > 1 && tc == tc_vec[i - 2]) || tc == cc;
+            let touches_neighbor = (i > 1 && are_folded_keys_adjacent(tc, tc_vec[i - 2]))
+                || (i < n && are_folded_keys_adjacent(tc, tc_vec[i]))
+                || are_folded_keys_adjacent(tc, cc);
+            let extra_char_cost = if is_bounce {
+                0.46
+            } else if i == 1 && n <= 4 {
+                1.55
+            } else if touches_neighbor {
+                0.62
+            } else {
+                0.86
+            };
+            best = best.min(dp[(i - 1) * width + j] + extra_char_cost);
+
+            let is_geminate =
+                (j > 1 && cc == cc_vec[j - 2]) || (j < m && cc == cc_vec[j]);
+            let omit_cost = if is_geminate && m >= 5 {
+                0.52
+            } else if j == 1 && m <= 4 {
+                1.45
+            } else if m >= 5 && is_folded_vowel(cc) {
+                0.70
+            } else if long_word {
+                0.80
+            } else {
+                0.92
+            };
+            best = best.min(dp[i * width + (j - 1)] + omit_cost);
+
+            if i > 1 && j > 1 && tc == cc_vec[j - 2] && tc_vec[i - 2] == cc {
+                best = best.min(dp[(i - 2) * width + (j - 2)] + 0.46);
+            }
+
+            if i > 2 && j > 2 {
+                let t0 = tc_vec[i - 3];
+                let t1 = tc_vec[i - 2];
+                let t2 = tc;
+                let c0 = cc_vec[j - 3];
+                let c1 = cc_vec[j - 2];
+                let c2 = cc;
+
+                if t2 == c0 && t1 == c1 && t0 == c2 {
+                    best = best.min(dp[(i - 3) * width + (j - 3)] + 0.72);
+                }
+                if (t0 == c2 && t1 == c0 && t2 == c1) || (t0 == c1 && t1 == c2 && t2 == c0) {
+                    best = best.min(dp[(i - 3) * width + (j - 3)] + 0.58);
+                }
+            }
+
+            dp[i * width + j] = best;
+        }
+    }
+
+    dp[n * width + m]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unicode_weighted_keyboard_cost_supports_accented_fixes_and_transpositions() {
+        assert!(weighted_keyboard_cost("mas", "más") < 0.65);
+        assert!(weighted_keyboard_cost("ete", "été") < 0.65);
+        assert!(weighted_keyboard_cost("españlo", "español") < 1.0);
+    }
 }

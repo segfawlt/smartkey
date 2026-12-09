@@ -98,6 +98,8 @@ pub enum LearnEvent {
 }
 
 /// Unicode-safe multiset overlap (`0.0..=1.0`) over arbitrary scalar chars.
+use crate::keyboard::fold_latin_diacritic;
+
 fn char_multiset_overlap(a: &[char], b: &[char]) -> f32 {
     let max_len = a.len().max(b.len());
     if max_len == 0 {
@@ -115,27 +117,6 @@ fn char_multiset_overlap(a: &[char], b: &[char]) -> f32 {
         }
     }
     shared as f32 / max_len as f32
-}
-
-fn fold_latin_diacritic(ch: char) -> char {
-    match ch {
-        'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ầ' | 'ấ' | 'ẩ'
-        | 'ẫ' | 'ậ' | 'ä' | 'å' | 'æ' => 'a',
-        'đ' | 'ð' => 'd',
-        'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' | 'ë' => {
-            'e'
-        }
-        'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' | 'î' | 'ï' => 'i',
-        'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ờ' | 'ớ' | 'ở'
-        | 'ỡ' | 'ợ' | 'ö' | 'ø' => 'o',
-        'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' | 'ü' => {
-            'u'
-        }
-        'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' | 'ÿ' => 'y',
-        'ñ' => 'n',
-        'ç' => 'c',
-        other => other,
-    }
 }
 
 /// Strips shared prefix `XX` and shared suffix to isolate the replaced span `YYY -> ZZZZ`.
@@ -267,7 +248,7 @@ pub fn record_undo_keep_verbatim(
             // Pinned words never learn against their curated capitalization, accident or not.
             return LearnEvent::None;
         }
-        store.add_session_word_shield(&typed_lower);
+        store.add_session_word_shield(lang.as_str(), &typed_lower);
         store.add_session_pair_block(&typed_lower, &rejected_lower);
         if typed_lower == rejected_lower && trimmed_raw.chars().any(char::is_uppercase) {
             return LearnEvent::ShieldedWordSession { word: typed_lower };
@@ -293,12 +274,21 @@ pub fn record_undo_keep_verbatim(
         {
             store.remove_personal_word(&personal_target_lang, &typed_lower);
         }
+        let is_curated_pair =
+            is_staged_rejection_pair_for(lexicon, lang.as_str(), &typed_lower, &rejected_lower);
         if !reject_pair_permanently(store, lexicon, lang, &typed_lower, &rejected_lower) {
             // `1x` rejection of a curated contraction/proper-noun pair: session shield only, nothing permanent.
             // Must return BEFORE touching `staged_undo_keep`: `RuleStore::is_undo_shielded` treats any
             // persisted `staged_undo_keep` key for the word as a cross-session shield, which would
             // silence the curated rule on the very next session and defeat the `2x` requirement.
             return LearnEvent::ShieldedWordSession { word: typed_lower };
+        }
+        if is_curated_pair {
+            let _ = store.flush_state();
+            return LearnEvent::BlockedPairPermanent {
+                typed: typed_lower,
+                rejected: rejected_lower,
+            };
         }
         if crate::vi_telex::has_any_vietnamese_rune(&typed_lower) && rejected_lower.is_ascii() {
             store.remove_telex_passthrough_if_machine_learned(&rejected_lower);
@@ -525,17 +515,9 @@ fn record_manual_edit_inner(
             if lang.as_str() == "vi" && !target_has_non_ascii {
                 return LearnEvent::None;
             }
-            let effective_lang = if target_has_non_ascii && lang.as_str() == "en" {
-                LangId("vi".to_string())
-            } else {
-                lang.clone()
-            };
+            let effective_lang = lang.clone();
             let has_internal_upper = fixed_trimmed.chars().skip(1).any(char::is_uppercase);
-            let active_lex = if effective_lang == *lang {
-                lexicon
-            } else {
-                None
-            };
+            let active_lex = lexicon;
             let is_tech_word = active_lex.is_some_and(|l| {
                 l.lookup_proper_noun(&fixed_lower).is_none()
                     && l.lookup_word(&fixed_lower).is_some_and(|m| m.is_tech())
@@ -558,7 +540,7 @@ fn record_manual_edit_inner(
             {
                 store.reload_if_modified();
                 if is_non_lex_word && !store.is_personal_word(&fixed_lower) {
-                    store.add_session_word_shield(&fixed_lower);
+                    store.add_session_word_shield(effective_lang.as_str(), &fixed_lower);
                     let unk_key = format!("{}:{fixed_lower}", effective_lang.as_str());
                     let e = store
                         .state_mut()
@@ -636,19 +618,11 @@ fn record_manual_edit_inner(
             if lang.as_str() == "vi" && !target_has_non_ascii {
                 return LearnEvent::None;
             }
-            let effective_lang = if target_has_non_ascii && lang.as_str() == "en" {
-                LangId("vi".to_string())
-            } else {
-                lang.clone()
-            };
+            let effective_lang = lang.clone();
             if store.is_pinned(&fixed_lower) {
                 return LearnEvent::None;
             }
-            let active_lex = if effective_lang == *lang {
-                lexicon
-            } else {
-                None
-            };
+            let active_lex = lexicon;
             let personal_target_lang = if effective_lang.as_str() != "en"
                 && !store
                     .compiled()
@@ -679,7 +653,7 @@ fn record_manual_edit_inner(
 
             if personal_canon_upper.is_some() || curated_proper_active || staged_canon_active {
                 store.reload_if_modified();
-                store.add_session_word_shield(&fixed_lower);
+                store.add_session_word_shield(effective_lang.as_str(), &fixed_lower);
                 store.add_session_pair_block(&fixed_lower, &fixed_lower);
                 let canon_key = format!("{}:{fixed_lower}", effective_lang.as_str());
                 let case_key = format!("case:{}:{fixed_lower}", effective_lang.as_str());
@@ -749,7 +723,8 @@ fn record_manual_edit_inner(
         return LearnEvent::Ignored(SkipReason::InvalidToken);
     }
 
-    // Route non-ASCII target words (e.g. Vietnamese diacritics `"dak" -> "đắk"`, `"anh" -> "ảnh"`) to `"vi"`!
+    // Keep manual edits in the active keyboard language so English accented words (`"cafe" -> "café"`)
+    // graduate under `[corrections]` and retain Guard 2 valid-word protection (`"resume" -> "résumé"`).
     let target_has_non_ascii = fixed_chars
         .iter()
         .any(|c| !c.is_ascii() && c.is_alphabetic());
@@ -758,11 +733,7 @@ fn record_manual_edit_inner(
     if lang.as_str() == "vi" && !target_has_non_ascii {
         return LearnEvent::None;
     }
-    let effective_lang = if target_has_non_ascii && lang.as_str() == "en" {
-        LangId("vi".to_string())
-    } else {
-        lang.clone()
-    };
+    let effective_lang = lang.clone();
 
     // Sync any external edits to `rules.toml` / `learner_state.json` BEFORE mutating in-memory
     // staging maps or flushing state so concurrent CLI commands are never clobbered.
@@ -876,11 +847,7 @@ fn record_manual_edit_inner(
         }
     }
 
-    let active_lex = if effective_lang == *lang {
-        lexicon
-    } else {
-        None
-    };
+    let active_lex = lexicon;
 
     // Target word validity check (prevents learning a typo-to-typo edit like `fomr -> fomrr`
     // or promoting a known typo like `recieve` into `personal_dict`).
@@ -952,7 +919,7 @@ fn record_manual_edit_inner(
         };
 
         if target_is_novel_unknown {
-            store.add_session_word_shield(&fixed_lower);
+            store.add_session_word_shield(effective_lang.as_str(), &fixed_lower);
             let unk_key = format!("{}:{}", effective_lang.as_str(), fixed_lower);
             if target_to_save.chars().any(char::is_uppercase) {
                 store

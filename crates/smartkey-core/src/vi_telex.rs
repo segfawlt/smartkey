@@ -1658,8 +1658,16 @@ fn has_vietnamese_tone(word: &str) -> bool {
 
 fn has_coda_or_diphthong(word: &str) -> bool {
     let lower_chars: Vec<char> = word.chars().flat_map(|c| c.to_lowercase()).collect();
-    let vowel_count = lower_chars.iter().filter(|&&c| is_vowel(c)).count();
-    let ends_with_consonant = lower_chars.last().is_some_and(|&c| !is_vowel(c));
+    let rhyme = if lower_chars.len() >= 3
+        && ((lower_chars[0] == 'q' && lower_chars[1] == 'u' && is_vowel(lower_chars[2]))
+            || (lower_chars[0] == 'g' && lower_chars[1] == 'i' && is_vowel(lower_chars[2])))
+    {
+        &lower_chars[2..]
+    } else {
+        lower_chars.as_slice()
+    };
+    let vowel_count = rhyme.iter().filter(|&&c| is_vowel(c)).count();
+    let ends_with_consonant = rhyme.last().is_some_and(|&c| !is_vowel(c));
     vowel_count >= 2 || ends_with_consonant
 }
 
@@ -2084,13 +2092,30 @@ pub fn backspace_telex_keys(raw_keys: &str, opts: LotusOptions, dict: &[Box<str>
 
     let mut out = String::with_capacity(raw_keys.len());
     for t in &eng.composition {
-        if t.id == last_app_id || t.rule.key == '\0' {
+        if t.id == last_app_id {
             continue;
         }
         if let Some(tid) = t.target {
             if find_root_target(&eng.composition, tid) == last_app_id {
                 continue;
             }
+        }
+        if t.rule.key == '\0' {
+            if matches!(t.rule.effect_type, EffectType::MarkTransformation(Mark::Raw)) {
+                if let Some(tid) = t.target {
+                    let root_id = find_root_target(&eng.composition, tid);
+                    if let Some(root) = eng.composition.iter().find(|r| r.id == root_id) {
+                        if root.rule.key != '\0' {
+                            out.push(if t.is_upper_case {
+                                root.rule.key.to_ascii_uppercase()
+                            } else {
+                                root.rule.key
+                            });
+                        }
+                    }
+                }
+            }
+            continue;
         }
         if t.is_upper_case {
             out.push(t.rule.key.to_ascii_uppercase());
@@ -2428,5 +2453,20 @@ mod tests {
         let nu_bs = bs("nuwocs");
         assert_eq!(nu_bs, "nuwos");
         assert_eq!(simulate_lotus_word(&(nu_bs + "c")).committed_at_break, "nước");
+
+        // Preserve `w + w -> w` raw escape when backspacing a trailing letter after `đ`:
+        let ddww_bs = bs("ddwwa");
+        assert_eq!(ddww_bs, "ddww");
+        assert_eq!(pre(&ddww_bs), "đw");
+    }
+
+    #[test]
+    fn test_qu_and_gi_onset_glides_do_not_undo_telex_escapes() {
+        assert_eq!(rescue_telex_typo("quass"), None);
+        assert_eq!(rescue_telex_typo("giass"), None);
+        assert_eq!(
+            rescue_telex_typo("qquoocs").map(|r| r.replacement),
+            Some("quốc".to_string())
+        );
     }
 }

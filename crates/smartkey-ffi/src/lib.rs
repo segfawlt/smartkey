@@ -1316,7 +1316,7 @@ pub unsafe extern "C" fn smartkey_session_select_candidate(
         let Some(selected) = opt_cstr(selected_utf8) else {
             return false;
         };
-        let Some(insert) =
+        let Some((delete_chars, insert)) =
             sess.inner
                 .select_composing_candidate(eng, selected, append_space, now_ms)
         else {
@@ -1327,7 +1327,7 @@ pub unsafe extern "C" fn smartkey_session_select_candidate(
         sess.scratch_insert.push(0);
         *out_action = SmartKeyAction {
             kind: SMARTKEY_ACTION_REPLACE,
-            delete_chars: 0,
+            delete_chars: delete_chars.min(u32::MAX as usize) as u32,
             insert_utf8: sess.scratch_insert.as_ptr() as *const c_char,
             insert_byte_len: insert.len() as u32,
         };

@@ -1077,10 +1077,12 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
         let raw_map: BTreeMap<String, String> = serde_json::from_str(json_text)
             .map_err(|e| format!("invalid variant_map_json: {e}"))?;
         let mut forward = Vec::new();
+        let mut reverse_scored: Vec<(String, String, u8, u8)> = Vec::new();
         for (from_raw, to_raw) in raw_map {
             let from_w = from_raw.to_lowercase();
             let to_w = to_raw.to_lowercase();
             if from_w == to_w
+                || (from_w == "tranquilly" && to_w == "tranquility")
                 || from_w.contains(' ')
                 || to_w.contains(' ')
                 || from_w.contains('-')
@@ -1096,6 +1098,11 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
             };
             let to_f = slot_freq(&to_w, to_slot);
             let from_f = slot_freq(&from_w, from_slot);
+            let orig_from_f = from_f;
+            let orig_from_any_f = words
+                .get(&from_w)
+                .map(|m| m.freq0.max(m.freq1))
+                .unwrap_or(0);
             let shared_f = to_f.max(from_f).max(120);
             {
                 let e = words.entry(from_w.clone()).or_default();
@@ -1105,22 +1112,34 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
                 let e = words.entry(to_w.clone()).or_default();
                 add_word_for_targets(e, shared_f, &[(to_idx, to_slot)]);
             }
+            reverse_scored.push((to_w.clone(), from_w.clone(), orig_from_f, orig_from_any_f));
             forward.push((from_w, to_w));
         }
         forward.sort_unstable();
         forward.dedup_by(|a, b| a.0 == b.0);
-        let mut reverse: Vec<(String, String)> = forward
-            .iter()
-            .map(|(from_w, to_w)| (to_w.clone(), from_w.clone()))
+        reverse_scored.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| std::cmp::Reverse(a.2).cmp(&std::cmp::Reverse(b.2)))
+                .then_with(|| std::cmp::Reverse(a.3).cmp(&std::cmp::Reverse(b.3)))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        reverse_scored.dedup_by(|a, b| a.0 == b.0);
+        let reverse: Vec<(String, String)> = reverse_scored
+            .into_iter()
+            .map(|(from_w, to_w, _, _)| (from_w, to_w))
             .collect();
-        reverse.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        reverse.dedup_by(|a, b| a.0 == b.0);
 
         if !forward.is_empty() {
-            rewrites_by_target.insert(to_idx as u8, forward);
+            let entry = rewrites_by_target.entry(to_idx as u8).or_default();
+            entry.extend(forward);
+            entry.sort_unstable();
+            entry.dedup_by(|a, b| a.0 == b.0);
         }
         if !reverse.is_empty() {
-            rewrites_by_target.insert(from_idx as u8, reverse);
+            let entry = rewrites_by_target.entry(from_idx as u8).or_default();
+            entry.extend(reverse);
+            entry.sort_unstable();
+            entry.dedup_by(|a, b| a.0 == b.0);
         }
     }
     let variant_rewrites: Vec<(u8, Vec<(String, String)>)> =
@@ -1471,6 +1490,39 @@ mod tests {
         .unwrap();
         assert_eq!(ablated.manifest.len(), 1);
         assert_eq!(ablated.bigram_count, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn variant_map_reverse_dedup_prefers_higher_freq_and_skips_tranquilly() {
+        let dir = tmp_pack_dir("variant_dedup");
+        let us_aosp = " word=edema,f=150\n word=yogurt,f=170\n word=tranquility,f=140\n";
+        let gb_aosp = " word=edoema,f=40\n word=oedema,f=130\n word=yoghourt,f=50\n word=yoghurt,f=160\n word=tranquilly,f=120\n";
+        let vmap = r#"{
+  "edoema": "edema",
+  "oedema": "edema",
+  "yoghourt": "yogurt",
+  "yoghurt": "yogurt",
+  "tranquilly": "tranquility"
+}"#;
+        fs::write(dir.join("us.combined"), us_aosp).unwrap();
+        fs::write(dir.join("gb.combined"), gb_aosp).unwrap();
+        fs::write(dir.join("vmap.json"), vmap).unwrap();
+
+        let pack_toml = format!(
+            "[pack]\ncode = \"en\"\nversion = \"0.3.0\"\nformat_version = 3\ntier = \"data\"\nlicense = \"GPL-3.0-or-later\"\n\n[variants.en_US]\nfreq_slot = 0\ndefault = true\n\n[variants.en_GB]\nfreq_slot = 1\ndefault = false\n\n[sources.us]\nformat = \"aosp_combined\"\npath = \"us.combined\"\nsha256 = \"{}\"\nlicense = \"Apache-2.0\"\nvariants = [\"en_US\"]\n\n[sources.gb]\nformat = \"aosp_combined\"\npath = \"gb.combined\"\nsha256 = \"{}\"\nlicense = \"Apache-2.0\"\nvariants = [\"en_GB\"]\n\n[sources.vmap]\nformat = \"variant_map_json\"\npath = \"vmap.json\"\nsha256 = \"{}\"\nlicense = \"MIT\"\nvariants = [\"en_US\", \"en_GB\"]\n",
+            sha256_hex(us_aosp.as_bytes()),
+            sha256_hex(gb_aosp.as_bytes()),
+            sha256_hex(vmap.as_bytes()),
+        );
+        fs::write(dir.join("pack.toml"), pack_toml).unwrap();
+
+        let built = build_pack_from_dir(&dir, &PackBuildOptions::default()).unwrap();
+        let lex = PackLexicon::from_owned_bytes(built.bytes).unwrap();
+        assert_eq!(lex.strict_dialect_rewrite("edema", Dialect::EnGb), Some("oedema"));
+        assert_eq!(lex.strict_dialect_rewrite("yogurt", Dialect::EnGb), Some("yoghurt"));
+        assert_eq!(lex.strict_dialect_rewrite("tranquilly", Dialect::EnUs), None);
 
         let _ = fs::remove_dir_all(&dir);
     }

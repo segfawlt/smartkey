@@ -976,8 +976,8 @@ pub struct RuleStore {
     state: LearnerState,
     active_lang: LangId,
     event_log: EventLog,
-    /// Session-scoped instant shields (e.g. `1x` Undo + Keep Verbatim before `2x` permanent graduation).
-    session_shielded_words: BTreeSet<String>,
+    /// Session-scoped instant shields `(lang, lower_word)` (e.g. `1x` Undo + Keep Verbatim before `2x` permanent graduation).
+    session_shielded_words: BTreeSet<(String, String)>,
     session_blocked_pairs: BTreeSet<(String, String)>,
     /// In-memory personal-word hit increments (`key -> (delta_hits, last_hit_epoch_ms)`), flushed lazily on reset/Drop.
     pending_personal_hits: BTreeMap<String, (u32, u64)>,
@@ -1325,8 +1325,9 @@ impl RuleStore {
     }
 
     /// Adds an immediate session-level word shield (e.g. on `1x` Undo + Keep Verbatim).
-    pub fn add_session_word_shield(&mut self, lower_word: &str) {
-        self.session_shielded_words.insert(lower_word.to_string());
+    pub fn add_session_word_shield(&mut self, lang: &str, lower_word: &str) {
+        self.session_shielded_words
+            .insert((lang.to_string(), lower_word.to_string()));
     }
 
     /// Adds an immediate session-level pair block.
@@ -2303,7 +2304,10 @@ impl RuleStore {
     /// (without falling through to global English `personal_dict`), preventing English homographs
     /// from blocking Vietnamese Telex typo rescue unless explicitly added under `[lang.vi]`.
     pub fn is_lang_only_personal_word(&self, lang: &str, lower_word: &str) -> bool {
-        if self.session_shielded_words.contains(lower_word) {
+        if self
+            .session_shielded_words
+            .contains(&(lang.to_string(), lower_word.to_string()))
+        {
             return true;
         }
         self.compiled
@@ -2350,7 +2354,8 @@ impl RuleStore {
         self.with_file_lock(|this| {
             this.sync_external_edits_before_write();
             if stage != "undo_keep_2x" {
-                this.session_shielded_words.remove(&word_lower);
+                this.session_shielded_words
+                    .remove(&(lang.as_str().to_string(), word_lower.clone()));
             }
             let origin = Self::origin_for_personal_stage(stage);
             let stat_key = Self::stat_key_word(lang.as_str(), &word_lower);
@@ -2622,7 +2627,8 @@ impl RuleStore {
     /// Clears any `1x` undo-keep shield and untouched-unknown staging for `word_lower` when the user
     /// manually edits `word_lower` into a different word.
     pub fn clear_undo_shield(&mut self, lang: &LangId, word_lower: &str) {
-        self.session_shielded_words.remove(word_lower);
+        self.session_shielded_words
+            .remove(&(lang.as_str().to_string(), word_lower.to_string()));
         let prefix = format!("{}:{word_lower}->", lang.as_str());
         self.state
             .staged_undo_keep
@@ -3368,7 +3374,7 @@ impl RuleStore {
             .keys()
             .any(|k| k.contains(&word_mid))
         {
-            self.session_shielded_words.remove(typed_l);
+            self.session_shielded_words.retain(|(_, w)| w != typed_l);
         }
         removed || state_removed
     }
@@ -4575,21 +4581,35 @@ impl RuleStore {
     }
 }
 
-impl UserRuleView for RuleStore {
-    fn lookup_snippet(&self, trigger: &str) -> Option<&str> {
-        self.compiled.snippets.get(trigger).map(String::as_str)
+/// Read-only `UserRuleView` scoped to an explicit `lang` without mutating `RuleStore.active_lang`.
+pub struct LangRuleView<'a> {
+    store: &'a RuleStore,
+    lang: &'a str,
+}
+
+impl RuleStore {
+    pub fn view_for<'a>(&'a self, lang: &'a str) -> LangRuleView<'a> {
+        LangRuleView { store: self, lang }
+    }
+}
+
+impl<'a> LangRuleView<'a> {
+    fn snippet_ref(&self, trigger: &str) -> Option<&'a str> {
+        self.store.compiled.snippets.get(trigger).map(String::as_str)
     }
 
-    fn lookup_context_rule(&self, prev_lower: &str, typed_lower: &str) -> Option<&str> {
-        self.compiled
+    fn context_rule_ref(&self, prev_lower: &str, typed_lower: &str) -> Option<&'a str> {
+        self.store
+            .compiled
             .context_corrections
             .get(&(prev_lower.to_string(), typed_lower.to_string()))
             .map(String::as_str)
     }
 
-    fn lookup_correction(&self, typed_lower: &str) -> Option<&str> {
-        let lang = self.active_lang.as_str();
+    fn correction_ref(&self, typed_lower: &str) -> Option<&'a str> {
+        let lang = self.lang;
         if let Some(target) = self
+            .store
             .compiled
             .lang_corrections
             .get(lang)
@@ -4599,7 +4619,8 @@ impl UserRuleView for RuleStore {
             return Some(target);
         }
         if lang == "en" || lang.is_empty() {
-            self.compiled
+            self.store
+                .compiled
                 .corrections
                 .get(typed_lower)
                 .map(String::as_str)
@@ -4608,24 +4629,11 @@ impl UserRuleView for RuleStore {
         }
     }
 
-    fn is_personal_word(&self, lower_word: &str) -> bool {
-        let lang = self.active_lang.as_str();
-        if lang != "en"
-            && self
-                .compiled
-                .lang_personal_dict
-                .get(lang)
-                .is_some_and(|s| s.contains(lower_word))
-        {
-            return true;
-        }
-        self.compiled.personal_dict.contains(lower_word)
-    }
-
-    fn lookup_personal_canonical(&self, lower_word: &str) -> Option<&str> {
-        let lang = self.active_lang.as_str();
+    fn personal_canonical_ref(&self, lower_word: &str) -> Option<&'a str> {
+        let lang = self.lang;
         if lang != "en" {
             if let Some(c) = self
+                .store
                 .compiled
                 .lang_personal_dict_canonical
                 .get(lang)
@@ -4634,20 +4642,72 @@ impl UserRuleView for RuleStore {
                 return Some(c.as_str());
             }
         }
-        self.compiled
+        self.store
+            .compiled
             .personal_dict_canonical
             .get(lower_word)
             .map(String::as_str)
     }
 
-    fn is_undo_shielded(&self, lower_word: &str) -> bool {
-        if self.session_shielded_words.contains(lower_word) {
+    fn personal_words_ref(&self) -> Option<&'a BTreeSet<String>> {
+        Some(&self.store.compiled.personal_dict)
+    }
+
+    fn lang_personal_words_ref(&self) -> Option<&'a BTreeSet<String>> {
+        let lang = self.lang;
+        if lang != "en" {
+            self.store.compiled.lang_personal_dict.get(lang)
+        } else {
+            None
+        }
+    }
+}
+
+impl UserRuleView for LangRuleView<'_> {
+    fn lookup_snippet(&self, trigger: &str) -> Option<&str> {
+        self.snippet_ref(trigger)
+    }
+
+    fn lookup_context_rule(&self, prev_lower: &str, typed_lower: &str) -> Option<&str> {
+        self.context_rule_ref(prev_lower, typed_lower)
+    }
+
+    fn lookup_correction(&self, typed_lower: &str) -> Option<&str> {
+        self.correction_ref(typed_lower)
+    }
+
+    fn is_personal_word(&self, lower_word: &str) -> bool {
+        let lang = self.lang;
+        if lang != "en"
+            && self
+                .store
+                .compiled
+                .lang_personal_dict
+                .get(lang)
+                .is_some_and(|s| s.contains(lower_word))
+        {
             return true;
         }
-        let prefix = format!("{}:{lower_word}->", self.active_lang.as_str());
-        self.state.staged_undo_keep.keys().any(|k| {
+        self.store.compiled.personal_dict.contains(lower_word)
+    }
+
+    fn lookup_personal_canonical(&self, lower_word: &str) -> Option<&str> {
+        self.personal_canonical_ref(lower_word)
+    }
+
+    fn is_undo_shielded(&self, lower_word: &str) -> bool {
+        if self
+            .store
+            .session_shielded_words
+            .contains(&(self.lang.to_string(), lower_word.to_string()))
+        {
+            return true;
+        }
+        let prefix = format!("{}:{lower_word}->", self.lang);
+        self.store.state.staged_undo_keep.keys().any(|k| {
             k.strip_prefix(&prefix).is_some_and(|rejected| {
-                self.compiled
+                self.store
+                    .compiled
                     .blocklist
                     .contains(&(lower_word.to_string(), rejected.to_string()))
             })
@@ -4656,22 +4716,23 @@ impl UserRuleView for RuleStore {
 
     fn is_pair_blocked(&self, typed_lower: &str, candidate_lower: &str) -> bool {
         let key = (typed_lower.to_string(), candidate_lower.to_string());
-        self.session_blocked_pairs.contains(&key) || self.compiled.blocklist.contains(&key)
+        self.store.session_blocked_pairs.contains(&key)
+            || self.store.compiled.blocklist.contains(&key)
     }
 
     fn is_pinned(&self, lower_word: &str) -> bool {
-        self.compiled.pinned.contains(lower_word)
+        self.store.compiled.pinned.contains(lower_word)
     }
 
     fn trouble_word_boost(&self, candidate_lower: &str) -> f32 {
-        match self.state.trouble_words.get(candidate_lower).copied() {
+        match self.store.state.trouble_words.get(candidate_lower).copied() {
             Some(cnt) if cnt >= 2 => (0.06 * (cnt.min(4) as f32)).min(0.22),
             _ => 0.0,
         }
     }
 
     fn space_habit_boost(&self, habit: SpaceHabitKind) -> f32 {
-        let h = &self.state.space_habits;
+        let h = &self.store.state.space_habits;
         let hits = match habit {
             SpaceHabitKind::MissedSpace => h.missed_space,
             SpaceHabitKind::LateSpace => h.late_space,
@@ -4688,22 +4749,30 @@ impl UserRuleView for RuleStore {
     }
 
     fn personal_word_freq(&self, lower_word: &str) -> u8 {
-        let lang = self.active_lang.as_str();
+        let lang = self.lang;
         let key = if lang != "en"
             && self
+                .store
                 .compiled
                 .lang_personal_dict
                 .get(lang)
                 .is_some_and(|s| s.contains(lower_word))
         {
-            Self::stat_key_word(lang, lower_word)
-        } else if self.compiled.personal_dict.contains(lower_word) {
-            Self::stat_key_word("en", lower_word)
+            RuleStore::stat_key_word(lang, lower_word)
+        } else if self.store.compiled.personal_dict.contains(lower_word) {
+            RuleStore::stat_key_word("en", lower_word)
         } else {
             return 175;
         };
-        let base_hits = self.state.rule_stats.get(&key).map(|s| s.hits).unwrap_or(0);
+        let base_hits = self
+            .store
+            .state
+            .rule_stats
+            .get(&key)
+            .map(|s| s.hits)
+            .unwrap_or(0);
         let pending = self
+            .store
             .pending_personal_hits
             .get(&key)
             .map(|(d, _)| *d)
@@ -4715,16 +4784,75 @@ impl UserRuleView for RuleStore {
     }
 
     fn personal_words(&self) -> Option<&BTreeSet<String>> {
-        Some(&self.compiled.personal_dict)
+        self.personal_words_ref()
     }
 
     fn lang_personal_words(&self) -> Option<&BTreeSet<String>> {
-        let lang = self.active_lang.as_str();
-        if lang != "en" {
-            self.compiled.lang_personal_dict.get(lang)
-        } else {
-            None
-        }
+        self.lang_personal_words_ref()
+    }
+}
+
+impl UserRuleView for RuleStore {
+    fn lookup_snippet(&self, trigger: &str) -> Option<&str> {
+        self.view_for(self.active_lang.as_str()).snippet_ref(trigger)
+    }
+
+    fn lookup_context_rule(&self, prev_lower: &str, typed_lower: &str) -> Option<&str> {
+        self.view_for(self.active_lang.as_str())
+            .context_rule_ref(prev_lower, typed_lower)
+    }
+
+    fn lookup_correction(&self, typed_lower: &str) -> Option<&str> {
+        self.view_for(self.active_lang.as_str())
+            .correction_ref(typed_lower)
+    }
+
+    fn is_personal_word(&self, lower_word: &str) -> bool {
+        self.view_for(self.active_lang.as_str())
+            .is_personal_word(lower_word)
+    }
+
+    fn lookup_personal_canonical(&self, lower_word: &str) -> Option<&str> {
+        self.view_for(self.active_lang.as_str())
+            .personal_canonical_ref(lower_word)
+    }
+
+    fn is_undo_shielded(&self, lower_word: &str) -> bool {
+        self.view_for(self.active_lang.as_str())
+            .is_undo_shielded(lower_word)
+    }
+
+    fn is_pair_blocked(&self, typed_lower: &str, candidate_lower: &str) -> bool {
+        self.view_for(self.active_lang.as_str())
+            .is_pair_blocked(typed_lower, candidate_lower)
+    }
+
+    fn is_pinned(&self, lower_word: &str) -> bool {
+        self.view_for(self.active_lang.as_str()).is_pinned(lower_word)
+    }
+
+    fn trouble_word_boost(&self, candidate_lower: &str) -> f32 {
+        self.view_for(self.active_lang.as_str())
+            .trouble_word_boost(candidate_lower)
+    }
+
+    fn space_habit_boost(&self, habit: SpaceHabitKind) -> f32 {
+        self.view_for(self.active_lang.as_str())
+            .space_habit_boost(habit)
+    }
+
+    fn personal_word_freq(&self, lower_word: &str) -> u8 {
+        self.view_for(self.active_lang.as_str())
+            .personal_word_freq(lower_word)
+    }
+
+    fn personal_words(&self) -> Option<&BTreeSet<String>> {
+        self.view_for(self.active_lang.as_str()).personal_words_ref()
+    }
+
+    fn lang_personal_words(&self) -> Option<&BTreeSet<String>> {
+        self.view_for(self.active_lang.as_str())
+            .lang_personal_words_ref()
     }
 }
 

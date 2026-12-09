@@ -558,6 +558,23 @@ impl SmartKeyEngine {
         config: &crate::types::ScorerConfig,
         lotus_active_on_word: bool,
     ) -> EvalOutcome {
+        self.evaluate_token_for_lang_with_config(
+            self.store.active_lang().as_str(),
+            token,
+            ctx,
+            config,
+            lotus_active_on_word,
+        )
+    }
+
+    pub fn evaluate_token_for_lang_with_config(
+        &self,
+        lang: &str,
+        token: &str,
+        ctx: &EvalContext<'_>,
+        config: &crate::types::ScorerConfig,
+        lotus_active_on_word: bool,
+    ) -> EvalOutcome {
         if !self.store.compiled().enabled
             || ctx.profile == AppProfile::Bypass
             || ctx.in_markdown_code
@@ -568,19 +585,25 @@ impl SmartKeyEngine {
             };
         }
 
-        if self.store.active_lang().as_str() == "vi" && self.store.compiled().vi_lotus_enabled {
-            return self.evaluate_vi_lotus_token(token, ctx, config, lotus_active_on_word);
+        let rules = self.store.view_for(lang);
+        if lang == "vi" && self.store.compiled().vi_lotus_enabled {
+            return self.evaluate_vi_lotus_token(token, ctx, config, lotus_active_on_word, &rules);
         }
 
-        if let Some(scorer) = self.scorer_for(self.store.active_lang().as_str()) {
-            return scorer.evaluate(token, ctx, config, &self.store);
+        if let Some(scorer) = self.scorer_for(lang) {
+            return scorer.evaluate(token, ctx, config, &rules);
         }
 
-        self.evaluate_user_rules_only(token, ctx)
+        self.evaluate_user_rules_only(token, ctx, &rules)
     }
 
-    fn evaluate_user_rules_only(&self, token: &str, ctx: &EvalContext<'_>) -> EvalOutcome {
-        if let Some(snip) = self.store.lookup_snippet(token) {
+    fn evaluate_user_rules_only(
+        &self,
+        token: &str,
+        ctx: &EvalContext<'_>,
+        rules: &dyn UserRuleView,
+    ) -> EvalOutcome {
+        if let Some(snip) = rules.lookup_snippet(token) {
             return EvalOutcome::Autocorrect {
                 replacement: snip.to_string(),
                 kind: MatchKind::UserSnippet,
@@ -591,8 +614,8 @@ impl SmartKeyEngine {
         let lower = token.to_lowercase();
         if let Some(prev) = ctx.prev_word {
             let prev_lower = prev.to_lowercase();
-            if let Some(target) = self.store.lookup_context_rule(&prev_lower, &lower) {
-                if !self.store.is_pair_blocked(&lower, &target.to_lowercase()) {
+            if let Some(target) = rules.lookup_context_rule(&prev_lower, &lower) {
+                if !rules.is_pair_blocked(&lower, &target.to_lowercase()) {
                     return EvalOutcome::Autocorrect {
                         replacement: target.to_string(),
                         kind: MatchKind::UserContextRule,
@@ -602,8 +625,8 @@ impl SmartKeyEngine {
                 }
             }
         }
-        if let Some(target) = self.store.lookup_correction(&lower) {
-            if !self.store.is_pair_blocked(&lower, &target.to_lowercase()) {
+        if let Some(target) = rules.lookup_correction(&lower) {
+            if !rules.is_pair_blocked(&lower, &target.to_lowercase()) {
                 return EvalOutcome::Autocorrect {
                     replacement: target.to_string(),
                     kind: MatchKind::UserCorrectionRule,
@@ -612,7 +635,7 @@ impl SmartKeyEngine {
                 };
             }
         }
-        let known = self.store.is_personal_word(&lower);
+        let known = rules.is_personal_word(&lower);
         EvalOutcome::Unchanged {
             reason: if known {
                 MatchKind::ValidWord
@@ -629,6 +652,7 @@ impl SmartKeyEngine {
         ctx: &EvalContext<'_>,
         config: &crate::types::ScorerConfig,
         lotus_composing: bool,
+        rules: &dyn UserRuleView,
     ) -> EvalOutcome {
         // 1. User explicit rules (`[snippets]`, `[context_corrections]`, `[corrections]`, `[lang.vi.corrections]`)
         if let EvalOutcome::Autocorrect {
@@ -636,7 +660,7 @@ impl SmartKeyEngine {
             kind,
             score,
             margin,
-        } = self.evaluate_user_rules_only(token, ctx)
+        } = self.evaluate_user_rules_only(token, ctx, rules)
         {
             return EvalOutcome::Autocorrect {
                 replacement,
@@ -678,8 +702,8 @@ impl SmartKeyEngine {
                 });
                 if let Some(expansion) = exp {
                     let exp_lower = expansion.to_lowercase();
-                    if !self.store.is_pair_blocked(&lower, &exp_lower)
-                        && !self.store.is_pair_blocked(&committed_lower, &exp_lower)
+                    if !rules.is_pair_blocked(&lower, &exp_lower)
+                        && !rules.is_pair_blocked(&committed_lower, &exp_lower)
                     {
                         let cap_initial = ctx.at_sentence_start
                             && !ctx.suppress_sentence_cap
@@ -728,8 +752,7 @@ impl SmartKeyEngine {
                 if !base.is_empty() && base.chars().all(|c| c.is_alphabetic() && c.is_lowercase()) {
                     let cap = crate::casing::project_case(base, true);
                     if cap != base
-                        && !self
-                            .store
+                        && !rules
                             .is_pair_blocked(&base.to_lowercase(), &cap.to_lowercase())
                     {
                         return EvalOutcome::Autocorrect {
@@ -747,7 +770,7 @@ impl SmartKeyEngine {
                     && (sim.is_valid_vietnamese || sim.is_composed_vietnamese))
                     || self.is_vi_dict_word(&lower)
                     || self.is_vi_slang_word(&lower)
-                    || self.store.is_personal_word(&lower),
+                    || rules.is_personal_word(&lower),
             };
         }
 
@@ -764,9 +787,9 @@ impl SmartKeyEngine {
                 .lexicon()
                 .and_then(|lex| lex.lookup_word(&screen_lower))
                 .is_some_and(|meta| meta.is_valid_for_dialect(dialect));
-        let is_known_english_raw = self.store.is_personal_word(&lower) || is_lexicon_english_raw;
+        let is_known_english_raw = rules.is_personal_word(&lower) || is_lexicon_english_raw;
         let is_known_english_screen = lotus_composing
-            && (self.store.is_personal_word(&screen_lower) || is_lexicon_english_screen);
+            && (rules.is_personal_word(&screen_lower) || is_lexicon_english_screen);
         let is_known_english = is_known_english_raw || is_known_english_screen;
 
         // If the user typed a valid English word containing doubled Telex keys (`issue`, `off`,
@@ -797,10 +820,7 @@ impl SmartKeyEngine {
             || (lotus_composing && self.store.is_lang_only_personal_word("vi", &screen_lower));
         if can_rescue_vi && !shield_from_vi_rescue {
             if let Some(rescue) = self.rescue_vi_telex(token, lotus_opts) {
-                if !self
-                    .store
-                    .is_pair_blocked(&lower, &rescue.replacement.to_lowercase())
-                {
+                if !rules.is_pair_blocked(&lower, &rescue.replacement.to_lowercase()) {
                     let has_midword_vi_rune =
                         sim.needs_uinput_restore_on_break || sim.is_composed_vietnamese;
                     if !has_midword_vi_rune
@@ -808,7 +828,7 @@ impl SmartKeyEngine {
                     {
                         if let Some(scorer) = self.scorer() {
                             if let outcome @ EvalOutcome::Autocorrect { kind, score, .. } =
-                                scorer.evaluate(token, ctx, config, &self.store)
+                                scorer.evaluate(token, ctx, config, rules)
                             {
                                 if score >= 0.34
                                     && !(token.chars().count() <= 3
@@ -823,7 +843,7 @@ impl SmartKeyEngine {
                     if sentence_cap && token.chars().all(|c| c.is_alphabetic() && c.is_lowercase())
                     {
                         let capped = crate::casing::project_case(&final_rep, true);
-                        if !self.store.is_pair_blocked(&lower, &capped.to_lowercase()) {
+                        if !rules.is_pair_blocked(&lower, &capped.to_lowercase()) {
                             final_rep = capped;
                         }
                     }
@@ -858,7 +878,7 @@ impl SmartKeyEngine {
         //    `cso -> soc`, `nso -> son`, `ceo -> eco`, `prm -> rpm`) while preserving `KnownTypoDict`,
         //    contractions, shorthands, shift-slips, and `PersonalDict`.
         if let Some(scorer) = self.scorer() {
-            let outcome = scorer.evaluate(token, ctx, config, &self.store);
+            let outcome = scorer.evaluate(token, ctx, config, rules);
             if token.chars().count() <= 3
                 && matches!(
                     outcome,
@@ -896,8 +916,25 @@ impl SmartKeyEngine {
         ctx: &EvalContext<'_>,
         config: &crate::types::ScorerConfig,
     ) -> Explanation {
-        if self.store.active_lang().as_str() == "vi" && self.store.compiled().vi_lotus_enabled {
-            let outcome = self.evaluate_token_with_config(token, ctx, config);
+        self.explain_token_for_lang_with_config(
+            self.store.active_lang().as_str(),
+            token,
+            ctx,
+            config,
+        )
+    }
+
+    pub fn explain_token_for_lang_with_config(
+        &self,
+        lang: &str,
+        token: &str,
+        ctx: &EvalContext<'_>,
+        config: &crate::types::ScorerConfig,
+    ) -> Explanation {
+        let rules = self.store.view_for(lang);
+        if lang == "vi" && self.store.compiled().vi_lotus_enabled {
+            let outcome =
+                self.evaluate_token_for_lang_with_config(lang, token, ctx, config, true);
             let mut top_candidates = Vec::new();
             if let EvalOutcome::Autocorrect {
                 ref replacement,
@@ -916,7 +953,7 @@ impl SmartKeyEngine {
                 });
             }
             if let Some(scorer) = self.scorer() {
-                let en_exp = scorer.explain(token, ctx, config, &self.store);
+                let en_exp = scorer.explain(token, ctx, config, &rules);
                 top_candidates.extend(en_exp.top_candidates);
             }
             return Explanation {
@@ -928,8 +965,8 @@ impl SmartKeyEngine {
             };
         }
 
-        if let Some(scorer) = self.scorer_for(self.store.active_lang().as_str()) {
-            return scorer.explain(token, ctx, config, &self.store);
+        if let Some(scorer) = self.scorer_for(lang) {
+            return scorer.explain(token, ctx, config, &rules);
         }
         Explanation {
             input: token.to_string(),
@@ -1085,6 +1122,10 @@ struct PostAutocorrectOrigin {
     was_space_fix: bool,
 }
 
+fn eq_ignore_unicode_case(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
+}
+
 enum Mode {
     Idle,
     Composing {
@@ -1099,6 +1140,7 @@ enum Mode {
         peak_before_bs: Option<String>,
         dot_char: char,
         on_screen_word_chars: Option<usize>,
+        lotus_composing: bool,
         post_autocorrect: Option<PostAutocorrectOrigin>,
     },
     /// Saw `;` right after `word`; waiting 1 key to distinguish pinky contraction slip (`"don;t"`)
@@ -1107,6 +1149,7 @@ enum Mode {
         word: String,
         peak_before_bs: Option<String>,
         on_screen_word_chars: Option<usize>,
+        lotus_composing: bool,
         post_autocorrect: Option<PostAutocorrectOrigin>,
     },
     /// Word was just committed untouched followed by `trailing_spaces` spaces (`' '`),
@@ -1617,6 +1660,45 @@ impl SmartKeySession {
                     }
                 }
             }
+            Mode::PendingTrailingDot {
+                word,
+                dot_char,
+                lotus_composing,
+                post_autocorrect,
+                ..
+            } => {
+                let mut expected = if post_autocorrect.is_none()
+                    && self.lang.as_str() == "vi"
+                    && *lotus_composing
+                {
+                    engine
+                        .simulate_vi_lotus(word, engine.effective_lotus_options())
+                        .committed_at_break
+                } else {
+                    word.clone()
+                };
+                expected.push(*dot_char);
+                !ends_with_or_window_suffix(before, &expected)
+            }
+            Mode::PendingSemicolon {
+                word,
+                lotus_composing,
+                post_autocorrect,
+                ..
+            } => {
+                let mut expected = if post_autocorrect.is_none()
+                    && self.lang.as_str() == "vi"
+                    && *lotus_composing
+                {
+                    engine
+                        .simulate_vi_lotus(word, engine.effective_lotus_options())
+                        .committed_at_break
+                } else {
+                    word.clone()
+                };
+                expected.push(';');
+                !ends_with_or_window_suffix(before, &expected)
+            }
             _ => false,
         };
         if should_reset {
@@ -1631,6 +1713,10 @@ impl SmartKeySession {
         engine.store.set_active_lang(self.lang.clone());
         engine.store.set_current_app(self.app.as_deref());
         engine.store.reload_if_modified();
+        if !engine.store.compiled().enabled || self.profile == AppProfile::Bypass {
+            self.reset_state_only();
+            return Vec::new();
+        }
         let mut events = Vec::new();
         if let Mode::EditingRestored {
             ref raw_typed,
@@ -1638,7 +1724,7 @@ impl SmartKeySession {
             ..
         } = self.mode
         {
-            if buf.eq_ignore_ascii_case(raw_typed) {
+            if eq_ignore_unicode_case(buf, raw_typed) {
                 self.commit_active_without_autocorrect(engine, &mut events);
             }
         }
@@ -1660,7 +1746,14 @@ impl SmartKeySession {
         was_space_fix: bool,
         events: &mut Vec<LearnEvent>,
     ) {
-        let lex = engine.registry.lexicon(lang.as_str());
+        let lex = if lang.as_str() == "vi" && raw_typed.is_ascii() && rejected.is_ascii() {
+            engine
+                .registry
+                .lexicon("en")
+                .or_else(|| engine.registry.lexicon(lang.as_str()))
+        } else {
+            engine.registry.lexicon(lang.as_str())
+        };
         let evs = resolve_restored_edit(
             &mut engine.store,
             lex,
@@ -1876,7 +1969,7 @@ impl SmartKeySession {
                     ..
                 } = self.mode
                 {
-                    if buf.eq_ignore_ascii_case(raw_typed) {
+                    if eq_ignore_unicode_case(buf, raw_typed) {
                         self.commit_active_without_autocorrect(engine, &mut events);
                     }
                 }
@@ -1947,9 +2040,9 @@ impl SmartKeySession {
                         events,
                     );
                 } else if is_snippet && !buf.is_empty() {
-                    let res = if buf.eq_ignore_ascii_case(&raw_typed) {
+                    let res = if eq_ignore_unicode_case(&buf, &raw_typed) {
                         UndoResolution::KeptVerbatim
-                    } else if buf.eq_ignore_ascii_case(&rejected) {
+                    } else if eq_ignore_unicode_case(&buf, &rejected) {
                         UndoResolution::SelfConfirmCancelled
                     } else {
                         UndoResolution::EditedToThird { final_word: buf }
@@ -1965,7 +2058,7 @@ impl SmartKeySession {
                 buf,
                 ..
             } => {
-                if !buf.is_empty() {
+                if !buf.is_empty() && !self.in_markdown_code {
                     self.maybe_record_vi_passthrough_repair(engine, &orig_word, &buf);
                     let lex = engine.registry.lexicon(self.lang.as_str());
                     let ev = record_manual_edit(
@@ -1986,7 +2079,7 @@ impl SmartKeySession {
                     if !matches!(ev, LearnEvent::None) {
                         events.push(ev);
                     }
-                    if check_unknown && !self.in_markdown_code {
+                    if check_unknown {
                         let ctx = EvalContext {
                             prev_word: prev_word_before.as_deref(),
                             boundary_punct: None,
@@ -1999,7 +2092,8 @@ impl SmartKeySession {
                         if let EvalOutcome::Unchanged {
                             do_not_learn: false,
                             ..
-                        } = engine.evaluate_token_internal_with_config(
+                        } = engine.evaluate_token_for_lang_with_config(
+                            self.lang.as_str(),
                             &buf,
                             &ctx,
                             &eff_cfg,
@@ -2033,83 +2127,97 @@ impl SmartKeySession {
             Mode::PendingTrailingDot {
                 word: buf,
                 peak_before_bs,
+                lotus_composing,
                 post_autocorrect: None,
                 ..
             }
             | Mode::PendingSemicolon {
                 word: buf,
                 peak_before_bs,
+                lotus_composing,
                 post_autocorrect: None,
                 ..
+            } if !buf.is_empty() && !self.in_markdown_code => {
+                self.record_active_buf_without_autocorrect(
+                    engine,
+                    buf,
+                    peak_before_bs,
+                    lotus_composing,
+                    events,
+                );
             }
-            | Mode::Composing {
+            Mode::Composing {
                 buf,
                 peak_before_bs,
                 ..
-            } => {
-                if let Some(peak) = peak_before_bs {
-                    if !buf.is_empty() {
-                        let lex = engine.registry.lexicon(self.lang.as_str());
-                        let ev = record_manual_edit(
-                            &mut engine.store,
-                            lex,
-                            &self.lang,
-                            self.prev_word.as_deref(),
-                            &peak,
-                            &buf,
-                        );
-                        let check_unknown = matches!(
-                            ev,
-                            LearnEvent::Ignored(
-                                crate::learner::SkipReason::TargetNotValidWord
-                                    | crate::learner::SkipReason::SameWord
-                            )
-                        );
-                        if !matches!(ev, LearnEvent::None) {
-                            events.push(ev);
-                        }
-                        if check_unknown && !self.in_markdown_code {
-                            let ctx = EvalContext {
-                                prev_word: self.prev_word.as_deref(),
-                                boundary_punct: None,
-                                at_sentence_start: self.at_sentence_start,
-                                suppress_sentence_cap: self.suppress_sentence_cap,
-                                in_markdown_code: self.in_markdown_code,
-                                profile: self.profile,
-                            };
-                            let eff_cfg =
-                                self.effective_scorer_config(engine.store.scorer_config());
-                            if let EvalOutcome::Unchanged {
-                                do_not_learn: false,
-                                ..
-                            } = engine.evaluate_token_with_config(&buf, &ctx, &eff_cfg)
-                            {
-                                self.flush_pending_unknown(engine, events);
-                                self.pending_unknown = Some((self.lang.clone(), buf));
-                            }
-                        }
-                    }
-                } else if !buf.is_empty() && !self.in_markdown_code {
-                    let ctx = EvalContext {
-                        prev_word: self.prev_word.as_deref(),
-                        boundary_punct: None,
-                        at_sentence_start: self.at_sentence_start,
-                        suppress_sentence_cap: self.suppress_sentence_cap,
-                        in_markdown_code: self.in_markdown_code,
-                        profile: self.profile,
-                    };
-                    let eff_cfg = self.effective_scorer_config(engine.store.scorer_config());
-                    if let EvalOutcome::Unchanged {
-                        do_not_learn: false,
-                        ..
-                    } = engine.evaluate_token_with_config(&buf, &ctx, &eff_cfg)
-                    {
-                        self.flush_pending_unknown(engine, events);
-                        self.pending_unknown = Some((self.lang.clone(), buf));
-                    }
-                }
+            } if !buf.is_empty() && !self.in_markdown_code => {
+                self.record_active_buf_without_autocorrect(
+                    engine,
+                    buf,
+                    peak_before_bs,
+                    self.lotus_composing,
+                    events,
+                );
             }
             _ => {}
+        }
+    }
+
+    fn record_active_buf_without_autocorrect(
+        &mut self,
+        engine: &mut SmartKeyEngine,
+        buf: String,
+        peak_before_bs: Option<String>,
+        lotus_active: bool,
+        events: &mut Vec<LearnEvent>,
+    ) {
+        let check_unknown = if let Some(peak) = peak_before_bs {
+            let lex = engine.registry.lexicon(self.lang.as_str());
+            let ev = record_manual_edit(
+                &mut engine.store,
+                lex,
+                &self.lang,
+                self.prev_word.as_deref(),
+                &peak,
+                &buf,
+            );
+            let is_unk = matches!(
+                ev,
+                LearnEvent::Ignored(
+                    crate::learner::SkipReason::TargetNotValidWord
+                        | crate::learner::SkipReason::SameWord
+                )
+            );
+            if !matches!(ev, LearnEvent::None) {
+                events.push(ev);
+            }
+            is_unk
+        } else {
+            true
+        };
+        if check_unknown {
+            let ctx = EvalContext {
+                prev_word: self.prev_word.as_deref(),
+                boundary_punct: None,
+                at_sentence_start: self.at_sentence_start,
+                suppress_sentence_cap: self.suppress_sentence_cap,
+                in_markdown_code: self.in_markdown_code,
+                profile: self.profile,
+            };
+            let eff_cfg = self.effective_scorer_config(engine.store.scorer_config());
+            if let EvalOutcome::Unchanged {
+                do_not_learn: false,
+                ..
+            } = engine.evaluate_token_for_lang_with_config(
+                self.lang.as_str(),
+                &buf,
+                &ctx,
+                &eff_cfg,
+                lotus_active,
+            ) {
+                self.flush_pending_unknown(engine, events);
+                self.pending_unknown = Some((self.lang.clone(), buf));
+            }
         }
     }
 
@@ -2431,12 +2539,14 @@ impl SmartKeySession {
             Mode::PendingTrailingDot {
                 word,
                 peak_before_bs,
+                lotus_composing,
                 post_autocorrect,
                 ..
             }
             | Mode::PendingSemicolon {
                 word,
                 peak_before_bs,
+                lotus_composing,
                 post_autocorrect,
                 ..
             } => {
@@ -2454,6 +2564,7 @@ impl SmartKeySession {
                         was_space_fix: origin.was_space_fix,
                     };
                 } else {
+                    self.lotus_composing = lotus_composing;
                     self.mode = Mode::Composing {
                         buf: word,
                         peak_before_bs,
@@ -2724,6 +2835,7 @@ impl SmartKeySession {
                 peak_before_bs,
                 dot_char,
                 on_screen_word_chars,
+                lotus_composing,
                 post_autocorrect,
             } => {
                 if let Some(origin) = post_autocorrect {
@@ -2741,6 +2853,7 @@ impl SmartKeySession {
                         1, // `dot_char` is already in client buffer
                         on_screen_word_chars,
                         false,
+                        lotus_composing,
                         now_ms,
                         learn_events,
                     );
@@ -2762,6 +2875,7 @@ impl SmartKeySession {
                 word,
                 peak_before_bs,
                 on_screen_word_chars,
+                lotus_composing,
                 post_autocorrect,
             } => {
                 if let Some(origin) = post_autocorrect {
@@ -2779,6 +2893,7 @@ impl SmartKeySession {
                         1, // `';'` is already in client buffer
                         on_screen_word_chars,
                         false,
+                        lotus_composing,
                         now_ms,
                         learn_events,
                     );
@@ -2810,8 +2925,8 @@ impl SmartKeySession {
                     let is_pure_space = ch == ' ';
                     let punct = if is_space { None } else { Some(ch) };
                     if !is_snippet && !buf.is_empty() {
-                        let is_keep_or_cancel = buf.eq_ignore_ascii_case(&raw_typed)
-                            || buf.eq_ignore_ascii_case(&rejected);
+                        let is_keep_or_cancel = eq_ignore_unicode_case(&buf, &raw_typed)
+                            || eq_ignore_unicode_case(&buf, &rejected);
                         if !is_keep_or_cancel
                             && should_defer_pending_split(&self.lang, is_pure_space, &raw_typed, &buf)
                         {
@@ -2835,9 +2950,9 @@ impl SmartKeySession {
                             );
                         }
                     } else if is_snippet && !buf.is_empty() {
-                        let res = if buf.eq_ignore_ascii_case(&raw_typed) {
+                        let res = if eq_ignore_unicode_case(&buf, &raw_typed) {
                             UndoResolution::KeptVerbatim
-                        } else if buf.eq_ignore_ascii_case(&rejected) {
+                        } else if eq_ignore_unicode_case(&buf, &rejected) {
                             UndoResolution::SelfConfirmCancelled
                         } else {
                             UndoResolution::EditedToThird {
@@ -2910,7 +3025,7 @@ impl SmartKeySession {
                                 prev_word_before: prev_word_before.clone(),
                                 w1: buf.clone(),
                             });
-                        } else {
+                        } else if !self.in_markdown_code {
                             self.maybe_record_vi_passthrough_repair(engine, &orig_word, &buf);
                             let lex = engine.registry.lexicon(self.lang.as_str());
                             let ev = record_manual_edit(
@@ -2931,7 +3046,7 @@ impl SmartKeySession {
                             if !matches!(ev, LearnEvent::None) {
                                 learn_events.push(ev);
                             }
-                            if check_unknown && !self.in_markdown_code {
+                            if check_unknown {
                                 let ctx = EvalContext {
                                     prev_word: prev_word_before.as_deref(),
                                     boundary_punct: punct,
@@ -2945,7 +3060,8 @@ impl SmartKeySession {
                                 if let EvalOutcome::Unchanged {
                                     do_not_learn: false,
                                     ..
-                                } = engine.evaluate_token_internal_with_config(
+                                } = engine.evaluate_token_for_lang_with_config(
+                                    self.lang.as_str(),
                                     &buf,
                                     &ctx,
                                     &eff_cfg,
@@ -3162,6 +3278,7 @@ impl SmartKeySession {
                         peak_before_bs,
                         dot_char: ch,
                         on_screen_word_chars,
+                        lotus_composing: self.lotus_composing,
                         post_autocorrect: None,
                     };
                     return SessionOutput::passthrough();
@@ -3178,6 +3295,7 @@ impl SmartKeySession {
                         word: buf,
                         peak_before_bs,
                         on_screen_word_chars,
+                        lotus_composing: self.lotus_composing,
                         post_autocorrect: None,
                     };
                     return SessionOutput::passthrough();
@@ -3192,6 +3310,7 @@ impl SmartKeySession {
                         0,
                         None,
                         false,
+                        self.lotus_composing,
                         now_ms,
                         learn_events,
                     );
@@ -3287,6 +3406,7 @@ impl SmartKeySession {
                             peak_before_bs: None,
                             dot_char: ch,
                             on_screen_word_chars: Some(word_chars),
+                            lotus_composing: false,
                             post_autocorrect: Some(PostAutocorrectOrigin {
                                 raw_typed,
                                 prev_word_before,
@@ -3302,6 +3422,7 @@ impl SmartKeySession {
                             word: applied,
                             peak_before_bs: None,
                             on_screen_word_chars: Some(word_chars),
+                            lotus_composing: false,
                             post_autocorrect: Some(PostAutocorrectOrigin {
                                 raw_typed,
                                 prev_word_before,
@@ -3456,7 +3577,7 @@ impl SmartKeySession {
             return;
         }
         let re_sim = engine.simulate_vi_lotus(cand_ascii, opts);
-        if re_sim.committed_at_break.eq_ignore_ascii_case(orig_word) {
+        if eq_ignore_unicode_case(&re_sim.committed_at_break, orig_word) {
             let composed_lower = re_sim.committed_at_break.to_lowercase();
             Self::maybe_stage_vi_passthrough_candidate(engine, cand_ascii, &composed_lower);
         }
@@ -3573,6 +3694,7 @@ impl SmartKeySession {
                 peak_before_bs,
                 dot_char: boundary_ch,
                 on_screen_word_chars: Some(committed_word_chars),
+                lotus_composing: true,
                 post_autocorrect: None,
             };
             return SessionOutput::passthrough();
@@ -3582,6 +3704,7 @@ impl SmartKeySession {
                 word,
                 peak_before_bs,
                 on_screen_word_chars: Some(committed_word_chars),
+                lotus_composing: true,
                 post_autocorrect: None,
             };
             return SessionOutput::passthrough();
@@ -3599,6 +3722,7 @@ impl SmartKeySession {
             extra_buffered,
             Some(committed_word_chars),
             true,
+            true,
             now_ms,
             learn_events,
         )
@@ -3615,6 +3739,7 @@ impl SmartKeySession {
         extra_buffered_chars: usize,
         on_screen_word_override: Option<usize>,
         boundary_already_committed: bool,
+        lotus_active: bool,
         now_ms: u64,
         mut learn_events: Vec<LearnEvent>,
     ) -> SessionOutput {
@@ -3704,11 +3829,12 @@ impl SmartKeySession {
                 if let EvalOutcome::Unchanged {
                     do_not_learn: false,
                     ..
-                } = engine.evaluate_token_internal_with_config(
+                } = engine.evaluate_token_for_lang_with_config(
+                    self.lang.as_str(),
                     &word,
                     &ctx,
                     &eff_cfg,
-                    self.lotus_composing,
+                    lotus_active,
                 ) {
                     self.pending_unknown = Some((self.lang.clone(), final_word.clone()));
                 }
@@ -3776,7 +3902,7 @@ impl SmartKeySession {
 
         let is_vi_lotus = self.lang.as_str() == "vi" && engine.store.compiled().vi_lotus_enabled;
         let lotus_opts = engine.effective_lotus_options();
-        let vi_sim = if is_vi_lotus && self.lotus_composing {
+        let vi_sim = if is_vi_lotus && lotus_active {
             let sim = engine.simulate_vi_lotus(&word, lotus_opts);
             // If Lotus itself is performing a uinput fallback burst on an unfiltered test path,
             // step aside until `on_lotus_boundary_commit` delivers the completed commit.
@@ -3848,8 +3974,13 @@ impl SmartKeySession {
             None
         };
 
-        let outcome =
-            engine.evaluate_token_internal_with_config(&word, &ctx, &eff_cfg, self.lotus_composing);
+        let outcome = engine.evaluate_token_for_lang_with_config(
+            self.lang.as_str(),
+            &word,
+            &ctx,
+            &eff_cfg,
+            lotus_active,
+        );
 
         // Layer 1 cross-space resegmentation (`addi n -> add in`, `theo ther -> the other`,
         // `cany ou -> can you`, `th e -> the`) for direct-keyboard Latin/English.
@@ -3868,6 +3999,7 @@ impl SmartKeySession {
                 } else {
                     None
                 };
+                let rule_view = engine.store.view_for(self.lang.as_str());
                 if let Some(shift) = scorer.evaluate_space_shift(
                     &last.on_screen,
                     prev_raw_opt,
@@ -3875,7 +4007,7 @@ impl SmartKeySession {
                     last.prev_before.as_deref(),
                     last.at_sentence_start,
                     &eff_cfg,
-                    &engine.store,
+                    &rule_view,
                 ) {
                     let wins = match &outcome {
                         EvalOutcome::Unchanged { .. } => true,
@@ -4111,11 +4243,12 @@ impl SmartKeySession {
                     if reason != MatchKind::ValidWord {
                         let (best_candidate, best_score, threshold) =
                             if let Some(scorer) = engine.scorer_for(self.lang.as_str()) {
+                                let rule_view = engine.store.view_for(self.lang.as_str());
                                 let explanation = scorer.explain(
                                     &word,
                                     &ctx,
                                     &eff_cfg,
-                                    &engine.store,
+                                    &rule_view,
                                 );
                                 let (thresh, _) =
                                     crate::scorer::LatinScorer::thresholds(eff_cfg.aggressiveness);
@@ -4141,11 +4274,12 @@ impl SmartKeySession {
                             engine.scorer_for(self.lang.as_str()),
                         ) {
                             if scorer.lexicon().header().tier == PackTier::Data {
+                                let rule_view = engine.store.view_for(self.lang.as_str());
                                 let alt = scorer.find_real_word_context_alternative(
                                     &word,
                                     prev,
                                     &eff_cfg,
-                                    &engine.store,
+                                    &rule_view,
                                 );
                                 if let Some((cand, cand_bg, typed_bg)) = alt {
                                     engine.store.log_real_word_declined(
@@ -4280,17 +4414,21 @@ impl SmartKeySession {
             profile: self.profile,
         };
         let eff_cfg = self.effective_scorer_config(engine.store.scorer_config());
-        let exp = engine.explain_token_with_config(buf, &ctx, &eff_cfg);
+        let rule_view = engine.store.view_for(self.lang.as_str());
+        let exp = engine.explain_token_for_lang_with_config(
+            self.lang.as_str(),
+            buf,
+            &ctx,
+            &eff_cfg,
+        );
         let buf_lower = buf.to_lowercase();
         let display_lower = display_preedit.to_lowercase();
 
-        let mut out = Vec::with_capacity(max_candidates);
+        let mut out = Vec::with_capacity(max_candidates.min(32));
         if let EvalOutcome::Autocorrect { replacement, .. } = exp.outcome {
             if replacement != buf
                 && replacement != display_preedit.as_ref()
-                && !engine
-                    .store
-                    .is_pair_blocked(&buf_lower, &replacement.to_lowercase())
+                && !rule_view.is_pair_blocked(&buf_lower, &replacement.to_lowercase())
             {
                 out.push(replacement);
             }
@@ -4298,7 +4436,7 @@ impl SmartKeySession {
         let known_english_escape = self_vi_composing
             && buf != display_preedit.as_ref()
             && engine.is_known_english_or_personal_for_passthrough(&buf_lower)
-            && !engine.store.is_pair_blocked(&display_lower, &buf_lower);
+            && !rule_view.is_pair_blocked(&display_lower, &buf_lower);
         if known_english_escape && !out.iter().any(|existing| existing == buf) {
             out.push(buf.to_string());
         }
@@ -4309,9 +4447,7 @@ impl SmartKeySession {
             if cand.replacement == buf
                 || cand.replacement == display_preedit.as_ref()
                 || out.iter().any(|existing| existing == &cand.replacement)
-                || engine
-                    .store
-                    .is_pair_blocked(&buf_lower, &cand.replacement.to_lowercase())
+                || rule_view.is_pair_blocked(&buf_lower, &cand.replacement.to_lowercase())
             {
                 continue;
             }
@@ -4335,25 +4471,30 @@ impl SmartKeySession {
         selected: &str,
         append_space: bool,
         now_ms: u64,
-    ) -> Option<String> {
-        if selected.is_empty() {
+    ) -> Option<(usize, String)> {
+        if selected.is_empty()
+            || !engine.store.compiled().enabled
+            || self.profile == AppProfile::Bypass
+        {
             return None;
         }
         let self_vi_composing =
             self.is_self_composed_vi(engine) && matches!(self.mode, Mode::Composing { .. });
         let mode = std::mem::replace(&mut self.mode, Mode::Idle);
-        let (raw_typed, prev_word_before) = match mode {
-            Mode::Composing { buf, .. } => (buf, self.prev_word.clone()),
+        let (raw_typed, prev_word_before, delete_chars) = match mode {
+            Mode::Composing { buf, .. } => (buf, self.prev_word.clone(), 0),
             Mode::EditingRestored {
                 raw_typed,
                 prev_word_before,
+                buf,
                 ..
-            } => (raw_typed, prev_word_before),
+            } => (raw_typed, prev_word_before, buf.chars().count()),
             Mode::EditingPrevious {
                 orig_word,
                 prev_word_before,
+                buf,
                 ..
-            } => (orig_word, prev_word_before),
+            } => (orig_word, prev_word_before, buf.chars().count()),
             other => {
                 self.mode = other;
                 return None;
@@ -4373,7 +4514,13 @@ impl SmartKeySession {
         let eff_cfg = self
             .effective_scorer_config(engine.store.scorer_config())
             .into_owned();
-        let auto_outcome = engine.evaluate_token_with_config(&raw_typed, &ctx, &eff_cfg);
+        let auto_outcome = engine.evaluate_token_for_lang_with_config(
+            self.lang.as_str(),
+            &raw_typed,
+            &ctx,
+            &eff_cfg,
+            self_vi_composing,
+        );
 
         let mut dummy = Vec::new();
         self.flush_pending_split(engine, None, &mut dummy);
@@ -4495,11 +4642,14 @@ impl SmartKeySession {
         }
         self.last_space_ms = if append_space { Some(now_ms) } else { None };
 
-        Some(if append_space {
-            format!("{selected} ")
-        } else {
-            selected.to_string()
-        })
+        Some((
+            delete_chars,
+            if append_space {
+                format!("{selected} ")
+            } else {
+                selected.to_string()
+            },
+        ))
     }
 
     // =========================================================================
@@ -4514,18 +4664,15 @@ impl SmartKeySession {
         typed: &str,
         candidates: &mut Vec<Candidate>,
     ) {
+        if !engine.store.compiled().enabled || self.profile == AppProfile::Bypass {
+            return;
+        }
+        let view = engine.store.view_for(self.lang.as_str());
         let lower = typed.to_lowercase();
-        candidates.retain(|c| {
-            !engine
-                .store
-                .is_pair_blocked(&lower, &c.replacement.to_lowercase())
-        });
+        candidates.retain(|c| !view.is_pair_blocked(&lower, &c.replacement.to_lowercase()));
 
         if let Some(prev) = self.prev_word.as_deref() {
-            if let Some(ctx_target) = engine
-                .store
-                .lookup_context_rule(&prev.to_lowercase(), &lower)
-            {
+            if let Some(ctx_target) = view.lookup_context_rule(&prev.to_lowercase(), &lower) {
                 candidates.insert(
                     0,
                     Candidate {
@@ -4540,7 +4687,7 @@ impl SmartKeySession {
             }
         }
 
-        if let Some(corr) = engine.store.lookup_correction(&lower) {
+        if let Some(corr) = view.lookup_correction(&lower) {
             candidates.insert(
                 0,
                 Candidate {
@@ -4555,12 +4702,10 @@ impl SmartKeySession {
         }
 
         for cand in candidates.iter_mut() {
-            cand.score += engine
-                .store
-                .trouble_word_boost(&cand.replacement.to_lowercase());
+            cand.score += view.trouble_word_boost(&cand.replacement.to_lowercase());
         }
 
-        if engine.store.is_personal_word(&lower) {
+        if view.is_personal_word(&lower) {
             candidates.insert(
                 0,
                 Candidate {
@@ -4577,6 +4722,9 @@ impl SmartKeySession {
 
     /// HeliBoard hook: called when the mobile keyboard auto-commits `applied` in place of `raw_typed`.
     pub fn on_mobile_auto_commit(&mut self, raw_typed: &str, applied: &str) {
+        if self.profile == AppProfile::Bypass {
+            return;
+        }
         let prev = self.prev_word.clone();
         self.mobile_pending_undo = Some((raw_typed.to_string(), applied.to_string(), prev));
         self.prev_word = Some(applied.to_string());
@@ -4590,13 +4738,25 @@ impl SmartKeySession {
         raw_typed: &str,
         rejected: &str,
     ) -> LearnEvent {
+        if !engine.store.compiled().enabled || self.profile == AppProfile::Bypass {
+            self.mobile_pending_undo = None;
+            return LearnEvent::None;
+        }
         engine.store.set_active_lang(self.lang.clone());
+        engine.store.set_current_app(self.app.as_deref());
         self.mobile_pending_undo = None;
         self.prev_word = Some(raw_typed.to_string());
         engine
             .store
             .log_backspace_undo(raw_typed, rejected, UndoResolution::KeptVerbatim);
-        let lex = engine.registry.lexicon(self.lang.as_str());
+        let lex = if self.lang.as_str() == "vi" && raw_typed.is_ascii() && rejected.is_ascii() {
+            engine
+                .registry
+                .lexicon("en")
+                .or_else(|| engine.registry.lexicon(self.lang.as_str()))
+        } else {
+            engine.registry.lexicon(self.lang.as_str())
+        };
         record_undo_keep_verbatim(&mut engine.store, lex, &self.lang, raw_typed, rejected)
     }
 
@@ -4608,14 +4768,25 @@ impl SmartKeySession {
         orig: &str,
         fixed: &str,
     ) -> Vec<LearnEvent> {
+        if !engine.store.compiled().enabled || self.profile == AppProfile::Bypass {
+            self.mobile_pending_undo = None;
+            return Vec::new();
+        }
         engine.store.set_active_lang(self.lang.clone());
+        engine.store.set_current_app(self.app.as_deref());
         let lex = engine.registry.lexicon(self.lang.as_str());
         if let Some((raw_typed, rejected, prev_before)) = self.mobile_pending_undo.take() {
-            if raw_typed.eq_ignore_ascii_case(orig) {
+            if eq_ignore_unicode_case(&raw_typed, orig) {
                 self.prev_word = Some(fixed.to_string());
+                let undo_lex =
+                    if self.lang.as_str() == "vi" && raw_typed.is_ascii() && rejected.is_ascii() {
+                        engine.registry.lexicon("en").or(lex)
+                    } else {
+                        lex
+                    };
                 return resolve_restored_edit(
                     &mut engine.store,
-                    lex,
+                    undo_lex,
                     &self.lang,
                     prev_before.as_deref(),
                     &raw_typed,
@@ -4642,7 +4813,12 @@ impl SmartKeySession {
         engine: &mut SmartKeyEngine,
         word: &str,
     ) -> LearnEvent {
+        if !engine.store.compiled().enabled || self.profile == AppProfile::Bypass {
+            self.mobile_pending_undo = None;
+            return LearnEvent::None;
+        }
         engine.store.set_active_lang(self.lang.clone());
+        engine.store.set_current_app(self.app.as_deref());
         self.mobile_pending_undo = None;
         let ev = engine.record_untouched_unknown_token(&self.lang, word);
         self.prev_word = Some(word.to_string());
@@ -4655,6 +4831,11 @@ impl SmartKeySession {
         engine: &mut SmartKeyEngine,
         raw_ascii: &str,
     ) -> LearnEvent {
+        if !engine.store.compiled().enabled || self.profile == AppProfile::Bypass {
+            return LearnEvent::None;
+        }
+        engine.store.set_active_lang(self.lang.clone());
+        engine.store.set_current_app(self.app.as_deref());
         record_telex_passthrough_repair(&mut engine.store, raw_ascii)
     }
 }
@@ -5137,9 +5318,10 @@ mod tests {
         assert_eq!(cands.first().map(String::as_str), Some("the"));
 
         // Selecting Chip 0 (`"teh"` verbatim) immediately shields `teh -> the` in this session.
-        let committed0 = session
+        let (del0, committed0) = session
             .select_composing_candidate(&mut engine, "teh", true, 200)
             .expect("selected chip 0");
+        assert_eq!(del0, 0);
         assert_eq!(committed0, "teh ");
         assert_eq!(feed_text(&mut session, &mut engine, "teh "), "teh ");
 
@@ -5151,9 +5333,10 @@ mod tests {
         }
         let cands2 = session.suggest_composing_candidates(&engine, 4);
         assert!(cands2.iter().any(|c| c == "the"));
-        let committed1 = session
+        let (del1, committed1) = session
             .select_composing_candidate(&mut engine, "the", true, 400)
             .expect("selected chip 1");
+        assert_eq!(del1, 0);
         assert_eq!(committed1, "the ");
 
         let bs1 = session.process_key(&mut engine, KeyInput::BackSpace, 450);
@@ -5402,9 +5585,10 @@ mod tests {
             cands.iter().any(|c| c == "of"),
             "expected raw ASCII 'of' escape chip in {cands:?}"
         );
-        let picked = session
+        let (del_of, picked) = session
             .select_composing_candidate(&mut engine, "of", true, t + 50)
             .expect("select of chip");
+        assert_eq!(del_of, 0);
         assert_eq!(picked, "of ");
 
         // Selecting Chip 0 (`"việt"` for `"vieetj"`) commits `"việt "` and does not undo on BackSpace:
@@ -5418,13 +5602,173 @@ mod tests {
             &mut t,
         );
         assert_eq!(preedit, "việt");
-        let picked_vi = session
+        let (del_vi, picked_vi) = session
             .select_composing_candidate(&mut engine, "việt", true, t + 80)
             .expect("select việt chip");
+        assert_eq!(del_vi, 0);
         assert_eq!(picked_vi, "việt ");
         assert!(matches!(
             session.debug_snapshot().mode,
             "AfterWord"
         ));
+    }
+
+    #[test]
+    fn reconcile_surrounding_disarms_pending_dot_and_semicolon_on_cursor_jump() {
+        let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+        let mut session = SmartKeySession::new();
+        let mut t = 100u64;
+        for ch in "chagnes.".chars() {
+            t += 20;
+            let _ = session.process_key(&mut engine, KeyInput::Char(ch), t);
+        }
+        assert_eq!(session.debug_snapshot().mode, "PendingDot");
+
+        // User clicked elsewhere where surrounding text does not end with `chagnes.`:
+        session.reconcile_surrounding(&mut engine, "unrelated text", 14, t + 200);
+        assert_eq!(session.debug_snapshot().mode, "Idle");
+
+        let out = session.process_key(&mut engine, KeyInput::Char(' '), t + 240);
+        assert_eq!(out.action, SessionAction::PassThrough);
+
+        // Same for PendingSemicolon:
+        for ch in "don;".chars() {
+            t += 20;
+            let _ = session.process_key(&mut engine, KeyInput::Char(ch), t);
+        }
+        assert_eq!(session.debug_snapshot().mode, "PendingSemi");
+        session.reconcile_surrounding(&mut engine, "other place", 11, t + 200);
+        assert_eq!(session.debug_snapshot().mode, "Idle");
+    }
+
+    #[test]
+    fn pending_dot_snapshots_lotus_composing_across_fcitx5_dot_reset() {
+        let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+        let mut session = SmartKeySession::new();
+        session.set_lang(LangId::vi());
+
+        // Type `issue` while Lotus composed mid-word (`isue` on screen), then `.` arrives
+        // (consuming Lotus activity so `lotus_composing` is cleared to `false` before Space).
+        let mut t = 100u64;
+        for ch in "issue".chars() {
+            t += 20;
+            session.set_lotus_composing(true);
+            let _ = session.process_key(&mut engine, KeyInput::Char(ch), t);
+        }
+        t += 20;
+        session.set_lotus_composing(true);
+        let dot_out = session.process_key(&mut engine, KeyInput::Char('.'), t);
+        assert_eq!(dot_out.action, SessionAction::PassThrough);
+        assert_eq!(session.debug_snapshot().mode, "PendingDot");
+
+        // Space arrives after Fcitx5 cleared `lotus_composing = false`:
+        t += 20;
+        session.set_lotus_composing(false);
+        let space_out = session.process_key(&mut engine, KeyInput::Char(' '), t);
+        assert_eq!(
+            space_out.action,
+            SessionAction::Replace {
+                delete_chars: 5,
+                insert: "issue. ".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn bypass_and_disabled_gate_mobile_hooks_candidate_select_and_reset() {
+        let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+        let mut session = SmartKeySession::new();
+
+        // Bypass profile blocks mobile hooks and candidate selection:
+        session.set_profile(AppProfile::Bypass);
+        session.on_mobile_auto_commit("teh", "the");
+        assert!(matches!(
+            session.on_mobile_undo_keep(&mut engine, "teh", "the"),
+            LearnEvent::None
+        ));
+        assert!(session
+            .on_mobile_manual_fix(&mut engine, "fomr", "from")
+            .is_empty());
+        assert!(matches!(
+            session.on_mobile_untouched_commit(&mut engine, "secretpw"),
+            LearnEvent::None
+        ));
+        assert!(session
+            .select_composing_candidate(&mut engine, "the", true, 100)
+            .is_none());
+        assert!(!engine.store().is_pair_blocked("teh", "the"));
+        assert!(!engine.store().state().untouched_unknowns.contains_key("en:secretpw"));
+
+        // Disabled engine blocks reset flushes and mobile hooks:
+        session.set_profile(AppProfile::Prose);
+        let _ = feed_text(&mut session, &mut engine, "customtok ");
+        engine.store_mut().set_settings_batch(&[("settings.enabled", "false")]).unwrap();
+        let evs = session.reset(&mut engine);
+        assert!(evs.is_empty());
+        assert!(
+            !engine
+                .store()
+                .state()
+                .untouched_unknowns
+                .contains_key("en:customtok"),
+            "reset() with enabled=false must not flush pending_unknown: {:?}",
+            engine.store().state().untouched_unknowns
+        );
+    }
+
+    #[test]
+    fn markdown_inline_code_shields_manual_edits_and_select_candidate_returns_delete_chars() {
+        let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+        let mut session = SmartKeySession::new();
+
+        // Manual edit inside backtick inline code must not learn or stage:
+        let _ = feed_text(&mut session, &mut engine, "`fomr <CBS>from` ");
+        assert!(engine.store().state().staged_corrections.is_empty());
+
+        // Post-backspace EditingPrevious candidate selection returns non-zero delete_chars:
+        let _ = feed_text(&mut session, &mut engine, "form ");
+        for k in 0..5u64 {
+            let _ = session.process_key(&mut engine, KeyInput::BackSpace, 300 + k * 20);
+        }
+        let _ = session.process_key(&mut engine, KeyInput::Char('t'), 420);
+        let _ = session.process_key(&mut engine, KeyInput::Char('g'), 440);
+        let _ = session.process_key(&mut engine, KeyInput::Char('e'), 460);
+        let (del, insert) = session
+            .select_composing_candidate(&mut engine, "the", true, 480)
+            .expect("should select candidate in EditingPrevious");
+        assert_eq!(del, 3);
+        assert_eq!(insert, "the ");
+    }
+
+    #[test]
+    fn multi_lang_session_views_isolate_rules_and_bilingual_vi_stages_contractions() {
+        let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+        engine
+            .store_mut()
+            .add_correction(&LangId::en(), "teh", "the");
+        engine
+            .store_mut()
+            .add_correction(&LangId("es".into()), "qeu", "que");
+        engine.store_mut().set_active_lang(LangId("es".into()));
+
+        // English session still sees `teh -> the` even though `engine.store.active_lang` is `"es"`:
+        let mut en_session = SmartKeySession::new();
+        en_session.set_lang(LangId::en());
+        let mut cands = Vec::new();
+        en_session.filter_and_rerank_candidates(&engine, "teh", &mut cands);
+        assert_eq!(cands.first().map(|c| c.replacement.as_str()), Some("the"));
+
+        // Bilingual `vi` mode requires 2x undo-keep for curated English contractions (`dont -> don't`):
+        let mut vi_session = SmartKeySession::new();
+        vi_session.set_lang(LangId::vi());
+        vi_session.on_mobile_auto_commit("dont", "don't");
+        let ev1 = vi_session.on_mobile_undo_keep(&mut engine, "dont", "don't");
+        assert_eq!(
+            ev1,
+            LearnEvent::ShieldedWordSession {
+                word: "dont".to_string()
+            }
+        );
+        assert!(!engine.store().compiled().blocklist.contains(&("dont".to_string(), "don't".to_string())));
     }
 }

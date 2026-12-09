@@ -1318,16 +1318,21 @@ impl LatinScorer {
     ) {
         let lang_rules = self.lexicon.rules();
         let is_func = |w: &str| lang_rules.function_words.iter().any(|fw| fw == w);
+        let is_valid_w1_single = |w: &str| is_func(w) || (w == "i" && lang_rules.capitalize_standalone_i);
+        let is_valid_w2_single = |w: &str| is_func(w);
         let n = core_lower.len();
         let habit_boost = rules.space_habit_boost(SpaceHabitKind::MissedSpace);
         // 1. Direct missed space: `w1 + w2` (`ofthe -> of the`, `inthe -> in the`, `herson -> her son`)
         for split in 1..n {
-            let w1 = &core_lower[..split];
-            let w2 = &core_lower[split..];
-            if w1.len() < 2 && w1 != "a" && w1 != "i" {
+            if !core_lower.is_char_boundary(split) {
                 continue;
             }
-            if w2.len() < 2 && w2 != "a" {
+            let w1 = &core_lower[..split];
+            let w2 = &core_lower[split..];
+            if w1.chars().count() < 2 && !is_valid_w1_single(w1) {
+                continue;
+            }
+            if w2.chars().count() < 2 && !is_valid_w2_single(w2) {
                 continue;
             }
             if !is_func(w1) && !is_func(w2) {
@@ -1486,10 +1491,15 @@ impl LatinScorer {
 
         let prev_lower = prev_on_screen.to_lowercase();
         let curr_lower = curr.to_lowercase();
+        let lang_rules = self.lexicon.rules();
+        let is_valid_single = |w: &str| {
+            lang_rules.function_words.iter().any(|fw| fw == w)
+                || (w == "i" && lang_rules.capitalize_standalone_i)
+        };
 
         let is_valid_prose = |w: &str| -> bool {
-            if w.len() == 1 {
-                w == "a" || w == "i"
+            if w.chars().count() == 1 {
+                is_valid_single(w)
             } else {
                 self.lexicon.contains_valid(w, config.dialect) || rules.is_personal_word(w)
             }
@@ -1504,8 +1514,7 @@ impl LatinScorer {
             return None;
         }
 
-        let prev_on_screen_freq = if prev_lower.len() == 1 && (prev_lower == "a" || prev_lower == "i")
-        {
+        let prev_on_screen_freq = if prev_lower.chars().count() == 1 && is_valid_single(&prev_lower) {
             255
         } else {
             self.lexicon
@@ -1520,7 +1529,6 @@ impl LatinScorer {
         let prev_was_title = first_prev.is_ascii_uppercase();
         let cap_first =
             prev_was_title || (prev_at_sentence_start && config.auto_capitalize_sentence);
-        let lang_rules = self.lexicon.rules();
 
         let mut sources: Vec<(String, String, bool)> =
             vec![(prev_lower.clone(), curr_lower.clone(), false)];
@@ -1566,7 +1574,10 @@ impl LatinScorer {
             }
 
             for (habit, w1, w2) in two_word_moves {
-                if (w1.len() < 2 && w1 != "a" && w1 != "i") || (w2.len() < 2 && w2 != "a") {
+                if (w1.chars().count() < 2 && !is_valid_single(&w1))
+                    || (w2.chars().count() < 2
+                        && !lang_rules.function_words.iter().any(|fw| fw == &w2))
+                {
                     continue;
                 }
                 let (Some(m1), Some(m2)) =
@@ -2156,5 +2167,67 @@ mod tests {
                 "did not expect {cand:?} to be recognized as inflection of {stem:?}"
             );
         }
+    }
+
+    #[test]
+    fn space_shift_shields_spanish_one_char_function_words() {
+        let meta = |freq: u8, id: u16| WordMeta {
+            freq0: freq,
+            freq1: 0,
+            variant_mask: 0x01,
+            flags: 0,
+            word_id: id,
+        };
+        let lex = synthetic_lexicon(
+            "es",
+            &[
+                ("y", meta(250, 1)),
+                ("o", meta(240, 2)),
+                ("ahora", meta(220, 3)),
+                ("ya", meta(230, 4)),
+                ("hora", meta(220, 5)),
+                ("di", meta(210, 6)),
+                ("dio", meta(220, 7)),
+            ],
+            &[],
+            &[],
+            LanguageRules {
+                capitalize_standalone_i: false,
+                function_words: vec!["a".into(), "e".into(), "o".into(), "u".into(), "y".into()],
+                ..LanguageRules::default()
+            },
+        );
+        let scorer = LatinScorer::new(lex);
+        let cfg = ScorerConfig::default();
+
+        assert!(
+            scorer
+                .evaluate_space_shift("y", None, "ahora", None, false, &cfg, &EmptyUserRules)
+                .is_none(),
+            "Spanish `y ahora` must not be merged/shifted into `ya hora`"
+        );
+        assert!(
+            scorer
+                .evaluate_space_shift("di", None, "o", None, false, &cfg, &EmptyUserRules)
+                .is_none(),
+            "Spanish `di o` must not be merged into `dio`"
+        );
+    }
+
+    #[test]
+    fn space_shift_preserves_english_addi_n_and_th_e() {
+        let lex = PackLexicon::from_bundled().unwrap();
+        let scorer = LatinScorer::new(lex);
+        let cfg = ScorerConfig::default();
+
+        let shift1 = scorer
+            .evaluate_space_shift("addi", None, "n", None, false, &cfg, &EmptyUserRules)
+            .expect("addi n should shift to add in");
+        assert_eq!(shift1.replacement, "add in");
+
+        let shift2 = scorer
+            .evaluate_space_shift("th", None, "e", None, false, &cfg, &EmptyUserRules)
+            .expect("th e should merge to the");
+        assert_eq!(shift2.replacement, "the");
     }
 }

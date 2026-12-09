@@ -311,7 +311,27 @@ fn six_row_matrix_and_guards_behave_exact_to_spec() {
         assert!(!engine.store().compiled().personal_dict.contains("soooo"));
         assert!(!engine.store().compiled().personal_dict.contains("trờiiii"));
 
-        // 8. Non-ASCII target word (`dak -> Đắk` 2x) routes automatically to `[lang.vi.corrections]`!
+        // 8. Non-ASCII target words stay in the active keyboard language:
+        //    - In `en`: `"cafee" -> "café"` graduates into `[corrections]`, while `"resume" -> "résumé"`
+        //      is blocked by Guard 2 because `"resume"` is a valid English word.
+        //    - In `vi`: `"dak" -> "Đắk"` graduates into `[lang.vi.corrections]`.
+        buf.clear();
+        feed_keys(&mut session, &mut engine, &mut buf, "cafee <CBS>café ");
+        feed_keys(&mut session, &mut engine, &mut buf, "cafee <CBS>café ");
+        assert_eq!(
+            engine
+                .store()
+                .compiled()
+                .corrections
+                .get("cafee")
+                .map(String::as_str),
+            Some("café")
+        );
+        feed_keys(&mut session, &mut engine, &mut buf, "resume <CBS>résumé ");
+        feed_keys(&mut session, &mut engine, &mut buf, "resume <CBS>résumé ");
+        assert!(!engine.store().compiled().corrections.contains_key("resume"));
+
+        session.set_lang(LangId("vi".to_string()));
         buf.clear();
         feed_keys(&mut session, &mut engine, &mut buf, "dak <CBS>Đắk ");
         feed_keys(&mut session, &mut engine, &mut buf, "dak <CBS>Đắk ");
@@ -1392,15 +1412,25 @@ fn contraction_undo_keep_needs_2x_across_sessions_to_block() {
             "contraction rejection must not promote the raw form into personal_dict: {evs:?}"
         );
         assert!(!engine.store().compiled().personal_dict.contains("dont"));
+        assert!(
+            !engine
+                .store()
+                .state()
+                .staged_undo_keep
+                .keys()
+                .any(|k| k.starts_with("en:dont->")),
+            "2x contraction block must not leave staged_undo_keep to promote `dont` on next commit"
+        );
     }
 
-    // Session 3: blocked.
+    // Session 3: blocked, and typing `dont ` untouched does not promote `dont` to personal_dict.
     {
         let mut engine = contraction_engine(&rules, &state);
         let mut session = SmartKeySession::new();
         let mut buf = String::new();
-        feed_keys(&mut session, &mut engine, &mut buf, "dont ");
-        assert_eq!(buf, "dont ");
+        feed_keys(&mut session, &mut engine, &mut buf, "dont <ENTER>");
+        assert_eq!(buf, "dont \n");
+        assert!(!engine.store().compiled().personal_dict.contains("dont"));
     }
     let _ = fs::remove_dir_all(&dir);
 }
