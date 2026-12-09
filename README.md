@@ -46,15 +46,15 @@ Run `smartkey status` after installing to verify the daemon, addon, and IM routi
 
 ```bash
 for f in \
-  smartkey-0.4.1-1-x86_64.pkg.tar.zst \
-  fcitx5-smartkey-0.4.1-1-x86_64.pkg.tar.zst \
-  smartkey-dict-en-0.4.1-1-any.pkg.tar.zst; do
+  smartkey-0.4.2-1-x86_64.pkg.tar.zst \
+  fcitx5-smartkey-0.4.2-1-x86_64.pkg.tar.zst \
+  smartkey-dict-en-0.4.2-1-any.pkg.tar.zst; do
   curl -LO "https://github.com/segfawlt/smartkey/releases/latest/download/$f"
   curl -LO "https://github.com/segfawlt/smartkey/releases/latest/download/$f.sha256"
   sha256sum -c "$f.sha256"
 done
-# Optional Vietnamese Telex rescue pack (`smartkey-dict-vi-0.4.1-1-any.pkg.tar.zst`)
-sudo pacman -U smartkey-0.4.1-1-x86_64.pkg.tar.zst fcitx5-smartkey-0.4.1-1-x86_64.pkg.tar.zst smartkey-dict-en-0.4.1-1-any.pkg.tar.zst
+# Optional Vietnamese Telex rescue pack (`smartkey-dict-vi-0.4.2-1-any.pkg.tar.zst`)
+sudo pacman -U smartkey-0.4.2-1-x86_64.pkg.tar.zst fcitx5-smartkey-0.4.2-1-x86_64.pkg.tar.zst smartkey-dict-en-0.4.2-1-any.pkg.tar.zst
 fcitx5 -r -d
 smartkey status
 ```
@@ -64,11 +64,11 @@ smartkey status
 Installs to `~/.local` with no root (Debian 12+, Ubuntu 24.04+, Fedora 39+, openSUSE):
 
 ```bash
-curl -LO https://github.com/segfawlt/smartkey/releases/latest/download/fcitx5-smartkey-0.4.1-linux-x86_64.tar.zst
-curl -LO https://github.com/segfawlt/smartkey/releases/latest/download/fcitx5-smartkey-0.4.1-linux-x86_64.tar.zst.sha256
-sha256sum -c fcitx5-smartkey-0.4.1-linux-x86_64.tar.zst.sha256
-zstd -d -c fcitx5-smartkey-0.4.1-linux-x86_64.tar.zst | tar -xf -
-cd fcitx5-smartkey-0.4.1-linux-x86_64
+curl -LO https://github.com/segfawlt/smartkey/releases/latest/download/fcitx5-smartkey-0.4.2-linux-x86_64.tar.zst
+curl -LO https://github.com/segfawlt/smartkey/releases/latest/download/fcitx5-smartkey-0.4.2-linux-x86_64.tar.zst.sha256
+sha256sum -c fcitx5-smartkey-0.4.2-linux-x86_64.tar.zst.sha256
+zstd -d -c fcitx5-smartkey-0.4.2-linux-x86_64.tar.zst | tar -xf -
+cd fcitx5-smartkey-0.4.2-linux-x86_64
 ./install.sh
 smartkey status
 ```
@@ -88,7 +88,7 @@ smartkey status
 
 Other build targets:
 - **Arch package:** `./scripts/build-arch-pkg.sh`
-- **Portable tarball:** `./scripts/package-portable.sh --container` (`dist/fcitx5-smartkey-0.4.1-linux-x86_64.tar.zst`)
+- **Portable tarball:** `./scripts/package-portable.sh --container` (`dist/fcitx5-smartkey-0.4.2-linux-x86_64.tar.zst`)
 - **Tests & corpus eval:** `cargo test --workspace` and `cargo run --release -p smartkey-cli --bin smartkey-dev -- eval`
 
 </details>

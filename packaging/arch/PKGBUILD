@@ -1,7 +1,7 @@
 # Maintainer: segfawlt <segfawlt@users.noreply.github.com>
 pkgbase=smartkey
 pkgname=('smartkey' 'fcitx5-smartkey' 'smartkey-dict-en' 'smartkey-dict-vi')
-pkgver=0.4.1
+pkgver=0.4.2
 pkgrel=1
 arch=('x86_64' 'aarch64')
 url="https://github.com/segfawlt/smartkey"
