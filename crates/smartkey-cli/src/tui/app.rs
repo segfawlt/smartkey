@@ -301,9 +301,9 @@ impl App {
         if let Some(pos) = find_activity_anchor(&self.activity, &self.activity_view, list_anchor.as_ref()) {
             self.activity_idx = pos;
         }
-        for p in 0..4 {
+        for (p, anchor) in split_anchors.iter().enumerate() {
             if let Some(pos) =
-                find_activity_anchor(&self.activity, &self.split_views[p], split_anchors[p].as_ref())
+                find_activity_anchor(&self.activity, &self.split_views[p], anchor.as_ref())
             {
                 self.split_idx[p] = pos;
             }

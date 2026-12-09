@@ -154,8 +154,6 @@ impl App {
         } else if !short {
             let pill = if !self.fcitx5_running && !self.ibus_running {
                 Some((" · Fcitx5 off", Style::default().fg(Color::Yellow)))
-            } else if self.day_fixes > 0 {
-                None
             } else {
                 None
             };
@@ -521,7 +519,7 @@ impl App {
         let item_width = |k: &str, l: &str| {
             k.chars().count() + if l.is_empty() { 0 } else { 1 + l.chars().count() }
         };
-        let (head, tail): (&[(&str, &str)], Vec<(&str, &str)>) =
+        let (head, tail) =
             if pairs.ends_with(&[("?", "help"), ("q", "quit")]) {
                 let compact_tail = area.width < 32;
                 let t = if compact_tail {
