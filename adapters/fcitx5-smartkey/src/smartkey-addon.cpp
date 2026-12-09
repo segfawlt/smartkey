@@ -1071,7 +1071,7 @@ void SmartKeyAddon::replayNextPacedKey(InputContext *ic,
         return;
     }
     if (!ic->hasFocus() || !isLotusActive(ic) ||
-        !isWaylandFrontend(ic->frontendName())) {
+        !isWaylandFrontend(contextFrontendName(ic))) {
         state->cancelPacedKeys();
         return;
     }
@@ -1480,7 +1480,7 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
             return;
         }
 
-        if (isWaylandFrontend(ic->frontendName()) && !isShortcutReset &&
+        if (isWaylandFrontend(contextFrontendName(ic)) && !isShortcutReset &&
             !isModKey && !state->isReplayingPacedKey()) {
             const bool isCharOrBoundary = (keyKind == SMARTKEY_KEY_CHAR);
             if (state->shouldPaceLotusPress(nowMs, isCharOrBoundary)) {

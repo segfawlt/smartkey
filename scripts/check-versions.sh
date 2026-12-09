@@ -6,10 +6,14 @@ ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 CARGO_VER="$(sed -n 's/^version = "\(.*\)"/\1/p' "${ROOT}/Cargo.toml" | head -n1)"
 CMAKE_VER="$(sed -n 's/^project(fcitx5-smartkey VERSION \([^ ]*\) .*)/\1/p' "${ROOT}/adapters/fcitx5-smartkey/CMakeLists.txt" | head -n1)"
-IBUS_CMAKE_VER="$(sed -n 's/^project(ibus-smartkey VERSION \([^ ]*\) .*)/\1/p' "${ROOT}/adapters/ibus-smartkey/CMakeLists.txt" | head -n1)"
+if [ -f "${ROOT}/adapters/ibus-smartkey/CMakeLists.txt" ]; then
+    IBUS_CMAKE_VER="$(sed -n 's/^project(ibus-smartkey VERSION \([^ ]*\) .*)/\1/p' "${ROOT}/adapters/ibus-smartkey/CMakeLists.txt" | head -n1)"
+fi
 FFI_HEADER_VER="$(sed -n 's/^ \* SmartKey C\/C++ FFI Header (v\([^)]*\)).*/\1/p' "${ROOT}/crates/smartkey-ffi/include/smartkey.h" | head -n1)"
 PKGBUILD_VER="$(sed -n 's/^pkgver=\(.*\)/\1/p' "${ROOT}/packaging/arch/PKGBUILD" | head -n1)"
-PKGBUILD_IBUS_VER="$(sed -n 's/^pkgver=\(.*\)/\1/p' "${ROOT}/packaging/arch/PKGBUILD-ibus" | head -n1)"
+if [ -f "${ROOT}/packaging/arch/PKGBUILD-ibus" ]; then
+    PKGBUILD_IBUS_VER="$(sed -n 's/^pkgver=\(.*\)/\1/p' "${ROOT}/packaging/arch/PKGBUILD-ibus" | head -n1)"
+fi
 
 FAIL=0
 
@@ -28,10 +32,14 @@ if [ -z "${CARGO_VER}" ]; then
 fi
 
 check_eq "adapters/fcitx5-smartkey/CMakeLists.txt" "${CMAKE_VER}"
-check_eq "adapters/ibus-smartkey/CMakeLists.txt" "${IBUS_CMAKE_VER}"
+if [ -f "${ROOT}/adapters/ibus-smartkey/CMakeLists.txt" ]; then
+    check_eq "adapters/ibus-smartkey/CMakeLists.txt" "${IBUS_CMAKE_VER}"
+fi
 check_eq "crates/smartkey-ffi/include/smartkey.h" "${FFI_HEADER_VER}"
 check_eq "packaging/arch/PKGBUILD" "${PKGBUILD_VER}"
-check_eq "packaging/arch/PKGBUILD-ibus" "${PKGBUILD_IBUS_VER}"
+if [ -f "${ROOT}/packaging/arch/PKGBUILD-ibus" ]; then
+    check_eq "packaging/arch/PKGBUILD-ibus" "${PKGBUILD_IBUS_VER}"
+fi
 
 README_VERS="$(grep -oE 'fcitx5-smartkey-[0-9]+\.[0-9]+\.[0-9]+-' "${ROOT}/README.md" | sed -E 's/^fcitx5-smartkey-(.*)-$/\1/' || true)"
 if [ -z "${README_VERS}" ]; then

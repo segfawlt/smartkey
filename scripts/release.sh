@@ -309,10 +309,14 @@ if [ "${NEW_VER}" != "${CURRENT_VER}" ]; then
     sed -i "0,/^version = \".*\"/s//version = \"${NEW_VER}\"/" "${ROOT}/Cargo.toml"
     sed -i -E "s/(fcitx5-smartkey|smartkey|smartkey-dict-en|smartkey-dict-vi)-[0-9]+\.[0-9]+\.[0-9]+-/\1-${NEW_VER}-/g" "${ROOT}/README.md"
     sed -i "s/^project(fcitx5-smartkey VERSION [^ ]* LANGUAGES CXX)/project(fcitx5-smartkey VERSION ${NEW_VER} LANGUAGES CXX)/" "${ROOT}/adapters/fcitx5-smartkey/CMakeLists.txt"
-    sed -i "s/^project(ibus-smartkey VERSION [^ ]* LANGUAGES CXX)/project(ibus-smartkey VERSION ${NEW_VER} LANGUAGES CXX)/" "${ROOT}/adapters/ibus-smartkey/CMakeLists.txt"
+    if [ -f "${ROOT}/adapters/ibus-smartkey/CMakeLists.txt" ]; then
+        sed -i "s/^project(ibus-smartkey VERSION [^ ]* LANGUAGES CXX)/project(ibus-smartkey VERSION ${NEW_VER} LANGUAGES CXX)/" "${ROOT}/adapters/ibus-smartkey/CMakeLists.txt"
+    fi
     sed -i "s/^ \* SmartKey C\/C++ FFI Header (v[^)]*)/ * SmartKey C\/C++ FFI Header (v${NEW_VER})/" "${ROOT}/crates/smartkey-ffi/include/smartkey.h"
     sed -i -e "s/^pkgver=.*/pkgver=${NEW_VER}/" -e "s/^pkgrel=.*/pkgrel=1/" "${ROOT}/packaging/arch/PKGBUILD"
-    sed -i -e "s/^pkgver=.*/pkgver=${NEW_VER}/" -e "s/^pkgrel=.*/pkgrel=1/" "${ROOT}/packaging/arch/PKGBUILD-ibus"
+    if [ -f "${ROOT}/packaging/arch/PKGBUILD-ibus" ]; then
+        sed -i -e "s/^pkgver=.*/pkgver=${NEW_VER}/" -e "s/^pkgrel=.*/pkgrel=1/" "${ROOT}/packaging/arch/PKGBUILD-ibus"
+    fi
 
     "${SCRIPT_DIR}/check-versions.sh"
     cargo metadata --format-version 1 --manifest-path "${ROOT}/Cargo.toml" >/dev/null
@@ -330,10 +334,13 @@ if [ "${NEW_VER}" != "${CURRENT_VER}" ]; then
         Cargo.lock \
         README.md \
         adapters/fcitx5-smartkey/CMakeLists.txt \
-        adapters/ibus-smartkey/CMakeLists.txt \
         crates/smartkey-ffi/include/smartkey.h \
-        packaging/arch/PKGBUILD \
-        packaging/arch/PKGBUILD-ibus
+        packaging/arch/PKGBUILD
+    for optional_ibus_file in adapters/ibus-smartkey/CMakeLists.txt packaging/arch/PKGBUILD-ibus; do
+        if git -C "${ROOT}" ls-files --error-unmatch "${optional_ibus_file}" >/dev/null 2>&1; then
+            git -C "${ROOT}" add -- "${optional_ibus_file}"
+        fi
+    done
     git -C "${ROOT}" commit -m "chore(release): bump version to ${NEW_VER}"
     CREATED_COMMIT=1
 fi
