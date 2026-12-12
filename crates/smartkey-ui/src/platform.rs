@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Serialize;
-use smartkey_core::{LearnerState, Preset, RuleStore};
+use smartkey_core::event_log::current_epoch_ms;
+use smartkey_core::{LearnerState, LearningConfig, LearningMode, Preset, RuleStore};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StagedEntryJson {
@@ -444,8 +445,23 @@ pub fn format_age_ago(now_ms: u64, ts_ms: u64) -> String {
 }
 
 pub fn collect_staged_entries(st: &LearnerState) -> Vec<StagedEntryJson> {
+    collect_staged_entries_with_config(st, &LearningConfig::default(), current_epoch_ms())
+}
+
+pub fn collect_staged_entries_with_config(
+    st: &LearnerState,
+    cfg: &LearningConfig,
+    now_ms: u64,
+) -> Vec<StagedEntryJson> {
+    if cfg.mode == LearningMode::Off {
+        return Vec::new();
+    }
+    let fix_thresh = cfg.fix_threshold.max(1);
     let mut staged = Vec::new();
     for (k, &count) in &st.staged_corrections {
+        if st.is_staged_expired(&format!("corr:{k}"), now_ms, cfg.staged_ttl_days) {
+            continue;
+        }
         if let Some(rest) = k.strip_prefix("case:") {
             let display = rest
                 .split_once(':')
@@ -456,7 +472,7 @@ pub fn collect_staged_entries(st: &LearnerState) -> Vec<StagedEntryJson> {
                 key: k.clone(),
                 display,
                 count,
-                threshold: 2,
+                threshold: fix_thresh,
                 canonical: None,
             });
         } else {
@@ -469,22 +485,28 @@ pub fn collect_staged_entries(st: &LearnerState) -> Vec<StagedEntryJson> {
                 key: k.clone(),
                 display,
                 count,
-                threshold: 2,
+                threshold: fix_thresh,
                 canonical: None,
             });
         }
     }
     for (k, &count) in &st.staged_context {
+        if st.is_staged_expired(&format!("ctx:{k}"), now_ms, cfg.staged_ttl_days) {
+            continue;
+        }
         staged.push(StagedEntryJson {
             queue: "context",
             key: k.clone(),
             display: format!("[en] {}", k.replace('|', " ")),
             count,
-            threshold: 2,
+            threshold: fix_thresh,
             canonical: None,
         });
     }
     for (k, &count) in &st.untouched_unknowns {
+        if st.is_staged_expired(&format!("unk:{k}"), now_ms, cfg.staged_ttl_days) {
+            continue;
+        }
         if let Some(rest) = k.strip_prefix("case_upgrade:") {
             let display = rest
                 .split_once(':')
@@ -495,10 +517,13 @@ pub fn collect_staged_entries(st: &LearnerState) -> Vec<StagedEntryJson> {
                 key: k.clone(),
                 display,
                 count,
-                threshold: 2,
+                threshold: fix_thresh,
                 canonical: None,
             });
         } else if let Some((l, w)) = k.split_once(':') {
+            if cfg.mode != LearningMode::Full || cfg.unknown_threshold == 0 {
+                continue;
+            }
             // Skip bare diagnostic hit counters from `log_unfixed_unknown`; only show lang-prefixed staging queues.
             let canon = st.staged_personal_canonical.get(k).cloned();
             let display = match &canon {
@@ -510,12 +535,15 @@ pub fn collect_staged_entries(st: &LearnerState) -> Vec<StagedEntryJson> {
                 key: k.clone(),
                 display,
                 count,
-                threshold: 3,
+                threshold: cfg.unknown_threshold,
                 canonical: canon,
             });
         }
     }
     for (k, &count) in &st.staged_undo_keep {
+        if st.is_staged_expired(&format!("undo:{k}"), now_ms, cfg.staged_ttl_days) {
+            continue;
+        }
         if let Some(rest) = k.strip_prefix("demote:") {
             let display = rest
                 .split_once(':')
@@ -526,7 +554,7 @@ pub fn collect_staged_entries(st: &LearnerState) -> Vec<StagedEntryJson> {
                 key: k.clone(),
                 display,
                 count,
-                threshold: 2,
+                threshold: fix_thresh,
                 canonical: None,
             });
         } else {
@@ -539,12 +567,15 @@ pub fn collect_staged_entries(st: &LearnerState) -> Vec<StagedEntryJson> {
                 key: k.clone(),
                 display,
                 count,
-                threshold: 2,
+                threshold: fix_thresh,
                 canonical: None,
             });
         }
     }
     for (k, &count) in &st.staged_contraction_rejects {
+        if st.is_staged_expired(&format!("crej:{k}"), now_ms, cfg.staged_ttl_days) {
+            continue;
+        }
         let display = k
             .split_once(':')
             .map(|(l, pair)| format!("[{l}] {pair}"))
@@ -554,17 +585,35 @@ pub fn collect_staged_entries(st: &LearnerState) -> Vec<StagedEntryJson> {
             key: k.clone(),
             display,
             count,
-            threshold: 2,
+            threshold: cfg.block_threshold.max(2),
             canonical: None,
         });
     }
+    let mut telex_merged: std::collections::BTreeMap<&String, u32> =
+        std::collections::BTreeMap::new();
     for (k, &count) in &st.staged_telex_passthrough {
+        if !st.is_staged_expired(&format!("pt:{k}"), now_ms, cfg.staged_ttl_days) {
+            telex_merged
+                .entry(k)
+                .and_modify(|c| *c = (*c).max(count))
+                .or_insert(count);
+        }
+    }
+    for (k, &count) in &st.staged_telex_repairs {
+        if !st.is_staged_expired(&format!("ptrep:{k}"), now_ms, cfg.staged_ttl_days) {
+            telex_merged
+                .entry(k)
+                .and_modify(|c| *c = (*c).max(count))
+                .or_insert(count);
+        }
+    }
+    for (k, count) in telex_merged {
         staged.push(StagedEntryJson {
             queue: "telex_passthrough",
             key: k.clone(),
             display: format!("[vi] {k}"),
             count,
-            threshold: 2,
+            threshold: fix_thresh,
             canonical: None,
         });
     }

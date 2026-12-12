@@ -199,3 +199,76 @@ pub enum SpaceHabitKind {
     EarlySpace,
     ExtraSpace,
 }
+
+/// Controls which automatic learning paths persist rules/words on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LearningMode {
+    /// Learn manual typo/context fixes, undo-keep blocks, and passive unknown words.
+    #[default]
+    Full,
+    /// Learn manual fixes and undo-keep blocks, but disable passive unknown-word graduation.
+    FixesOnly,
+    /// Keep session-only undo shields in memory without persisting any new rules or blocks.
+    Off,
+}
+
+/// Controls which application profiles allow passive unknown-word graduation (`[learning].unknown_words_scope`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PassiveLearningScope {
+    /// Allow passive unknown-word graduation in Prose, Chat, and Browser profiles.
+    Everywhere,
+    /// Allow passive unknown-word graduation in Prose and Chat, skipping Browser fields.
+    #[default]
+    SkipBrowsers,
+    /// Allow passive unknown-word graduation in Prose apps only.
+    ProseOnly,
+}
+
+/// Configurable `[learning]` thresholds and guardrails backed by `rules.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LearningConfig {
+    pub mode: LearningMode,
+    pub unknown_words_scope: PassiveLearningScope,
+    pub fix_threshold: u32,
+    pub unknown_threshold: u32,
+    pub block_threshold: u32,
+    pub staged_ttl_days: u32,
+}
+
+impl Default for LearningConfig {
+    fn default() -> Self {
+        Self {
+            mode: LearningMode::Full,
+            unknown_words_scope: PassiveLearningScope::SkipBrowsers,
+            fix_threshold: 2,
+            unknown_threshold: 3,
+            block_threshold: 1,
+            staged_ttl_days: 14,
+        }
+    }
+}
+
+impl LearningConfig {
+    /// Returns true when manual typo/context fixes and persistent undo blocks are enabled.
+    pub fn allows_fix_learning(&self) -> bool {
+        self.mode != LearningMode::Off
+    }
+
+    /// Returns true when passive untouched unknown-word graduation may run under `profile`.
+    pub fn allows_passive_unknown_in(&self, profile: AppProfile) -> bool {
+        if self.mode != LearningMode::Full
+            || self.unknown_threshold == 0
+            || profile == AppProfile::Bypass
+        {
+            return false;
+        }
+        match self.unknown_words_scope {
+            PassiveLearningScope::Everywhere => true,
+            PassiveLearningScope::SkipBrowsers => profile != AppProfile::Browser,
+            PassiveLearningScope::ProseOnly => profile == AppProfile::Prose,
+        }
+    }
+}

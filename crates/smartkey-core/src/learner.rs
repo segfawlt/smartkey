@@ -1,11 +1,12 @@
 use serde::{Deserialize, Serialize};
 
 use crate::casing::is_expressive_stretch;
+use crate::event_log::current_epoch_ms;
 use crate::keyboard::damerau_levenshtein_chars;
 use crate::lexicon::PackLexicon;
 use crate::scorer::{allows_personal_proper_case, is_staged_rejection_pair_for, UserRuleView};
-use crate::store::{RuleStore, UndoResolution};
-use crate::types::{LangId, SpaceHabitKind};
+use crate::store::{LearnerState, RuleStore, UndoResolution};
+use crate::types::{LangId, LearningMode, SpaceHabitKind};
 
 #[inline]
 fn is_lexicon_known_word(lex: &PackLexicon, lower: &str) -> bool {
@@ -13,6 +14,11 @@ fn is_lexicon_known_word(lex: &PackLexicon, lower: &str) -> bool {
         || (!lex.syllable_dict().is_empty()
             && crate::vi_telex::is_dict_word_in(lex.syllable_dict(), lower))
         || lex.is_slang_word(lower)
+}
+
+#[inline]
+fn is_lexicon_offensive_word(lex: Option<&PackLexicon>, lower: &str) -> bool {
+    lex.is_some_and(|l| l.lookup_word(lower).is_some_and(|m| m.is_offensive()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,7 +166,15 @@ fn reject_pair_permanently(
     typed_lower: &str,
     rejected_lower: &str,
 ) -> bool {
-    if is_staged_rejection_pair_for(lexicon, lang.as_str(), typed_lower, rejected_lower) {
+    let is_curated =
+        is_staged_rejection_pair_for(lexicon, lang.as_str(), typed_lower, rejected_lower);
+    let cfg = store.learning_config().clone();
+    let required = if is_curated {
+        cfg.block_threshold.max(2)
+    } else {
+        cfg.block_threshold.max(1)
+    };
+    if required > 1 {
         let key = format!("{}:{}->{}", lang.as_str(), typed_lower, rejected_lower);
         store.sync_state_before_write();
         let applied_now = store
@@ -169,27 +183,35 @@ fn reject_pair_permanently(
             .get(&format!("{typed_lower}->{rejected_lower}"))
             .copied()
             .unwrap_or(0);
+        let now_ms = current_epoch_ms();
         let state = store.state_mut();
         // Evidence decay: the application that triggered this rejection is not an acceptance,
         // so subtract it. A cleared `applied_counts` (now < snapshot) keeps the evidence.
-        if let Some(&snapshot) = state.staged_contraction_reject_applied_at.get(&key) {
-            let accepted = applied_now.saturating_sub(snapshot).saturating_sub(1);
-            if accepted >= CONTRACTION_REJECT_STALE_AFTER_ACCEPTS {
-                state.staged_contraction_rejects.remove(&key);
+        if is_curated {
+            if let Some(&snapshot) = state.staged_contraction_reject_applied_at.get(&key) {
+                let accepted = applied_now.saturating_sub(snapshot).saturating_sub(1);
+                if accepted >= CONTRACTION_REJECT_STALE_AFTER_ACCEPTS {
+                    state.staged_contraction_rejects.remove(&key);
+                }
             }
         }
         state
             .staged_contraction_reject_applied_at
             .insert(key.clone(), applied_now);
-        let cnt = {
-            let e = state.staged_contraction_rejects.entry(key).or_insert(0);
-            *e = e.saturating_add(1);
-            *e
-        };
-        let _ = store.flush_state();
-        if cnt < 2 {
+        let (cnt, _) = LearnerState::bump_staged_with_ttl(
+            &mut state.staged_contraction_rejects,
+            &mut state.staged_timestamps_ms,
+            &key,
+            "crej",
+            1,
+            now_ms,
+            cfg.staged_ttl_days,
+        );
+        if cnt < required {
+            let _ = store.flush_state();
             return false;
         }
+        let _ = store.flush_state();
     }
     store.add_permanent_block(typed_lower, rejected_lower);
     true
@@ -218,6 +240,8 @@ fn clear_pair_rejection(
     state.staged_contraction_reject_applied_at.remove(&key);
     state.staged_contraction_rejects.remove(&key);
     state.staged_undo_keep.remove(&key);
+    state.staged_timestamps_ms.remove(&format!("crej:{key}"));
+    state.staged_timestamps_ms.remove(&format!("undo:{key}"));
 }
 
 /// Row 2: `Undo + Keep Verbatim` (`"hok " -> "hot " -> BS -> Space`).
@@ -250,6 +274,10 @@ pub fn record_undo_keep_verbatim(
         }
         store.add_session_word_shield(lang.as_str(), &typed_lower);
         store.add_session_pair_block(&typed_lower, &rejected_lower);
+        let learn_cfg = store.learning_config().clone();
+        if !learn_cfg.allows_fix_learning() {
+            return LearnEvent::ShieldedWordSession { word: typed_lower };
+        }
         if typed_lower == rejected_lower && trimmed_raw.chars().any(char::is_uppercase) {
             return LearnEvent::ShieldedWordSession { word: typed_lower };
         }
@@ -295,13 +323,21 @@ pub fn record_undo_keep_verbatim(
         }
 
         let key = format!("{}:{}->{}", lang.as_str(), typed_lower, rejected_lower);
-        let cnt = {
-            let entry = store.state_mut().staged_undo_keep.entry(key).or_insert(0);
-            *entry = entry.saturating_add(1);
-            *entry
+        let now_ms = current_epoch_ms();
+        let (cnt, _) = {
+            let st = store.state_mut();
+            LearnerState::bump_staged_with_ttl(
+                &mut st.staged_undo_keep,
+                &mut st.staged_timestamps_ms,
+                &key,
+                "undo",
+                1,
+                now_ms,
+                learn_cfg.staged_ttl_days,
+            )
         };
 
-        if cnt >= 2 {
+        if cnt >= learn_cfg.fix_threshold.max(1) {
             let word_to_save = if trimmed_raw.chars().any(char::is_uppercase)
                 && allows_personal_proper_case(lexicon, &typed_lower, trimmed_raw)
             {
@@ -312,7 +348,7 @@ pub fn record_undo_keep_verbatim(
             if is_prose_word_token(&typed_lower) {
                 if typed_lower == rejected_lower && !trimmed_raw.chars().any(char::is_uppercase) {
                     store.downgrade_personal_word_case(&personal_target_lang, &typed_lower);
-                } else {
+                } else if !is_lexicon_offensive_word(lexicon, &typed_lower) {
                     store.add_personal_word_with_stage(lang, word_to_save, "undo_keep_2x");
                 }
             }
@@ -393,6 +429,13 @@ pub fn resolve_restored_edit(
                 final_word: final_committed.to_string(),
             },
         );
+        let learn_cfg = store.learning_config().clone();
+        if !learn_cfg.allows_fix_learning() {
+            if !fin_lower.is_empty() {
+                store.add_session_pair_block(&raw_lower, &rej_lower);
+            }
+            return vec![LearnEvent::None];
+        }
         let edit_ev = record_manual_edit(store, lexicon, lang, prev_word, raw_typed, final_committed);
         if matches!(
             edit_ev,
@@ -400,6 +443,7 @@ pub fn resolve_restored_edit(
                 SkipReason::DeltaSpanRewrite
                     | SkipReason::MindChangeDistance
                     | SkipReason::InvalidToken
+                    | SkipReason::TargetNotValidWord
             )
         ) {
             return vec![edit_ev];
@@ -412,16 +456,25 @@ pub fn resolve_restored_edit(
         let rej_in_lexicon = lexicon.is_some_and(|l| is_lexicon_known_word(l, &rej_lower));
         if !rej_in_lexicon && store.is_explicit_personal_word(lang, &rej_lower) {
             let demote_key = format!("demote:{}:{}", lang.as_str(), rej_lower);
-            let cnt = {
-                let e = store
-                    .state_mut()
-                    .staged_undo_keep
-                    .entry(demote_key)
-                    .or_insert(0);
-                *e = e.saturating_add(1);
-                *e
+            let now_ms = current_epoch_ms();
+            let (cnt, _) = {
+                let st = store.state_mut();
+                LearnerState::bump_staged_with_ttl(
+                    &mut st.staged_undo_keep,
+                    &mut st.staged_timestamps_ms,
+                    &demote_key,
+                    "undo",
+                    1,
+                    now_ms,
+                    learn_cfg.staged_ttl_days,
+                )
             };
-            if cnt >= 2 {
+            if cnt >= learn_cfg.fix_threshold.max(1) {
+                store.state_mut().staged_undo_keep.remove(&demote_key);
+                store
+                    .state_mut()
+                    .staged_timestamps_ms
+                    .remove(&format!("undo:{demote_key}"));
                 store.remove_personal_word(lang, &rej_lower);
             }
             let _ = store.flush_state();
@@ -498,6 +551,9 @@ fn record_manual_edit_inner(
     orig_raw: &str,
     fixed_raw: &str,
 ) -> LearnEvent {
+    if !store.learning_config().allows_fix_learning() {
+        return LearnEvent::None;
+    }
     let orig_trimmed = orig_raw.trim();
     let fixed_trimmed = fixed_raw.trim();
     let orig_lower = orig_trimmed.to_lowercase();
@@ -537,33 +593,50 @@ fn record_manual_edit_inner(
                 });
             if !is_stretch
                 && (has_internal_upper || is_tech_word || is_blocked_proper || is_non_lex_word)
+                && !is_lexicon_offensive_word(active_lex, &fixed_lower)
             {
                 store.reload_if_modified();
-                if is_non_lex_word && !store.is_personal_word(&fixed_lower) {
+                let learn_cfg = store.learning_config().clone();
+                let now_ms = current_epoch_ms();
+                if is_non_lex_word
+                    && !store.is_personal_word(&fixed_lower)
+                    && learn_cfg.mode == LearningMode::Full
+                    && learn_cfg.unknown_threshold > 0
+                {
                     store.add_session_word_shield(effective_lang.as_str(), &fixed_lower);
                     let unk_key = format!("{}:{fixed_lower}", effective_lang.as_str());
-                    let e = store
-                        .state_mut()
-                        .untouched_unknowns
-                        .entry(unk_key.clone())
-                        .or_insert(0);
-                    *e = e.saturating_add(2);
+                    let preload = learn_cfg.unknown_threshold.saturating_sub(1);
+                    if preload > 0 {
+                        let st = store.state_mut();
+                        LearnerState::bump_staged_with_ttl(
+                            &mut st.untouched_unknowns,
+                            &mut st.staged_timestamps_ms,
+                            &unk_key,
+                            "unk",
+                            preload,
+                            now_ms,
+                            learn_cfg.staged_ttl_days,
+                        );
+                    }
                     store
                         .state_mut()
                         .staged_personal_canonical
                         .insert(unk_key, fixed_trimmed.to_string());
                 }
                 let case_key = format!("case:{}:{fixed_lower}", effective_lang.as_str());
-                let count = {
-                    let e = store
-                        .state_mut()
-                        .staged_corrections
-                        .entry(case_key)
-                        .or_insert(0);
-                    *e = e.saturating_add(1);
-                    *e
+                let (count, _) = {
+                    let st = store.state_mut();
+                    LearnerState::bump_staged_with_ttl(
+                        &mut st.staged_corrections,
+                        &mut st.staged_timestamps_ms,
+                        &case_key,
+                        "corr",
+                        1,
+                        now_ms,
+                        learn_cfg.staged_ttl_days,
+                    )
                 };
-                if count >= 2 {
+                if count >= learn_cfg.fix_threshold.max(1) {
                     let eff_lex = if effective_lang == *lang {
                         lexicon
                     } else {
@@ -576,14 +649,18 @@ fn record_manual_edit_inner(
                         &fixed_lower,
                         fixed_trimmed,
                     );
-                    store.state_mut().staged_undo_keep.remove(&format!(
-                        "{}:{fixed_lower}->{fixed_lower}",
-                        effective_lang.as_str()
-                    ));
-                    store
-                        .state_mut()
-                        .staged_corrections
-                        .remove(&format!("uncase:{}:{fixed_lower}", effective_lang.as_str()));
+                    let undo_key = format!("{}:{fixed_lower}->{fixed_lower}", effective_lang.as_str());
+                    let uncase_key = format!("uncase:{}:{fixed_lower}", effective_lang.as_str());
+                    {
+                        let st = store.state_mut();
+                        st.staged_undo_keep.remove(&undo_key);
+                        st.staged_timestamps_ms.remove(&format!("undo:{undo_key}"));
+                        st.staged_corrections.remove(&case_key);
+                        st.staged_timestamps_ms.remove(&format!("corr:{case_key}"));
+                        st.staged_corrections.remove(&uncase_key);
+                        st.staged_timestamps_ms
+                            .remove(&format!("corr:{uncase_key}"));
+                    }
                     if !is_blocked_proper {
                         store.add_personal_word_with_stage(
                             &effective_lang,
@@ -675,18 +752,28 @@ fn record_manual_edit_inner(
                         rejected: fixed_lower,
                     };
                 }
+                let learn_cfg = store.learning_config().clone();
+                let now_ms = current_epoch_ms();
                 let uncase_key = format!("uncase:{}:{fixed_lower}", effective_lang.as_str());
-                let count = {
-                    let e = store
-                        .state_mut()
-                        .staged_corrections
-                        .entry(uncase_key.clone())
-                        .or_insert(0);
-                    *e = e.saturating_add(1);
-                    *e
+                let (count, _) = {
+                    let st = store.state_mut();
+                    LearnerState::bump_staged_with_ttl(
+                        &mut st.staged_corrections,
+                        &mut st.staged_timestamps_ms,
+                        &uncase_key,
+                        "corr",
+                        1,
+                        now_ms,
+                        learn_cfg.staged_ttl_days,
+                    )
                 };
-                if count >= 2 {
-                    store.state_mut().staged_corrections.remove(&uncase_key);
+                if count >= learn_cfg.fix_threshold.max(1) {
+                    {
+                        let st = store.state_mut();
+                        st.staged_corrections.remove(&uncase_key);
+                        st.staged_timestamps_ms
+                            .remove(&format!("corr:{uncase_key}"));
+                    }
                     if active_lex.is_some_and(|l| {
                         l.contains_any_variant_or_elided(&fixed_lower)
                             && !l.lookup_word(&fixed_lower).is_some_and(|m| m.is_tech())
@@ -741,14 +828,13 @@ fn record_manual_edit_inner(
 
     // Length & Delta-Span Check (`XXYYY -> XXZZZZ` suffix/idea rewrite rejection)
     if orig_chars.len().abs_diff(fixed_chars.len()) > 2 {
-        store.state_mut().record_skipped(
+        store.record_skipped_if_logging(
             effective_lang.as_str(),
             prev_word,
             &orig_lower,
             &fixed_lower,
             SkipReason::DeltaSpanRewrite.as_str(),
         );
-        let _ = store.flush_state();
         return LearnEvent::Ignored(SkipReason::DeltaSpanRewrite);
     }
 
@@ -770,14 +856,13 @@ fn record_manual_edit_inner(
 
     let (rem_orig, rem_fixed) = strip_affixes(&cmp_orig_chars, &cmp_fixed_chars);
     if rem_orig.len().abs_diff(rem_fixed.len()) > 2 {
-        store.state_mut().record_skipped(
+        store.record_skipped_if_logging(
             effective_lang.as_str(),
             prev_word,
             &orig_lower,
             &fixed_lower,
             SkipReason::DeltaSpanRewrite.as_str(),
         );
-        let _ = store.flush_state();
         return LearnEvent::Ignored(SkipReason::DeltaSpanRewrite);
     }
 
@@ -790,14 +875,13 @@ fn record_manual_edit_inner(
             .copied()
             .is_some_and(|lf| deleted.iter().all(|&c| c == lf));
         if deleted.len() >= 2 && !is_repeat_bounce {
-            store.state_mut().record_skipped(
+            store.record_skipped_if_logging(
                 effective_lang.as_str(),
                 prev_word,
                 &orig_lower,
                 &fixed_lower,
                 SkipReason::DeltaSpanRewrite.as_str(),
             );
-            let _ = store.flush_state();
             return LearnEvent::Ignored(SkipReason::DeltaSpanRewrite);
         }
     }
@@ -818,14 +902,13 @@ fn record_manual_edit_inner(
     };
 
     if whole_dl > max_allowed_dl {
-        store.state_mut().record_skipped(
+        store.record_skipped_if_logging(
             effective_lang.as_str(),
             prev_word,
             &orig_lower,
             &fixed_lower,
             SkipReason::MindChangeDistance.as_str(),
         );
-        let _ = store.flush_state();
         return LearnEvent::Ignored(SkipReason::MindChangeDistance);
     }
 
@@ -835,19 +918,28 @@ fn record_manual_edit_inner(
         let delta_dl = damerau_levenshtein_chars(&rem_orig_str, &rem_fixed_str);
         let delta_overlap = char_multiset_overlap(rem_orig, rem_fixed);
         if delta_dl > 1 && delta_overlap < 0.50 {
-            store.state_mut().record_skipped(
+            store.record_skipped_if_logging(
                 effective_lang.as_str(),
                 prev_word,
                 &orig_lower,
                 &fixed_lower,
                 SkipReason::DeltaSpanRewrite.as_str(),
             );
-            let _ = store.flush_state();
             return LearnEvent::Ignored(SkipReason::DeltaSpanRewrite);
         }
     }
 
     let active_lex = lexicon;
+    if is_lexicon_offensive_word(active_lex, &fixed_lower) {
+        store.record_skipped_if_logging(
+            effective_lang.as_str(),
+            prev_word,
+            &orig_lower,
+            &fixed_lower,
+            SkipReason::TargetNotValidWord.as_str(),
+        );
+        return LearnEvent::Ignored(SkipReason::TargetNotValidWord);
+    }
 
     // Target word validity check (prevents learning a typo-to-typo edit like `fomr -> fomrr`
     // or promoting a known typo like `recieve` into `personal_dict`).
@@ -867,14 +959,13 @@ fn record_manual_edit_inner(
                 || is_stretch
                 || lex.lookup_known_typos(&fixed_lower).is_some()
             {
-                store.state_mut().record_skipped(
+                store.record_skipped_if_logging(
                     effective_lang.as_str(),
                     prev_word,
                     &orig_lower,
                     &fixed_lower,
                     SkipReason::TargetNotValidWord.as_str(),
                 );
-                let _ = store.flush_state();
                 return LearnEvent::Ignored(SkipReason::TargetNotValidWord);
             }
             target_is_novel_unknown = true;
@@ -885,6 +976,8 @@ fn record_manual_edit_inner(
     // Core lexicon words are permanently shielded; `personal_dict`-only words can be un-dictionaried
     // if the user manually fixes them into another word `2x`.
     let orig_in_lexicon = active_lex.is_some_and(|l| is_lexicon_known_word(l, &orig_lower));
+    let learn_cfg = store.learning_config().clone();
+    let now_ms = current_epoch_ms();
 
     if !orig_in_lexicon {
         if orig_chars.len() < 2 {
@@ -920,29 +1013,36 @@ fn record_manual_edit_inner(
 
         if target_is_novel_unknown {
             store.add_session_word_shield(effective_lang.as_str(), &fixed_lower);
-            let unk_key = format!("{}:{}", effective_lang.as_str(), fixed_lower);
-            if target_to_save.chars().any(char::is_uppercase) {
-                store
-                    .state_mut()
-                    .staged_personal_canonical
-                    .insert(unk_key.clone(), target_to_save.clone());
-            }
-            let unk_cnt = {
-                let e = store
-                    .state_mut()
-                    .untouched_unknowns
-                    .entry(unk_key)
-                    .or_insert(0);
-                *e = e.saturating_add(2);
-                *e
-            };
-            if unk_cnt >= 3 {
-                store.add_personal_word_with_stage(
-                    &effective_lang,
-                    &target_to_save,
-                    "personal_promoted_2x",
-                );
-                store.clear_untouched_unknown(&effective_lang, &fixed_lower);
+            if learn_cfg.mode == LearningMode::Full && learn_cfg.unknown_threshold > 0 {
+                let unk_key = format!("{}:{}", effective_lang.as_str(), fixed_lower);
+                if target_to_save.chars().any(char::is_uppercase) {
+                    store
+                        .state_mut()
+                        .staged_personal_canonical
+                        .insert(unk_key.clone(), target_to_save.clone());
+                }
+                let preload = learn_cfg.unknown_threshold.saturating_sub(1).max(1);
+                let unk_cnt = {
+                    let st = store.state_mut();
+                    LearnerState::bump_staged_with_ttl(
+                        &mut st.untouched_unknowns,
+                        &mut st.staged_timestamps_ms,
+                        &unk_key,
+                        "unk",
+                        preload,
+                        now_ms,
+                        learn_cfg.staged_ttl_days,
+                    )
+                    .0
+                };
+                if unk_cnt >= learn_cfg.unknown_threshold {
+                    store.add_personal_word_with_stage(
+                        &effective_lang,
+                        &target_to_save,
+                        "personal_promoted_2x",
+                    );
+                    store.clear_untouched_unknown(&effective_lang, &fixed_lower);
+                }
             }
         }
 
@@ -952,17 +1052,26 @@ fn record_manual_edit_inner(
             orig_lower,
             fixed_lower
         );
-        let count = {
-            let e = store
-                .state_mut()
-                .staged_corrections
-                .entry(stage_key)
-                .or_insert(0);
-            *e = e.saturating_add(1);
-            *e
+        let (count, _) = {
+            let st = store.state_mut();
+            LearnerState::bump_staged_with_ttl(
+                &mut st.staged_corrections,
+                &mut st.staged_timestamps_ms,
+                &stage_key,
+                "corr",
+                1,
+                now_ms,
+                learn_cfg.staged_ttl_days,
+            )
         };
 
-        if count >= 2 {
+        if count >= learn_cfg.fix_threshold.max(1) {
+            {
+                let st = store.state_mut();
+                st.staged_corrections.remove(&stage_key);
+                st.staged_timestamps_ms
+                    .remove(&format!("corr:{stage_key}"));
+            }
             if store.is_explicit_personal_word(&effective_lang, &orig_lower) {
                 store.remove_personal_word(&effective_lang, &orig_lower);
             }
@@ -1023,14 +1132,13 @@ fn record_manual_edit_inner(
 
     // Guard 3: Contextual Bigram Asymmetry Shield (`"sent form" -> "sent from"`)
     let Some(prev_raw) = prev_word else {
-        store.state_mut().record_skipped(
+        store.record_skipped_if_logging(
             effective_lang.as_str(),
             None,
             &orig_lower,
             &fixed_lower,
             SkipReason::ValidWordNoContext.as_str(),
         );
-        let _ = store.flush_state();
         return LearnEvent::Ignored(SkipReason::ValidWordNoContext);
     };
     let prev_lower = prev_raw.trim().to_lowercase();
@@ -1042,25 +1150,36 @@ fn record_manual_edit_inner(
         let bg_orig = lex.bigram_score(&prev_lower, &orig_lower);
         let bg_fixed = lex.bigram_score(&prev_lower, &fixed_lower);
         if bg_orig >= 0.25 || bg_fixed < 0.50 || (bg_fixed - bg_orig) < 0.35 {
-            store.state_mut().record_skipped(
+            store.record_skipped_if_logging(
                 effective_lang.as_str(),
                 Some(&prev_lower),
                 &orig_lower,
                 &fixed_lower,
                 SkipReason::WeakContextAsymmetry.as_str(),
             );
-            let _ = store.flush_state();
             return LearnEvent::Ignored(SkipReason::WeakContextAsymmetry);
         }
     }
 
     let ctx_key = format!("{prev_lower}|{orig_lower}->{fixed_lower}");
-    let count = {
-        let e = store.state_mut().staged_context.entry(ctx_key).or_insert(0);
-        *e = e.saturating_add(1);
-        *e
+    let (count, _) = {
+        let st = store.state_mut();
+        LearnerState::bump_staged_with_ttl(
+            &mut st.staged_context,
+            &mut st.staged_timestamps_ms,
+            &ctx_key,
+            "ctx",
+            1,
+            now_ms,
+            learn_cfg.staged_ttl_days,
+        )
     };
-    if count >= 2 {
+    if count >= learn_cfg.fix_threshold.max(1) {
+        {
+            let st = store.state_mut();
+            st.staged_context.remove(&ctx_key);
+            st.staged_timestamps_ms.remove(&format!("ctx:{ctx_key}"));
+        }
         store.add_context_correction(&prev_lower, &orig_lower, &fixed_lower);
         // Same as the plain graduation above: a stale rejection of this pair must not shadow
         // the newly graduated context correction.
@@ -1103,6 +1222,13 @@ pub fn record_untouched_unknown(
 
     store.with_file_lock(|store| {
         store.reload_if_modified();
+        let learn_cfg = store.learning_config().clone();
+        if learn_cfg.mode != LearningMode::Full || learn_cfg.unknown_threshold == 0 {
+            return LearnEvent::None;
+        }
+        if is_lexicon_offensive_word(lexicon, &lower) {
+            return LearnEvent::None;
+        }
 
         // Never pollute `personal_dict` with expressive stretches (`soooo`, `trờiiii`)
         if is_expressive_stretch(&lower, |w| {
@@ -1112,6 +1238,7 @@ pub fn record_untouched_unknown(
             return LearnEvent::None;
         }
 
+        let now_ms = current_epoch_ms();
         let has_upper = word_trimmed.chars().any(char::is_uppercase);
         let has_internal_upper = word_trimmed.chars().skip(1).any(char::is_uppercase);
         let is_cased_tech_word = has_upper
@@ -1144,17 +1271,24 @@ pub fn record_untouched_unknown(
                     lang.clone()
                 };
                 let up_key = format!("case_upgrade:{}:{}", target_lang.as_str(), lower);
-                let cnt = {
-                    let e = store
-                        .state_mut()
-                        .untouched_unknowns
-                        .entry(up_key.clone())
-                        .or_insert(0);
-                    *e = e.saturating_add(1);
-                    *e
+                let (cnt, _) = {
+                    let st = store.state_mut();
+                    LearnerState::bump_staged_with_ttl(
+                        &mut st.untouched_unknowns,
+                        &mut st.staged_timestamps_ms,
+                        &up_key,
+                        "unk",
+                        1,
+                        now_ms,
+                        learn_cfg.staged_ttl_days,
+                    )
                 };
-                if cnt >= 2 {
+                if cnt >= learn_cfg.fix_threshold.max(1) {
                     store.state_mut().untouched_unknowns.remove(&up_key);
+                    store
+                        .state_mut()
+                        .staged_timestamps_ms
+                        .remove(&format!("unk:{up_key}"));
                     store.add_personal_word_with_stage(
                         &target_lang,
                         word_trimmed,
@@ -1202,6 +1336,21 @@ pub fn record_untouched_unknown(
         }
 
         let key = format!("{}:{}", lang.as_str(), lower);
+        let (count, was_expired) = {
+            let st = store.state_mut();
+            LearnerState::bump_staged_with_ttl(
+                &mut st.untouched_unknowns,
+                &mut st.staged_timestamps_ms,
+                &key,
+                "unk",
+                1,
+                now_ms,
+                learn_cfg.staged_ttl_days,
+            )
+        };
+        if was_expired {
+            store.state_mut().staged_personal_canonical.remove(&key);
+        }
         if has_upper
             && is_intentional_cased_token(word_trimmed)
             && allows_personal_proper_case(lexicon, &lower, word_trimmed)
@@ -1223,17 +1372,12 @@ pub fn record_untouched_unknown(
                 store.state_mut().staged_personal_canonical.remove(&key);
             }
         }
-        let count = {
-            let e = store
-                .state_mut()
-                .untouched_unknowns
-                .entry(key.clone())
-                .or_insert(0);
-            *e = e.saturating_add(1);
-            *e
-        };
 
-        let required_count = if has_prior_undo { 1 } else { 3 };
+        let required_count = if has_prior_undo {
+            1
+        } else {
+            learn_cfg.unknown_threshold
+        };
         let word_to_save =
             if has_upper && allows_personal_proper_case(lexicon, &lower, word_trimmed) {
                 word_trimmed.to_string()
@@ -1276,25 +1420,34 @@ pub fn stage_telex_passthrough_candidate(store: &mut RuleStore, raw_ascii: &str)
     }
     store.with_file_lock(|store| {
         store.reload_if_modified();
+        let learn_cfg = store.learning_config().clone();
+        if !learn_cfg.allows_fix_learning() {
+            return LearnEvent::None;
+        }
         store.sync_state_before_write();
         if store.compiled().telex_passthrough.contains(&lower)
             || store.is_pair_blocked(&lower, &lower)
         {
             return LearnEvent::None;
         }
-        let e = store
-            .state_mut()
-            .staged_telex_passthrough
-            .entry(lower)
-            .or_insert(0);
-        *e = e.saturating_add(1);
+        let now_ms = current_epoch_ms();
+        let st = store.state_mut();
+        LearnerState::bump_staged_with_ttl(
+            &mut st.staged_telex_passthrough,
+            &mut st.staged_timestamps_ms,
+            &lower,
+            "pt",
+            1,
+            now_ms,
+            learn_cfg.staged_ttl_days,
+        );
         let _ = store.flush_state();
         LearnEvent::None
     })
 }
 
 /// Phase 2 (`fcitx5-lotus`): Records when a user repairs a Telex-composed token (`ảu`) back to raw ASCII (`aur`).
-/// Graduates to `telex_passthrough` at `2x`.
+/// Graduates to `telex_passthrough` at `fix_threshold` (default `2x`).
 pub fn record_telex_passthrough_repair(store: &mut RuleStore, raw_ascii: &str) -> LearnEvent {
     let lower = raw_ascii.trim().to_lowercase();
     if lower.len() < 2 || !lower.is_ascii() {
@@ -1302,17 +1455,25 @@ pub fn record_telex_passthrough_repair(store: &mut RuleStore, raw_ascii: &str) -
     }
     store.with_file_lock(|store| {
         store.reload_if_modified();
+        let learn_cfg = store.learning_config().clone();
+        if !learn_cfg.allows_fix_learning() {
+            return LearnEvent::None;
+        }
         store.sync_state_before_write();
-        let count = {
-            let e = store
-                .state_mut()
-                .staged_telex_passthrough
-                .entry(lower.clone())
-                .or_insert(0);
-            *e = e.saturating_add(1);
-            *e
+        let now_ms = current_epoch_ms();
+        let (count, _) = {
+            let st = store.state_mut();
+            LearnerState::bump_staged_with_ttl(
+                &mut st.staged_telex_repairs,
+                &mut st.staged_timestamps_ms,
+                &lower,
+                "ptrep",
+                1,
+                now_ms,
+                learn_cfg.staged_ttl_days,
+            )
         };
-        if count >= 2 {
+        if count >= learn_cfg.fix_threshold.max(1) {
             store.add_telex_passthrough(&lower);
             let _ = store.flush_state();
             LearnEvent::GraduatedTelexPassthrough { raw_ascii: lower }
@@ -1365,12 +1526,43 @@ pub fn record_manual_space_split(
     let w2_lower = w2_trimmed.to_lowercase();
 
     store.with_file_lock(|store| {
+        store.reload_if_modified();
+        let learn_cfg = store.learning_config().clone();
+        if !learn_cfg.allows_fix_learning() {
+            return Vec::new();
+        }
         let mut events = Vec::new();
+
+        if !is_prose_word_token(&orig_lower)
+            || !is_prose_word_token(&w1_lower)
+            || !is_prose_word_token(&w2_lower)
+            || orig_lower.chars().count() < 4
+            || lexicon.is_some_and(|l| l.contains_any_variant_or_elided(&orig_lower))
+            || is_lexicon_offensive_word(lexicon, &w1_lower)
+            || is_lexicon_offensive_word(lexicon, &w2_lower)
+            || !is_valid_prose_word_for_space(store, lexicon, &w1_lower)
+            || !is_valid_prose_word_for_space(store, lexicon, &w2_lower)
+        {
+            return events;
+        }
+
         let habit_count = store.record_space_habit(SpaceHabitKind::MissedSpace);
         events.push(LearnEvent::RecordedSpaceHabit {
             habit: SpaceHabitKind::MissedSpace,
             count: habit_count,
         });
+
+        if !is_complete_fused {
+            if let Some(rejected) = rejected_autocorrect {
+                store.add_session_pair_block(&orig_lower, &rejected.to_lowercase());
+            }
+            store.log_manual_backspace_fix(
+                orig_trimmed,
+                &format!("{w1_trimmed} {w2_trimmed}"),
+                "space_split_partial",
+            );
+            return events;
+        }
 
         if let Some(rejected) = rejected_autocorrect {
             let final_phrase = format!("{w1_trimmed} {w2_trimmed}");
@@ -1390,27 +1582,6 @@ pub fn record_manual_space_split(
             }
         }
 
-        if !is_complete_fused {
-            store.log_manual_backspace_fix(
-                orig_trimmed,
-                &format!("{w1_trimmed} {w2_trimmed}"),
-                "space_split_partial",
-            );
-            return events;
-        }
-
-        store.reload_if_modified();
-        if !is_prose_word_token(&orig_lower)
-            || !is_prose_word_token(&w1_lower)
-            || !is_prose_word_token(&w2_lower)
-            || orig_lower.chars().count() < 4
-            || lexicon.is_some_and(|l| l.contains_any_variant_or_elided(&orig_lower))
-            || !is_valid_prose_word_for_space(store, lexicon, &w1_lower)
-            || !is_valid_prose_word_for_space(store, lexicon, &w2_lower)
-        {
-            return events;
-        }
-
         let w1_fmt = if w1_lower == "i"
             && store.scorer_config().auto_capitalize_i
             && lexicon.is_none_or(|l| l.rules().capitalize_standalone_i)
@@ -1425,17 +1596,27 @@ pub fn record_manual_space_split(
         store.clear_undo_shield(lang, &orig_lower);
 
         let stage_key = format!("{}:{}->{}", lang.as_str(), orig_lower, target_lower);
-        let count = {
-            let e = store
-                .state_mut()
-                .staged_corrections
-                .entry(stage_key)
-                .or_insert(0);
-            *e = e.saturating_add(1);
-            *e
+        let now_ms = current_epoch_ms();
+        let (count, _) = {
+            let st = store.state_mut();
+            LearnerState::bump_staged_with_ttl(
+                &mut st.staged_corrections,
+                &mut st.staged_timestamps_ms,
+                &stage_key,
+                "corr",
+                1,
+                now_ms,
+                learn_cfg.staged_ttl_days,
+            )
         };
 
-        if count >= 2 {
+        if count >= learn_cfg.fix_threshold.max(1) {
+            {
+                let st = store.state_mut();
+                st.staged_corrections.remove(&stage_key);
+                st.staged_timestamps_ms
+                    .remove(&format!("corr:{stage_key}"));
+            }
             if store.is_explicit_personal_word(lang, &orig_lower) {
                 store.remove_personal_word(lang, &orig_lower);
             }
@@ -1495,6 +1676,9 @@ pub fn record_manual_space_shift(
 
     store.with_file_lock(|store| {
         store.reload_if_modified();
+        if !store.learning_config().allows_fix_learning() {
+            return LearnEvent::None;
+        }
         let orig_concat = format!("{ow1}{ow2}");
         let (habit, fixed_display) = match new_w2 {
             None => {

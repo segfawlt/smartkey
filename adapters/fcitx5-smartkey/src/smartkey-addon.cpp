@@ -346,6 +346,39 @@ void applySettingsToConfig(const SmartKeySettings &s, SmartKeyConfig &cfg) {
     diag.keyTrace.setValue(s.trace_log);
     diag.annotateRules.setValue(s.annotate_rules);
     cfg.diagnostics.setValue(diag);
+
+    auto learn = *cfg.learning;
+    switch (s.learning_mode) {
+    case SMARTKEY_LEARNING_FIXES_ONLY:
+        learn.learningMode.setValue(LearningModeOption::FixesOnly);
+        break;
+    case SMARTKEY_LEARNING_OFF:
+        learn.learningMode.setValue(LearningModeOption::Off);
+        break;
+    default:
+        learn.learningMode.setValue(LearningModeOption::Full);
+        break;
+    }
+    switch (s.unknown_words_scope) {
+    case SMARTKEY_PASSIVE_SCOPE_EVERYWHERE:
+        learn.unknownWordsScope.setValue(PassiveScopeOption::Everywhere);
+        break;
+    case SMARTKEY_PASSIVE_SCOPE_PROSE_ONLY:
+        learn.unknownWordsScope.setValue(PassiveScopeOption::ProseOnly);
+        break;
+    default:
+        learn.unknownWordsScope.setValue(PassiveScopeOption::SkipBrowsers);
+        break;
+    }
+    learn.fixThreshold.setValue(
+        std::clamp(static_cast<int>(s.fix_threshold), 1, 5));
+    learn.unknownThreshold.setValue(
+        std::clamp(static_cast<int>(s.unknown_threshold), 0, 10));
+    learn.blockThreshold.setValue(
+        std::clamp(static_cast<int>(s.block_threshold), 1, 5));
+    learn.stagedTtlDays.setValue(
+        std::clamp(static_cast<int>(s.staged_ttl_days), 0, 365));
+    cfg.learning.setValue(learn);
 }
 
 SmartKeySettings extractSettingsFromConfig(const SmartKeyConfig &cfg) {
@@ -426,6 +459,37 @@ SmartKeySettings extractSettingsFromConfig(const SmartKeyConfig &cfg) {
         std::clamp(*cfg.diagnostics->nearMissRangePct, 0, 100));
     s.trace_log = *cfg.diagnostics->keyTrace;
     s.annotate_rules = *cfg.diagnostics->annotateRules;
+
+    switch (*cfg.learning->learningMode) {
+    case LearningModeOption::FixesOnly:
+        s.learning_mode = SMARTKEY_LEARNING_FIXES_ONLY;
+        break;
+    case LearningModeOption::Off:
+        s.learning_mode = SMARTKEY_LEARNING_OFF;
+        break;
+    default:
+        s.learning_mode = SMARTKEY_LEARNING_FULL;
+        break;
+    }
+    switch (*cfg.learning->unknownWordsScope) {
+    case PassiveScopeOption::Everywhere:
+        s.unknown_words_scope = SMARTKEY_PASSIVE_SCOPE_EVERYWHERE;
+        break;
+    case PassiveScopeOption::ProseOnly:
+        s.unknown_words_scope = SMARTKEY_PASSIVE_SCOPE_PROSE_ONLY;
+        break;
+    default:
+        s.unknown_words_scope = SMARTKEY_PASSIVE_SCOPE_SKIP_BROWSERS;
+        break;
+    }
+    s.fix_threshold = static_cast<uint8_t>(
+        std::clamp(*cfg.learning->fixThreshold, 1, 5));
+    s.unknown_threshold = static_cast<uint8_t>(
+        std::clamp(*cfg.learning->unknownThreshold, 0, 10));
+    s.block_threshold = static_cast<uint8_t>(
+        std::clamp(*cfg.learning->blockThreshold, 1, 5));
+    s.staged_ttl_days = static_cast<uint16_t>(
+        std::clamp(*cfg.learning->stagedTtlDays, 0, 365));
     return s;
 }
 
@@ -872,6 +936,15 @@ uint8_t SmartKeyAddon::classifyProfile(InputContext *ic,
             CapabilityFlag::Digit, CapabilityFlag::Number,
             CapabilityFlag::Dialable, CapabilityFlag::Disable})) {
         setReason("capability:numeric_or_disabled");
+        return SMARTKEY_PROFILE_BYPASS;
+    }
+    if (flags.test(CapabilityFlag::NoSpellCheck)) {
+        setReason("capability:no_spellcheck");
+        return SMARTKEY_PROFILE_BYPASS;
+    }
+    if (flags.testAny(CapabilityFlags{CapabilityFlag::Name, CapabilityFlag::Date,
+                                      CapabilityFlag::Time})) {
+        setReason("capability:name_or_datetime");
         return SMARTKEY_PROFILE_BYPASS;
     }
 

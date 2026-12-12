@@ -1448,6 +1448,13 @@ FCITX_CONFIG_ENUM_NAME(UnknownAppPolicyOption, "Built-in", "Off (Bypass)",
 enum class LogLevelOption { Interesting, All };
 FCITX_CONFIG_ENUM_NAME(LogLevelOption, "Important only", "Every word")
 
+enum class LearningModeOption { Full, FixesOnly, Off };
+FCITX_CONFIG_ENUM_NAME(LearningModeOption, "Full", "Fixes only", "Off")
+
+enum class PassiveScopeOption { Everywhere, SkipBrowsers, ProseOnly };
+FCITX_CONFIG_ENUM_NAME(PassiveScopeOption, "Everywhere", "Skip browsers",
+                       "Prose only")
+
 FCITX_CONFIGURATION(
     SmartKeyCorrectionConfig,
     OptionWithAnnotation<AggressivenessOption, ToolTipAnnotation> strength{
@@ -1652,6 +1659,74 @@ FCITX_CONFIGURATION(
             "where it came from.")};)
 
 FCITX_CONFIGURATION(
+    SmartKeyLearningConfig,
+    OptionWithAnnotation<LearningModeOption, ToolTipAnnotation> learningMode{
+        this,
+        "LearningMode",
+        "Learning mode",
+        LearningModeOption::Full,
+        {},
+        {},
+        ToolTipAnnotation(
+            "Full learns fixes, blocks, and repeated new words. Fixes only "
+            "stops saving passive unknown words. Off keeps shields in memory "
+            "only.")};
+    OptionWithAnnotation<PassiveScopeOption, ToolTipAnnotation>
+        unknownWordsScope{
+            this,
+            "UnknownWordsScope",
+            "Learn new words in",
+            PassiveScopeOption::SkipBrowsers,
+            {},
+            {},
+            ToolTipAnnotation(
+                "Where repeated untouched unknown words can graduate into your "
+                "personal dictionary.")};
+    Option<int, IntConstrain, DefaultMarshaller<int>, ToolTipAnnotation>
+        fixThreshold{
+            this,
+            "FixThreshold",
+            "Fixes before learning",
+            2,
+            IntConstrain(1, 5),
+            {},
+            ToolTipAnnotation(
+                "How many deliberate manual fixes are needed before SmartKey "
+                "saves a rule (1-5).")};
+    Option<int, IntConstrain, DefaultMarshaller<int>, ToolTipAnnotation>
+        unknownThreshold{
+            this,
+            "UnknownThreshold",
+            "Uses before saving word",
+            3,
+            IntConstrain(0, 10),
+            {},
+            ToolTipAnnotation(
+                "How many untouched uses add an unknown word to your personal "
+                "dictionary (0 = off).")};
+    Option<int, IntConstrain, DefaultMarshaller<int>, ToolTipAnnotation>
+        blockThreshold{
+            this,
+            "BlockThreshold",
+            "Undos before blocking",
+            1,
+            IntConstrain(1, 5),
+            {},
+            ToolTipAnnotation(
+                "How many confirmed Backspace undos are needed before "
+                "permanently blocking a guess (1-5).")};
+    Option<int, IntConstrain, DefaultMarshaller<int>, ToolTipAnnotation>
+        stagedTtlDays{
+            this,
+            "StagedTtlDays",
+            "Forget pending counts (days)",
+            14,
+            IntConstrain(0, 365),
+            {},
+            ToolTipAnnotation(
+                "Days before unfinished learning counts expire (0 = never).")};)
+
+FCITX_CONFIGURATION(
     SmartKeyConfig,
     OptionWithAnnotation<bool, ToolTipAnnotation> enabled{
         this,
@@ -1669,6 +1744,7 @@ FCITX_CONFIGURATION(
     Option<SmartKeyCorrectionConfig> correction{this, "Correction",
                                                 "Correction"};
     Option<SmartKeyUndoConfig> undo{this, "Undo", "Undo"};
+    Option<SmartKeyLearningConfig> learning{this, "Learning", "Learning"};
     Option<SmartKeyVietnameseConfig> vietnamese{this, "Vietnamese",
                                                 "Vietnamese"};
     Option<SmartKeyAppsConfig> apps{this, "Apps", "Apps"};

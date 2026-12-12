@@ -73,8 +73,16 @@ typedef struct SmartKeySessionHandle SmartKeySessionHandle;
 #define SMARTKEY_LOG_LEVEL_INTERESTING 0
 #define SMARTKEY_LOG_LEVEL_ALL         1
 
+#define SMARTKEY_LEARNING_FULL       0
+#define SMARTKEY_LEARNING_FIXES_ONLY 1
+#define SMARTKEY_LEARNING_OFF        2
+
+#define SMARTKEY_PASSIVE_SCOPE_EVERYWHERE    0
+#define SMARTKEY_PASSIVE_SCOPE_SKIP_BROWSERS 1
+#define SMARTKEY_PASSIVE_SCOPE_PROSE_ONLY    2
+
 /*
- * Snapshot of all 20 canonical settings backed by `rules.toml`.
+ * Snapshot of all 26 canonical settings backed by `rules.toml`.
  * `near_miss_band_pct` maps integer `0..=100` to `0.00..=1.00`.
  */
 typedef struct SmartKeySettings {
@@ -98,6 +106,12 @@ typedef struct SmartKeySettings {
     uint8_t near_miss_band_pct;
     bool trace_log;
     bool annotate_rules;
+    uint8_t learning_mode;
+    uint8_t unknown_words_scope;
+    uint8_t fix_threshold;
+    uint8_t unknown_threshold;
+    uint8_t block_threshold;
+    uint16_t staged_ttl_days;
 } SmartKeySettings;
 
 /*

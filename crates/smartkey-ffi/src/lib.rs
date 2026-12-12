@@ -8,8 +8,8 @@ use std::slice;
 
 use smartkey_core::{
     Aggressiveness, AppProfile, Dialect, EventLogLevel, KeyInput, LangId, LatinScorer, LearnEvent,
-    LotusOptions, PackLexicon, Preset, RuleStore, SessionAction, SmartKeyEngine, SmartKeySession,
-    UndoMode, UserRuleView, W2uMode,
+    LearningMode, LotusOptions, PackLexicon, PassiveLearningScope, Preset, RuleStore,
+    SessionAction, SmartKeyEngine, SmartKeySession, UndoMode, UserRuleView, W2uMode,
 };
 
 pub const SMARTKEY_PRESET_BALANCED: u8 = 0;
@@ -54,6 +54,14 @@ pub const SMARTKEY_UNKNOWN_APP_PROSE: u8 = 4;
 pub const SMARTKEY_LOG_LEVEL_INTERESTING: u8 = 0;
 pub const SMARTKEY_LOG_LEVEL_ALL: u8 = 1;
 
+pub const SMARTKEY_LEARNING_FULL: u8 = 0;
+pub const SMARTKEY_LEARNING_FIXES_ONLY: u8 = 1;
+pub const SMARTKEY_LEARNING_OFF: u8 = 2;
+
+pub const SMARTKEY_PASSIVE_SCOPE_EVERYWHERE: u8 = 0;
+pub const SMARTKEY_PASSIVE_SCOPE_SKIP_BROWSERS: u8 = 1;
+pub const SMARTKEY_PASSIVE_SCOPE_PROSE_ONLY: u8 = 2;
+
 pub const SMARTKEY_W2U_DISABLED: u8 = 0;
 pub const SMARTKEY_W2U_NON_START: u8 = 1;
 pub const SMARTKEY_W2U_EVERYWHERE: u8 = 2;
@@ -81,6 +89,12 @@ pub struct SmartKeySettings {
     pub near_miss_band_pct: u8,
     pub trace_log: bool,
     pub annotate_rules: bool,
+    pub learning_mode: u8,
+    pub unknown_words_scope: u8,
+    pub fix_threshold: u8,
+    pub unknown_threshold: u8,
+    pub block_threshold: u8,
+    pub staged_ttl_days: u16,
 }
 
 #[repr(C)]
@@ -466,6 +480,20 @@ fn snapshot_settings(store: &RuleStore) -> SmartKeySettings {
         near_miss_band_pct: (c.diagnostics.near_miss_band.clamp(0.0, 1.0) * 100.0).round() as u8,
         trace_log: c.diagnostics.trace_log,
         annotate_rules: c.diagnostics.annotate_rules,
+        learning_mode: match c.learning.mode {
+            LearningMode::Full => SMARTKEY_LEARNING_FULL,
+            LearningMode::FixesOnly => SMARTKEY_LEARNING_FIXES_ONLY,
+            LearningMode::Off => SMARTKEY_LEARNING_OFF,
+        },
+        unknown_words_scope: match c.learning.unknown_words_scope {
+            PassiveLearningScope::Everywhere => SMARTKEY_PASSIVE_SCOPE_EVERYWHERE,
+            PassiveLearningScope::SkipBrowsers => SMARTKEY_PASSIVE_SCOPE_SKIP_BROWSERS,
+            PassiveLearningScope::ProseOnly => SMARTKEY_PASSIVE_SCOPE_PROSE_ONLY,
+        },
+        fix_threshold: c.learning.fix_threshold.clamp(1, 5) as u8,
+        unknown_threshold: c.learning.unknown_threshold.clamp(0, 10) as u8,
+        block_threshold: c.learning.block_threshold.clamp(1, 5) as u8,
+        staged_ttl_days: c.learning.staged_ttl_days.clamp(0, 365) as u16,
     }
 }
 
@@ -478,6 +506,12 @@ fn validate_settings(s: &SmartKeySettings) -> Result<(), ()> {
         || !(100..=60_000).contains(&s.undo_window_ms)
         || s.keep_days > 3650
         || s.near_miss_band_pct > 100
+        || s.learning_mode > SMARTKEY_LEARNING_OFF
+        || s.unknown_words_scope > SMARTKEY_PASSIVE_SCOPE_PROSE_ONLY
+        || !(1..=5).contains(&s.fix_threshold)
+        || s.unknown_threshold > 10
+        || !(1..=5).contains(&s.block_threshold)
+        || s.staged_ttl_days > 365
     {
         return Err(());
     }
@@ -633,6 +667,39 @@ pub unsafe extern "C" fn smartkey_engine_apply_settings(
             cur.annotate_rules,
             next.annotate_rules,
         );
+        if cur.learning_mode != next.learning_mode {
+            let v = match next.learning_mode {
+                SMARTKEY_LEARNING_FULL => "full",
+                SMARTKEY_LEARNING_FIXES_ONLY => "fixes_only",
+                SMARTKEY_LEARNING_OFF => "off",
+                _ => return false,
+            };
+            updates.push(("learning.mode", v.to_string()));
+        }
+        if cur.unknown_words_scope != next.unknown_words_scope {
+            let v = match next.unknown_words_scope {
+                SMARTKEY_PASSIVE_SCOPE_EVERYWHERE => "everywhere",
+                SMARTKEY_PASSIVE_SCOPE_SKIP_BROWSERS => "skip_browsers",
+                SMARTKEY_PASSIVE_SCOPE_PROSE_ONLY => "prose_only",
+                _ => return false,
+            };
+            updates.push(("learning.unknown_words_scope", v.to_string()));
+        }
+        if cur.fix_threshold != next.fix_threshold {
+            updates.push(("learning.fix_threshold", next.fix_threshold.to_string()));
+        }
+        if cur.unknown_threshold != next.unknown_threshold {
+            updates.push((
+                "learning.unknown_threshold",
+                next.unknown_threshold.to_string(),
+            ));
+        }
+        if cur.block_threshold != next.block_threshold {
+            updates.push(("learning.block_threshold", next.block_threshold.to_string()));
+        }
+        if cur.staged_ttl_days != next.staged_ttl_days {
+            updates.push(("learning.staged_ttl_days", next.staged_ttl_days.to_string()));
+        }
 
         if updates.is_empty() {
             return true;
@@ -1997,13 +2064,19 @@ mod tests {
         assert_eq!(s.unknown_app_policy, SMARTKEY_UNKNOWN_APP_DEFAULT);
         assert_eq!(s.keep_days, 14);
         assert_eq!(s.near_miss_band_pct, 50);
+        assert_eq!(s.learning_mode, SMARTKEY_LEARNING_FULL);
+        assert_eq!(s.unknown_words_scope, SMARTKEY_PASSIVE_SCOPE_SKIP_BROWSERS);
+        assert_eq!(s.fix_threshold, 2);
+        assert_eq!(s.unknown_threshold, 3);
+        assert_eq!(s.block_threshold, 1);
+        assert_eq!(s.staged_ttl_days, 14);
 
         // No-op apply must not rewrite rules.toml.
         let before_noop = std::fs::read_to_string(&rules).unwrap();
         assert!(unsafe { smartkey_engine_apply_settings(eng, &s) });
         assert_eq!(std::fs::read_to_string(&rules).unwrap(), before_noop);
 
-        // Flip all 20 fields and round-trip.
+        // Flip all 26 fields and round-trip.
         let updated = SmartKeySettings {
             enabled: false,
             aggressiveness: SMARTKEY_AGGRESSIVENESS_AGGRESSIVE,
@@ -2025,6 +2098,12 @@ mod tests {
             near_miss_band_pct: 35,
             trace_log: true,
             annotate_rules: false,
+            learning_mode: SMARTKEY_LEARNING_FIXES_ONLY,
+            unknown_words_scope: SMARTKEY_PASSIVE_SCOPE_PROSE_ONLY,
+            fix_threshold: 4,
+            unknown_threshold: 6,
+            block_threshold: 2,
+            staged_ttl_days: 30,
         };
         assert!(unsafe { smartkey_engine_apply_settings(eng, &updated) });
         let after_apply = std::fs::read_to_string(&rules).unwrap();
@@ -2043,6 +2122,12 @@ mod tests {
         assert!(!unsafe { smartkey_engine_apply_settings(eng, &bad) });
         bad = updated;
         bad.near_miss_band_pct = 101;
+        assert!(!unsafe { smartkey_engine_apply_settings(eng, &bad) });
+        bad = updated;
+        bad.fix_threshold = 0;
+        assert!(!unsafe { smartkey_engine_apply_settings(eng, &bad) });
+        bad = updated;
+        bad.staged_ttl_days = 400;
         assert!(!unsafe { smartkey_engine_apply_settings(eng, &bad) });
         assert!(!unsafe { smartkey_engine_get_settings(eng, ptr::null_mut()) });
         assert!(!unsafe { smartkey_engine_apply_settings(eng, ptr::null()) });

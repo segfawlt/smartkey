@@ -39,7 +39,8 @@ pub use store::{
 };
 pub use types::{
     Aggressiveness, AppProfile, Candidate, Dialect, EvalOutcome, Explanation, InputOrigin, LangId,
-    MatchKind, ScorerConfig, SpaceHabitKind, UndoMode,
+    LearningConfig, LearningMode, MatchKind, PassiveLearningScope, ScorerConfig, SpaceHabitKind,
+    UndoMode,
 };
 pub use vi_telex::{
     has_any_vietnamese_rune, is_impossible_standalone_vi_syllable, is_vietnamese_dict_word,

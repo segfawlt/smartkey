@@ -13,8 +13,9 @@ use smartkey_core::{
 };
 
 use crate::{
-    collect_staged_entries, detect_fcitx5_module_so, detect_fcitx5_running, detect_ibus_running,
-    format_age_ago, inspect_im_environment, load_rule_store_mut, load_rule_store_readonly,
+    collect_staged_entries_with_config, detect_fcitx5_module_so, detect_fcitx5_running,
+    detect_ibus_running, format_age_ago, inspect_im_environment, load_rule_store_mut,
+    load_rule_store_readonly,
 };
 
 use super::ops::{
@@ -31,7 +32,7 @@ use super::types::{
     INSPECT_PCT_MIN, MAX_ALMOST, MAX_HISTORY, MAX_SEEN_APPS, MIN_TERM_HEIGHT, MIN_TERM_WIDTH,
     SIDEBAR_MIN_HEIGHT, SIDEBAR_MIN_TOTAL, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN, SPLIT_PCT_MAX,
     SPLIT_PCT_MIN, TOAST_ERROR_TTL, TOAST_STATUS_TTL, UNDO_SPECS, UNLISTED_SPEC,
-    VIETNAMESE_SPECS,
+    VIETNAMESE_SPECS, LEARNING_SPECS,
 };
 
 pub(crate) struct App {
@@ -416,7 +417,11 @@ impl App {
                 _ => String::new(),
             })
             .collect();
-        let staged = collect_staged_entries(store.state());
+        let staged = collect_staged_entries_with_config(
+            store.state(),
+            store.learning_config(),
+            current_epoch_ms(),
+        );
         let mut almost: Vec<(u32, ReviewItem)> = Vec::new();
         let mut already = 0usize;
         for s in &staged {
@@ -644,6 +649,8 @@ impl App {
         rows.extend(CORRECTION_SPECS.iter().copied().map(SettingsRow::Setting));
         rows.push(SettingsRow::Header("Undo"));
         rows.extend(UNDO_SPECS.iter().copied().map(SettingsRow::Setting));
+        rows.push(SettingsRow::Header("Learning"));
+        rows.extend(LEARNING_SPECS.iter().copied().map(SettingsRow::Setting));
         rows.push(SettingsRow::Header("Vietnamese"));
         rows.extend(VIETNAMESE_SPECS.iter().copied().map(SettingsRow::Setting));
         rows.push(SettingsRow::Header("Apps you typed in recently"));

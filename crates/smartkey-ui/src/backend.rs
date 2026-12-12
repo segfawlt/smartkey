@@ -12,13 +12,14 @@ use super::ops::{
     collect_rules, collect_seen_apps, describe_event, describe_staged_rich, staged_already_active,
 };
 use super::platform::{
-    collect_staged_entries, detect_fcitx5_module_so, detect_fcitx5_running, detect_ibus_running,
-    format_age_ago, inspect_im_environment, load_rule_store_mut, load_rule_store_readonly,
+    collect_staged_entries_with_config, detect_fcitx5_module_so, detect_fcitx5_running,
+    detect_ibus_running, format_age_ago, inspect_im_environment, load_rule_store_mut,
+    load_rule_store_readonly,
 };
 use super::types::{
     ActivityRow, DictRow, DictSection, ReviewItem, ReviewSection, RuleEntry, RuleKind, SettingsRow,
-    StoreOp, ACTIVITY_MAX_ROWS, ACTIVITY_WINDOW_MS, CORRECTION_SPECS, DIAGNOSTIC_SPECS, MAX_ALMOST,
-    MAX_SEEN_APPS, UNDO_SPECS, UNLISTED_SPEC, VIETNAMESE_SPECS,
+    StoreOp, ACTIVITY_MAX_ROWS, ACTIVITY_WINDOW_MS, CORRECTION_SPECS, DIAGNOSTIC_SPECS,
+    LEARNING_SPECS, MAX_ALMOST, MAX_SEEN_APPS, UNDO_SPECS, UNLISTED_SPEC, VIETNAMESE_SPECS,
 };
 
 #[derive(Debug, Clone)]
@@ -244,7 +245,11 @@ pub fn build_review(
             _ => String::new(),
         })
         .collect();
-    let staged = collect_staged_entries(store.state());
+    let staged = collect_staged_entries_with_config(
+        store.state(),
+        store.learning_config(),
+        current_epoch_ms(),
+    );
     let mut almost: Vec<(u32, ReviewItem)> = Vec::new();
     let mut already = 0usize;
     for s in &staged {
@@ -428,6 +433,8 @@ pub fn build_settings(
     rows.extend(CORRECTION_SPECS.iter().copied().map(SettingsRow::Setting));
     rows.push(SettingsRow::Header("Undo"));
     rows.extend(UNDO_SPECS.iter().copied().map(SettingsRow::Setting));
+    rows.push(SettingsRow::Header("Learning"));
+    rows.extend(LEARNING_SPECS.iter().copied().map(SettingsRow::Setting));
     rows.push(SettingsRow::Header("Vietnamese"));
     rows.extend(VIETNAMESE_SPECS.iter().copied().map(SettingsRow::Setting));
     rows.push(SettingsRow::Header("Apps you typed in recently"));

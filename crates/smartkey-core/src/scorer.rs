@@ -1064,6 +1064,9 @@ impl LatinScorer {
                 self.lexicon
                     .search_fuzzy(&core_lower, dist, &mut fuzzy_hits);
                 for (w, meta) in fuzzy_hits {
+                    if meta.is_offensive() || !self.lexicon.is_valid_meta(meta, config.dialect) {
+                        continue;
+                    }
                     let mapped = self.lexicon.map_dialect(&w, config.dialect);
                     let freq = if mapped == w {
                         self.lexicon.effective_freq_meta(meta, config.dialect)
@@ -1143,6 +1146,13 @@ impl LatinScorer {
                     continue;
                 }
                 let mapped = self.lexicon.map_dialect(&entry.word, config.dialect);
+                if self
+                    .lexicon
+                    .lookup_word(mapped)
+                    .is_some_and(|m| m.is_offensive() || !self.lexicon.is_valid_meta(m, config.dialect))
+                {
+                    continue;
+                }
                 // When >=88% of letters match in a long word (`hstiautoin -> situation`), or >=85%
                 // on 12+ char words (`implementintion -> implementation`), cap effective scramble cost
                 // so multiple local slips don't drown out an unmistakable character-bag match.
@@ -1344,6 +1354,8 @@ impl LatinScorer {
             };
             if !self.lexicon.is_valid_meta(m1, config.dialect)
                 || !self.lexicon.is_valid_meta(m2, config.dialect)
+                || m1.is_offensive()
+                || m2.is_offensive()
             {
                 continue;
             }

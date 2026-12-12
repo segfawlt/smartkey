@@ -356,7 +356,19 @@ impl EventLog {
         };
 
         let path = dir.join(format!("events-{date}.jsonl"));
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut file) = opts.open(&path) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            }
             let _ = writeln!(file, "{line}");
         }
     }
@@ -656,6 +668,42 @@ mod tests {
         assert!(!fresh_trace.exists());
         assert!(!fresh_trace_rot.exists());
         assert!(!fresh_events.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn event_log_file_permissions_are_owner_only_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "smartkey_evlog_perm_{}_{}",
+            std::process::id(),
+            current_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut log = EventLog::new();
+        log.set_dir(Some(dir.clone()));
+        let cfg = DiagnosticsConfig::default();
+        log.record(
+            &cfg,
+            "en",
+            &DiagnosticEvent::AutocorrectApplied {
+                typed: "teh".to_string(),
+                applied: "the".to_string(),
+                kind: crate::types::MatchKind::KnownTypoDict,
+                total_count: 1,
+            },
+        );
+        let log_file = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "jsonl"))
+            .expect("expected jsonl file");
+        let mode = fs::metadata(&log_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
 
         let _ = fs::remove_dir_all(&dir);
     }

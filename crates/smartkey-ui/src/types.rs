@@ -528,6 +528,16 @@ pub const STRENGTH: &[(&str, &str)] = &[
 pub const SPELLING: &[(&str, &str)] = &[("mixed", "US + UK"), ("en_US", "US"), ("en_GB", "UK")];
 pub const UNDO_MODE: &[(&str, &str)] =
     &[("step", "stepwise"), ("immediate", "instant"), ("off", "off")];
+pub const LEARNING_MODE: &[(&str, &str)] = &[
+    ("full", "full"),
+    ("fixes_only", "fixes only"),
+    ("off", "off"),
+];
+pub const PASSIVE_SCOPE: &[(&str, &str)] = &[
+    ("everywhere", "everywhere"),
+    ("skip_browsers", "skip browsers"),
+    ("prose_only", "prose only"),
+];
 pub const LOG_DETAIL: &[(&str, &str)] = &[("interesting", "important only"), ("all", "every word")];
 pub const UNLISTED: &[(&str, &str)] = &[
     ("default", "built-in"),
@@ -611,6 +621,69 @@ pub const UNDO_SPECS: &[SettingSpec] = &[
             max: 60_000.0,
             decimals: 0,
             unit: "ms",
+        },
+    },
+];
+
+pub const LEARNING_SPECS: &[SettingSpec] = &[
+    SettingSpec {
+        key: "learning.mode",
+        label: "Learning mode",
+        help: "Full learns fixes, blocks, and repeated new words. Fixes only skips passive unknown words. Off keeps shields in memory only.",
+        control: Control::Choice(LEARNING_MODE),
+    },
+    SettingSpec {
+        key: "learning.unknown_words_scope",
+        label: "Learn new words in",
+        help: "Controls where repeated untouched unknown words can graduate into your personal dictionary.",
+        control: Control::Choice(PASSIVE_SCOPE),
+    },
+    SettingSpec {
+        key: "learning.fix_threshold",
+        label: "Fixes before learning",
+        help: "How many deliberate manual fixes are needed before SmartKey saves a rule (1-5).",
+        control: Control::Number {
+            step: 1.0,
+            min: 1.0,
+            max: 5.0,
+            decimals: 0,
+            unit: "x",
+        },
+    },
+    SettingSpec {
+        key: "learning.unknown_threshold",
+        label: "Uses before saving word",
+        help: "How many untouched uses add an unknown word to your personal dictionary (0 disables it).",
+        control: Control::Number {
+            step: 1.0,
+            min: 0.0,
+            max: 10.0,
+            decimals: 0,
+            unit: "x",
+        },
+    },
+    SettingSpec {
+        key: "learning.block_threshold",
+        label: "Undos before blocking",
+        help: "How many confirmed Backspace undos are needed before permanently blocking a guess (1-5).",
+        control: Control::Number {
+            step: 1.0,
+            min: 1.0,
+            max: 5.0,
+            decimals: 0,
+            unit: "x",
+        },
+    },
+    SettingSpec {
+        key: "learning.staged_ttl_days",
+        label: "Forget pending counts",
+        help: "Days before unfinished staged learning counts expire (0 keeps them forever).",
+        control: Control::Number {
+            step: 1.0,
+            min: 0.0,
+            max: 365.0,
+            decimals: 0,
+            unit: "days",
         },
     },
 ];

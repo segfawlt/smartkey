@@ -5,10 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use proptest::prelude::*;
 use serde::Deserialize;
 use smartkey_core::{
-    apply_key_to_buffer, Candidate, DiagnosticEvent, EvalContext, EvalOutcome, KeyInput, LangId,
-    LearnEvent, MatchKind, Preset, RuleStore, SessionAction, SkipReason, SmartKeyEngine,
-    SmartKeySession, SpaceHabitKind, UndoResolution, UserRuleView,
+    apply_key_to_buffer, build_pack_from_dir, sha256_hex, AppProfile, Candidate, DiagnosticEvent,
+    EvalContext, EvalOutcome, KeyInput, LangId, LanguageScorer, LatinScorer, LearnEvent, MatchKind,
+    PackBuildOptions, PackLexicon, Preset, RuleStore, ScorerConfig, SessionAction, SkipReason,
+    SmartKeyEngine, SmartKeySession, SpaceHabitKind, UndoResolution, UserRuleView,
 };
+
+static REG_NONCE: AtomicU64 = AtomicU64::new(1);
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2821,4 +2824,342 @@ fn vi_syllable_validation_untouched_guards_trailing_quote_and_ai_shift_slip() {
             } if replacement == "Is"
         ));
     }
+}
+
+#[test]
+fn offensive_words_never_graduate_or_autocorrect_via_fuzzy_or_space_split() {
+    use smartkey_core::learner::{record_manual_edit, record_manual_space_split, record_untouched_unknown};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "smartkey_offensive_guard_{}_{}",
+        std::process::id(),
+        REG_NONCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let en_us = " word=the,f=240\n word=badword,f=230,possibly_offensive=true\n";
+    fs::write(tmp_dir.join("us.combined"), en_us).unwrap();
+    fs::write(tmp_dir.join("bigrams.txt"), "the badword 99999999\n").unwrap();
+    let pack_toml = format!(
+        "[pack]\ncode = \"en\"\nversion = \"0.3.0\"\nformat_version = 3\ntier = \"data\"\nlicense = \"GPL-3.0-or-later\"\n\n\
+         [variants.en_US]\nfreq_slot = 0\ndefault = true\n\n\
+         [sources.en_us]\nformat = \"aosp_combined\"\npath = \"us.combined\"\nsha256 = \"{}\"\nlicense = \"Apache-2.0\"\nvariants = [\"en_US\"]\n\n\
+         [sources.bigrams]\nformat = \"bigram_counts\"\npath = \"bigrams.txt\"\nsha256 = \"{}\"\nlicense = \"MIT\"\n\n\
+         [rules]\nfunction_words = [\"the\"]\n",
+        sha256_hex(en_us.as_bytes()),
+        sha256_hex("the badword 99999999\n".as_bytes()),
+    );
+    fs::write(tmp_dir.join("pack.toml"), pack_toml).unwrap();
+    let built = build_pack_from_dir(&tmp_dir, &PackBuildOptions::default()).unwrap();
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    let lex = PackLexicon::from_owned_bytes(built.bytes).unwrap();
+    let scorer = LatinScorer::new(lex);
+    let mut store = RuleStore::in_memory(Preset::Balanced);
+
+    // 1. Fuzzy lexicon and high-bigram missed-space splits never suggest `badword`.
+    let cfg = ScorerConfig::default();
+    let empty_view = store.view_for("en");
+    assert!(matches!(
+        scorer.evaluate("badwrod", &EvalContext::default(), &cfg, &empty_view),
+        EvalOutcome::Unchanged { .. }
+    ));
+    assert!(matches!(
+        scorer.evaluate("thebadword", &EvalContext::default(), &cfg, &empty_view),
+        EvalOutcome::Unchanged { .. }
+    ));
+
+    // 2. Learner blocks graduating `badword` via manual edit, untouched_3x, and space split.
+    let en = LangId::en();
+    let ev_edit = record_manual_edit(&mut store, Some(scorer.lexicon()), &en, None, "badwrod", "badword");
+    assert_eq!(ev_edit, LearnEvent::Ignored(SkipReason::TargetNotValidWord));
+    for _ in 0..3 {
+        assert_eq!(
+            record_untouched_unknown(&mut store, Some(scorer.lexicon()), &en, "badword"),
+            LearnEvent::None
+        );
+    }
+    for _ in 0..2 {
+        let evs = record_manual_space_split(
+            &mut store,
+            Some(scorer.lexicon()),
+            &en,
+            "thebadword",
+            "the",
+            "badword",
+            None,
+            true,
+        );
+        assert!(evs.is_empty());
+    }
+    assert!(!store.compiled().corrections.contains_key("badwrod"));
+    assert!(!store.compiled().corrections.contains_key("thebadword"));
+    assert!(!store.compiled().personal_dict.contains("badword"));
+}
+
+#[test]
+fn manual_corrections_survive_undo_and_machine_context_rules_demote_cleanly() {
+    let dir = std::env::temp_dir().join(format!(
+        "smartkey_manual_vs_ctx_{}_{}",
+        std::process::id(),
+        REG_NONCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let rules_path = dir.join("rules.toml");
+    let state_path = dir.join("learner_state.json");
+
+    let mut store = RuleStore::load_or_init(rules_path.clone(), state_path, Preset::Balanced).unwrap();
+    store.set_user_correction(&LangId::en(), "teh", "the").unwrap();
+
+    // Machine-learned context correction (`"sent form" -> "from"`):
+    let mut engine = SmartKeyEngine::new_bundled(store).unwrap();
+    let mut session = SmartKeySession::new();
+    let mut buf = String::new();
+    feed_keys(&mut session, &mut engine, &mut buf, "sent form <CBS>from ");
+    buf.clear();
+    feed_keys(&mut session, &mut engine, &mut buf, "sent form <CBS>from ");
+    assert_eq!(
+        engine
+            .store()
+            .compiled()
+            .context_corrections
+            .get(&("sent".to_string(), "form".to_string()))
+            .map(String::as_str),
+        Some("from")
+    );
+
+    // 1. Undoing a manual `[corrections]` rule blocks the pair in `blocklist` WITHOUT deleting the manual rule.
+    buf.clear();
+    feed_keys(&mut session, &mut engine, &mut buf, "teh <BS><BS> ");
+    assert_eq!(buf, "teh ");
+    assert!(engine.store().is_pair_blocked("teh", "the"));
+    assert_eq!(
+        engine.store().compiled().corrections.get("teh").map(String::as_str),
+        Some("the"),
+        "manual RuleOrigin::Manual correction must remain in rules.toml (shadowed by blocklist)"
+    );
+
+    // 2. Undoing a machine-learned `[context_corrections]` rule deletes the learned rule on permanent block.
+    buf.clear();
+    feed_keys(&mut session, &mut engine, &mut buf, "sent form <BS><BS> ");
+    assert_eq!(buf, "sent form ");
+    assert!(!engine
+        .store()
+        .compiled()
+        .context_corrections
+        .contains_key(&("sent".to_string(), "form".to_string())));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn focus_loss_and_nav_do_not_permanently_block_unconfirmed_undo_or_partial_split() {
+    let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+    let mut session = SmartKeySession::new();
+    let mut buf = String::new();
+
+    // 1. Undo via BackSpace followed by NavOrClick (focus jump / paste shortcut) shields session only,
+    //    without permanently blocklisting ("alot", "a lot").
+    feed_keys(&mut session, &mut engine, &mut buf, "alot <BS><BS><NAV>");
+    assert!(engine.store().is_pair_blocked("alot", "a lot"));
+    assert!(!engine
+        .store()
+        .compiled()
+        .blocklist
+        .contains(&("alot".to_string(), "a lot".to_string())));
+    // Still shielded in the same session:
+    buf.clear();
+    feed_keys(&mut session, &mut engine, &mut buf, "alot ");
+    assert_eq!(buf, "alot ");
+
+    // 2. Same for FocusLost / reset():
+    let mut s2 = SmartKeySession::new();
+    let mut b2 = String::new();
+    feed_keys(&mut s2, &mut engine, &mut b2, "alot <BS><BS>");
+    let _ = s2.reset(&mut engine);
+    assert!(!engine
+        .store()
+        .compiled()
+        .blocklist
+        .contains(&("alot".to_string(), "a lot".to_string())));
+
+    // 3. Explicit Tab or Space still confirms permanent block (on a fresh unshielded engine):
+    let mut fresh_engine = SmartKeyEngine::in_memory_default().unwrap();
+    let mut s3 = SmartKeySession::new();
+    let mut b3 = String::new();
+    feed_keys(&mut s3, &mut fresh_engine, &mut b3, "alot <BS><BS>");
+    let _ = s3.process_key(&mut fresh_engine, KeyInput::Tab, 9_999);
+    assert!(fresh_engine
+        .store()
+        .compiled()
+        .blocklist
+        .contains(&("alot".to_string(), "a lot".to_string())));
+
+    // 4. Aborted PendingSplit followed by NavOrClick must not graduate `orig -> prefix`:
+    let mut s4 = SmartKeySession::new();
+    let mut b4 = String::new();
+    for _ in 0..2 {
+        feed_keys(&mut s4, &mut engine, &mut b4, "cantx <BS><BS><NAV>");
+    }
+    assert!(!engine.store().compiled().corrections.contains_key("cantx"));
+}
+
+#[test]
+fn mid_word_lang_switch_resets_composing_buffer() {
+    let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+    let mut session = SmartKeySession::new();
+    session.set_lang(LangId::vi());
+    let mut t = 100u64;
+    for ch in ['d', 'u', 'o', 'c'] {
+        let _ = session.process_key(&mut engine, KeyInput::Char(ch), t);
+        t += 20;
+    }
+    // Switching IM mid-word to English drops active raw Telex buffer rather than learning "duoc" in EN.
+    session.set_lang(LangId::en());
+    let _ = session.process_key(&mut engine, KeyInput::Char(' '), t + 20);
+    let _ = session.reset(&mut engine);
+    assert!(!engine
+        .store()
+        .state()
+        .untouched_unknowns
+        .contains_key("en:duoc"));
+}
+
+#[test]
+fn learning_config_modes_scopes_thresholds_and_ttl() {
+    use smartkey_core::learner::{record_manual_edit, record_untouched_unknown};
+    use smartkey_core::store::LearnerState;
+
+    let dir = std::env::temp_dir().join(format!(
+        "smartkey_learn_cfg_{}_{}",
+        std::process::id(),
+        REG_NONCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let rules_path = dir.join("rules.toml");
+    let state_path = dir.join("learner_state.json");
+    let store = RuleStore::load_or_init(rules_path.clone(), state_path.clone(), Preset::Balanced).unwrap();
+    let mut engine = SmartKeyEngine::new_bundled(store).unwrap();
+
+    // 1. Default `unknown_words_scope = skip_browsers`: Browser skips passive untouched_3x, Prose/Chat learn it.
+    let mut browser_sess = SmartKeySession::new();
+    browser_sess.set_profile(AppProfile::Browser);
+    let mut buf = String::new();
+    for _ in 0..3 {
+        feed_keys(&mut browser_sess, &mut engine, &mut buf, "zqbrowser ");
+    }
+    let _ = browser_sess.reset(&mut engine);
+    assert!(!engine.store().is_personal_word("zqbrowser"));
+
+    let mut chat_sess = SmartKeySession::new();
+    chat_sess.set_profile(AppProfile::Chat);
+    buf.clear();
+    for _ in 0..3 {
+        feed_keys(&mut chat_sess, &mut engine, &mut buf, "zqchatw ");
+    }
+    let _ = chat_sess.reset(&mut engine);
+    assert!(engine.store().is_personal_word("zqchatw"));
+
+    // 2. `unknown_words_scope = prose_only` skips Chat too:
+    engine
+        .store_mut()
+        .set_setting("learning.unknown_words_scope", "prose_only")
+        .unwrap();
+    buf.clear();
+    for _ in 0..3 {
+        feed_keys(&mut chat_sess, &mut engine, &mut buf, "zqchatonly ");
+    }
+    let _ = chat_sess.reset(&mut engine);
+    assert!(!engine.store().is_personal_word("zqchatonly"));
+
+    // 3. `learning.mode = fixes_only` blocks untouched_3x even in Prose while still learning manual fixes:
+    engine
+        .store_mut()
+        .set_settings_batch(&[
+            ("learning.mode", "fixes_only"),
+            ("learning.fix_threshold", "3"),
+            ("learning.block_threshold", "2"),
+        ])
+        .unwrap();
+    let en = LangId::en();
+    let lex = PackLexicon::from_bundled().unwrap();
+    for _ in 0..4 {
+        assert_eq!(
+            record_untouched_unknown(engine.store_mut(), Some(&lex), &en, "zqproseonly"),
+            LearnEvent::None
+        );
+    }
+    // `fix_threshold = 3`: 2x manual fixes still stage, 3rd graduates!
+    assert!(matches!(
+        record_manual_edit(engine.store_mut(), Some(&lex), &en, None, "fomr", "form"),
+        LearnEvent::StagedCorrection { count: 1, .. }
+    ));
+    assert!(matches!(
+        record_manual_edit(engine.store_mut(), Some(&lex), &en, None, "fomr", "form"),
+        LearnEvent::StagedCorrection { count: 2, .. }
+    ));
+    assert!(matches!(
+        record_manual_edit(engine.store_mut(), Some(&lex), &en, None, "fomr", "form"),
+        LearnEvent::GraduatedCorrection { .. }
+    ));
+
+    // `block_threshold = 2`: non-curated undo requires 2x across sessions before permanent blocklist!
+    let mut prose_sess = SmartKeySession::new();
+    buf.clear();
+    feed_keys(&mut prose_sess, &mut engine, &mut buf, "alot <BS><BS> ");
+    assert!(engine.store().is_pair_blocked("alot", "a lot"));
+    assert!(!engine
+        .store()
+        .compiled()
+        .blocklist
+        .contains(&("alot".to_string(), "a lot".to_string())));
+    drop(engine);
+    let reloaded_store =
+        RuleStore::load_or_init(rules_path.clone(), state_path.clone(), Preset::Balanced).unwrap();
+    let mut engine = SmartKeyEngine::new_bundled(reloaded_store).unwrap();
+    let mut prose_sess2 = SmartKeySession::new();
+    buf.clear();
+    feed_keys(&mut prose_sess2, &mut engine, &mut buf, "alot <BS><BS> ");
+    assert!(engine
+        .store()
+        .compiled()
+        .blocklist
+        .contains(&("alot".to_string(), "a lot".to_string())));
+
+    // 4. `learning.mode = off` never writes permanent rules or blocklist entries:
+    engine.store_mut().set_setting("learning.mode", "off").unwrap();
+    assert_eq!(
+        record_manual_edit(engine.store_mut(), Some(&lex), &en, None, "tpyo", "typo"),
+        LearnEvent::None
+    );
+    assert!(!engine.store().compiled().corrections.contains_key("tpyo"));
+
+    // 5. `staged_ttl_days` expires stale staged counters:
+    let mut st = LearnerState::default();
+    let day0 = 1_700_000_000_000u64;
+    let (c1, exp1) = LearnerState::bump_staged_with_ttl(
+        &mut st.staged_corrections,
+        &mut st.staged_timestamps_ms,
+        "en:fomr->form",
+        "corr",
+        1,
+        day0,
+        14,
+    );
+    assert_eq!((c1, exp1), (1, false));
+    let day15 = day0 + 15 * 86_400_000;
+    let (c2, exp2) = LearnerState::bump_staged_with_ttl(
+        &mut st.staged_corrections,
+        &mut st.staged_timestamps_ms,
+        "en:fomr->form",
+        "corr",
+        1,
+        day15,
+        14,
+    );
+    assert_eq!((c2, exp2), (1, true));
+
+    let _ = fs::remove_dir_all(&dir);
 }

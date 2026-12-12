@@ -150,7 +150,7 @@ impl App {
                 Some(SettingsRow::Setting(spec)) => (spec.label.to_string(), spec.help.to_string()),
                 Some(SettingsRow::App { app, .. }) => (
                     app.clone(),
-                    "Choose how SmartKey treats this app. Off means it never touches your typing there; Browser skips address bars and password fields. Press Enter for the list or ←→ to cycle.".to_string(),
+                    "Choose how SmartKey treats this app. Off means it never touches your typing there; Browser skips flagged URL/password fields and passive new-word learning by default. Press Enter for the list or ←→ to cycle.".to_string(),
                 ),
                 _ => (String::new(), String::new()),
             };

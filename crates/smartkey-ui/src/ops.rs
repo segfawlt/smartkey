@@ -351,6 +351,9 @@ fn snapshot_staged_entry(
             .staged_telex_passthrough
             .get(key)
             .copied()
+            .into_iter()
+            .chain(st.staged_telex_repairs.get(key).copied())
+            .max()
             .map(|c| (c, None)),
         _ => None,
     }

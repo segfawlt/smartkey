@@ -33,10 +33,12 @@ pub(crate) enum CliError {
 
 pub(crate) type CliResult = Result<(), CliError>;
 
+#[cfg(test)]
+pub(crate) use smartkey_ui::platform::collect_staged_entries;
 pub(crate) use smartkey_ui::platform::{
-    collect_staged_entries, default_config_dir, detect_fcitx5_module_so, detect_fcitx5_running,
-    detect_ibus_component, detect_ibus_engine_bin, detect_ibus_running, format_age_ago,
-    inspect_im_environment, notify_fcitx5_reload, StagedEntryJson,
+    collect_staged_entries_with_config, default_config_dir, detect_fcitx5_module_so,
+    detect_fcitx5_running, detect_ibus_component, detect_ibus_engine_bin, detect_ibus_running,
+    format_age_ago, inspect_im_environment, notify_fcitx5_reload, StagedEntryJson,
 };
 
 pub(crate) fn load_rule_store_mut(dir: &Path, preset: Preset) -> Result<RuleStore, CliError> {
@@ -1219,7 +1221,11 @@ fn cmd_rules(args: &[String]) -> CliResult {
                 )));
             }
             let (store, initialized) = load_rule_store_readonly(&dir, Preset::Balanced)?;
-            let mut staged = collect_staged_entries(store.state());
+            let mut staged = collect_staged_entries_with_config(
+                store.state(),
+                store.learning_config(),
+                smartkey_core::event_log::current_epoch_ms(),
+            );
             staged.retain(|e| {
                 e.queue != "telex_passthrough"
                     || !store.compiled().telex_passthrough.contains(&e.key)
@@ -1609,7 +1615,7 @@ fn cmd_config(args: &[String]) -> CliResult {
                      smartkey config [list] [--json] [--dir <path>]\n  \
                      smartkey config get <key> [--json] [--dir <path>]\n  \
                      smartkey config set <key> <value> [--dir <path>]\n\n\
-                     Inspect or update [settings], [plugins], [diagnostics], and [app_profiles] keys in rules.toml."
+                     Inspect or update [settings], [learning], [plugins], [diagnostics], and [app_profiles] keys in rules.toml."
                 );
                 return Ok(());
             }

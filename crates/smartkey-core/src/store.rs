@@ -11,8 +11,8 @@ use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
 use crate::event_log::{current_epoch_ms, date_string, DiagnosticsConfig, EventLog, EventLogLevel};
 use crate::scorer::UserRuleView;
 use crate::types::{
-    Aggressiveness, AppProfile, Dialect, LangId, MatchKind, ScorerConfig, SpaceHabitKind,
-    UndoMode,
+    Aggressiveness, AppProfile, Dialect, LangId, LearningConfig, LearningMode, MatchKind,
+    PassiveLearningScope, ScorerConfig, SpaceHabitKind, UndoMode,
 };
 use crate::vi_telex::LotusOptions;
 
@@ -81,6 +81,15 @@ log_level = "interesting"       # "interesting" | "all" ("all" = every committed
 keep_days = 14                  # Prune logs older than N days (0 = keep forever)
 near_miss_band = 0.5            # Log declined unknowns scoring >= band * threshold
 annotate_rules = true           # Provenance comments on machine-learned rules.toml entries
+
+# Adaptive learning thresholds and passive-word guardrails.
+[learning]
+mode = "full"                   # "full" | "fixes_only" | "off"
+unknown_words_scope = "skip_browsers" # "everywhere" | "skip_browsers" | "prose_only"
+fix_threshold = 2               # 1..=5 manual fixes before graduating a rule
+unknown_threshold = 3           # 0..=10 untouched uses before saving a personal word (0 = off)
+block_threshold = 1             # 1..=5 confirmed undos before permanently blocking a pair
+staged_ttl_days = 14            # 0..=365 days before unfinished staged counts expire (0 = never)
 
 # Learned unigram typo repairs (graduated after 2x manual fixes).
 [corrections]
@@ -353,6 +362,10 @@ pub struct LearnerState {
     /// Preserves canonical casing (`"Hyprland"`, `"PyTorch"`, `"Domixi"`) while staging before `personal_dict` graduation.
     pub staged_personal_canonical: BTreeMap<String, String>,
     pub staged_telex_passthrough: BTreeMap<String, u32>,
+    /// Explicit Telex repair counts (`record_telex_passthrough_repair`), kept separate from passive TUI candidates.
+    pub staged_telex_repairs: BTreeMap<String, u32>,
+    /// Last-updated epoch ms per namespaced staged key (`"corr:..."`, `"ctx:..."`, `"undo:..."`, `"crej:..."`, `"unk:..."`, `"pt:..."`, `"ptrep:..."`).
+    pub staged_timestamps_ms: BTreeMap<String, u64>,
     pub trouble_words: BTreeMap<String, u32>,
     pub space_habits: SpaceHabitStats,
     /// Per-rule lifecycle metadata keyed by canonical rule stat key (`"fix:..."`, `"ctx:..."`, `"word:..."`, `"block:..."`, `"pt:..."`).
@@ -406,6 +419,112 @@ impl LearnerState {
             reason: reason.to_string(),
             count: 1,
         });
+    }
+
+    /// Returns true if `ns_key` has a recorded timestamp older than `ttl_days`.
+    /// Entries without a recorded timestamp do not expire so legacy/manual fixtures stay intact.
+    pub fn is_staged_expired(&self, ns_key: &str, now_ms: u64, ttl_days: u32) -> bool {
+        if ttl_days == 0 {
+            return false;
+        }
+        let ttl_ms = u64::from(ttl_days).saturating_mul(86_400_000);
+        self.staged_timestamps_ms
+            .get(ns_key)
+            .is_some_and(|&ts| now_ms > ts && (now_ms - ts) > ttl_ms)
+    }
+
+    /// Increments a staged counter with TTL expiry; returns `(new_count, was_expired_reset)`.
+    pub fn bump_staged_with_ttl(
+        map: &mut BTreeMap<String, u32>,
+        timestamps: &mut BTreeMap<String, u64>,
+        key: &str,
+        ns_prefix: &str,
+        delta: u32,
+        now_ms: u64,
+        ttl_days: u32,
+    ) -> (u32, bool) {
+        let ns_key = format!("{ns_prefix}:{key}");
+        let mut expired = false;
+        if ttl_days > 0 {
+            let ttl_ms = u64::from(ttl_days).saturating_mul(86_400_000);
+            if timestamps
+                .get(&ns_key)
+                .is_some_and(|&ts| now_ms > ts && (now_ms - ts) > ttl_ms)
+            {
+                map.remove(key);
+                expired = true;
+            }
+        }
+        timestamps.insert(ns_key, now_ms);
+        let entry = map.entry(key.to_string()).or_insert(0);
+        *entry = entry.saturating_add(delta);
+        (*entry, expired)
+    }
+
+    /// Sweeps expired staged entries older than `ttl_days`. Returns true if any map changed.
+    pub fn prune_expired_staged(&mut self, now_ms: u64, ttl_days: u32) -> bool {
+        if ttl_days == 0 {
+            return false;
+        }
+        let ttl_ms = u64::from(ttl_days).saturating_mul(86_400_000);
+        let is_expired = |timestamps: &BTreeMap<String, u64>, ns_key: &str| {
+            timestamps
+                .get(ns_key)
+                .is_some_and(|&ts| now_ms > ts && (now_ms - ts) > ttl_ms)
+        };
+        let mut changed = false;
+        let timestamps = &self.staged_timestamps_ms;
+        let mut expired_ns_keys = Vec::new();
+
+        let mut prune_map = |map: &mut BTreeMap<String, u32>, prefix: &str, only_colon: bool| {
+            let dead: Vec<String> = map
+                .keys()
+                .filter(|k| (!only_colon || k.contains(':')) && is_expired(timestamps, &format!("{prefix}:{k}")))
+                .cloned()
+                .collect();
+            for k in dead {
+                map.remove(&k);
+                expired_ns_keys.push(format!("{prefix}:{k}"));
+                changed = true;
+            }
+        };
+
+        prune_map(&mut self.staged_corrections, "corr", false);
+        prune_map(&mut self.staged_context, "ctx", false);
+        prune_map(&mut self.staged_undo_keep, "undo", false);
+        prune_map(&mut self.staged_telex_passthrough, "pt", false);
+        prune_map(&mut self.staged_telex_repairs, "ptrep", false);
+
+        let dead_crej: Vec<String> = self
+            .staged_contraction_rejects
+            .keys()
+            .filter(|k| is_expired(timestamps, &format!("crej:{k}")))
+            .cloned()
+            .collect();
+        for k in dead_crej {
+            self.staged_contraction_rejects.remove(&k);
+            self.staged_contraction_reject_applied_at.remove(&k);
+            expired_ns_keys.push(format!("crej:{k}"));
+            changed = true;
+        }
+
+        let dead_unk: Vec<String> = self
+            .untouched_unknowns
+            .keys()
+            .filter(|k| k.contains(':') && is_expired(timestamps, &format!("unk:{k}")))
+            .cloned()
+            .collect();
+        for k in dead_unk {
+            self.untouched_unknowns.remove(&k);
+            self.staged_personal_canonical.remove(&k);
+            expired_ns_keys.push(format!("unk:{k}"));
+            changed = true;
+        }
+
+        for ns_key in expired_ns_keys {
+            self.staged_timestamps_ms.remove(&ns_key);
+        }
+        changed
     }
 }
 
@@ -739,6 +858,7 @@ pub struct CompiledRules {
     pub undo_window_ms: u64,
     pub undo_mode: UndoMode,
     pub scorer_config: ScorerConfig,
+    pub learning: LearningConfig,
     pub diagnostics: DiagnosticsConfig,
     pub app_profiles: AppProfileConfig,
     pub personal_dict: BTreeSet<String>,
@@ -815,11 +935,14 @@ pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     for _ in 0..16 {
         let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
         let candidate = parent_dir.join(format!(".{base}.tmp.{pid}.{nonce}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
             Ok(f) => {
                 opened = Some((candidate, f));
                 break;
@@ -1096,7 +1219,7 @@ impl RuleStore {
             salvage_safety_flags_from_broken_toml(&raw_toml, &mut compiled);
         }
 
-        let state: LearnerState = if state_path.exists() {
+        let mut state: LearnerState = if state_path.exists() {
             match fs::read(&state_path) {
                 Ok(raw_bytes) if !raw_bytes.iter().all(|b| b.is_ascii_whitespace()) => {
                     match serde_json::from_slice::<LearnerState>(&raw_bytes) {
@@ -1112,6 +1235,7 @@ impl RuleStore {
         } else {
             LearnerState::default()
         };
+        let swept = state.prune_expired_staged(current_epoch_ms(), compiled.learning.staged_ttl_days);
         let last_state_stamp = FileStamp::of(&state_path);
 
         // Discover sibling `$XDG_CONFIG_HOME/fcitx5/conf/lotus.conf` relative to `rules_path`
@@ -1130,7 +1254,7 @@ impl RuleStore {
             _ => (LotusOptions::default(), None),
         };
 
-        Ok(Self {
+        let mut store = Self {
             rules_path: Some(rules_path),
             state_path: Some(state_path),
             lock_path,
@@ -1151,7 +1275,17 @@ impl RuleStore {
             session_blocked_pairs: BTreeSet::new(),
             pending_personal_hits: BTreeMap::new(),
             pending_pack_notices: Vec::new(),
-        })
+        };
+        drop(_init_lock);
+        if swept {
+            let _ = store.with_file_lock(|this| {
+                this.sync_external_state_before_write();
+                this.state
+                    .prune_expired_staged(current_epoch_ms(), this.compiled.learning.staged_ttl_days);
+                this.flush_state()
+            });
+        }
+        Ok(store)
     }
 
     pub fn lotus_options(&self) -> LotusOptions {
@@ -1190,7 +1324,7 @@ impl RuleStore {
             salvage_safety_flags_from_broken_toml(raw, &mut compiled);
         }
 
-        let state: LearnerState = if state_path.exists() {
+        let mut state: LearnerState = if state_path.exists() {
             fs::read_to_string(&state_path)
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
@@ -1198,6 +1332,7 @@ impl RuleStore {
         } else {
             LearnerState::default()
         };
+        state.prune_expired_staged(current_epoch_ms(), compiled.learning.staged_ttl_days);
 
         let lotus_conf_path = rules_path
             .parent()
@@ -1306,6 +1441,29 @@ impl RuleStore {
 
     pub fn scorer_config_mut(&mut self) -> &mut ScorerConfig {
         &mut self.compiled.scorer_config
+    }
+
+    pub fn learning_config(&self) -> &LearningConfig {
+        &self.compiled.learning
+    }
+
+    pub fn learning_config_mut(&mut self) -> &mut LearningConfig {
+        &mut self.compiled.learning
+    }
+
+    pub fn record_skipped_if_logging(
+        &mut self,
+        lang: &str,
+        prev_word: Option<&str>,
+        orig: &str,
+        fixed: &str,
+        reason: &str,
+    ) {
+        if !self.compiled.diagnostics.event_log {
+            return;
+        }
+        self.state.record_skipped(lang, prev_word, orig, fixed, reason);
+        let _ = self.flush_state();
     }
 
     pub fn state(&self) -> &LearnerState {
@@ -2031,6 +2189,9 @@ impl RuleStore {
         best_score: f32,
         threshold: f32,
     ) {
+        if !self.compiled.diagnostics.event_log {
+            return;
+        }
         let word_t = word.trim();
         let word_l = word_t.to_lowercase();
         if word_l.is_empty() {
@@ -2172,6 +2333,9 @@ impl RuleStore {
             this.state.manual_fix_counts.clear();
             this.state.untouched_unknowns.clear();
             this.state.staged_personal_canonical.clear();
+            this.state
+                .staged_timestamps_ms
+                .retain(|k, _| !k.starts_with("unk:"));
             this.state.recent_events.clear();
             this.state.skipped_edits.clear();
             // Deliberately preserve `self.state.rule_stats` so `smartkey logs clear` never resets
@@ -2185,14 +2349,35 @@ impl RuleStore {
         self.with_file_lock(|this| {
             this.sync_external_state_before_write();
             let removed = match queue {
-                "fix" | "case_fix" => this.state.staged_corrections.remove(key).is_some(),
-                "context" => this.state.staged_context.remove(key).is_some(),
+                "fix" | "case_fix" => {
+                    this.state
+                        .staged_timestamps_ms
+                        .remove(&format!("corr:{key}"));
+                    this.state.staged_corrections.remove(key).is_some()
+                }
+                "context" => {
+                    this.state
+                        .staged_timestamps_ms
+                        .remove(&format!("ctx:{key}"));
+                    this.state.staged_context.remove(key).is_some()
+                }
                 "untouched_word" | "case_upgrade" => {
+                    this.state
+                        .staged_timestamps_ms
+                        .remove(&format!("unk:{key}"));
                     let r1 = this.state.untouched_unknowns.remove(key).is_some();
                     let r2 = this.state.staged_personal_canonical.remove(key).is_some();
                     r1 || r2
                 }
-                "telex_passthrough" => this.state.staged_telex_passthrough.remove(key).is_some(),
+                "telex_passthrough" => {
+                    this.state.staged_timestamps_ms.remove(&format!("pt:{key}"));
+                    this.state
+                        .staged_timestamps_ms
+                        .remove(&format!("ptrep:{key}"));
+                    let r1 = this.state.staged_telex_passthrough.remove(key).is_some();
+                    let r2 = this.state.staged_telex_repairs.remove(key).is_some();
+                    r1 || r2
+                }
                 _ => false,
             };
             if removed {
@@ -2216,12 +2401,23 @@ impl RuleStore {
     ) {
         self.with_file_lock(|this| {
             this.sync_external_edits_before_write();
+            this.sync_external_state_before_write();
             let mut modified = false;
             let mut state_changed = false;
 
-            if this.compiled.corrections.get(typed_lower).is_some_and(|t| {
-                t.eq_ignore_ascii_case(rejected_lower) || t.to_lowercase() == rejected_lower
-            }) {
+            let can_delete_fix = |state: &LearnerState, lang_id: &str| {
+                !origin.is_machine_learned()
+                    || state
+                        .rule_stats
+                        .get(&Self::stat_key_fix(lang_id, typed_lower))
+                        .is_some_and(|s| s.origin.is_machine_learned())
+            };
+
+            if can_delete_fix(&this.state, "en")
+                && this.compiled.corrections.get(typed_lower).is_some_and(|t| {
+                    t.eq_ignore_ascii_case(rejected_lower) || t.to_lowercase() == rejected_lower
+                })
+            {
                 this.compiled.corrections.remove(typed_lower);
                 if let Some(tbl) = this.doc.get_mut("corrections").and_then(Item::as_table_mut) {
                     tbl.remove(typed_lower);
@@ -2233,29 +2429,91 @@ impl RuleStore {
                 state_changed = true;
             }
 
-            for (lang_key, map) in &mut this.compiled.lang_corrections {
-                if map
-                    .get(typed_lower)
-                    .is_some_and(|t| t.to_lowercase() == rejected_lower)
-                {
+            let matching_lang_keys: Vec<String> = this
+                .compiled
+                .lang_corrections
+                .iter()
+                .filter(|(lang_key, map)| {
+                    can_delete_fix(&this.state, lang_key)
+                        && map
+                            .get(typed_lower)
+                            .is_some_and(|t| t.to_lowercase() == rejected_lower)
+                })
+                .map(|(lang_key, _)| lang_key.clone())
+                .collect();
+            for lang_key in matching_lang_keys {
+                if let Some(map) = this.compiled.lang_corrections.get_mut(&lang_key) {
                     map.remove(typed_lower);
-                    if let Some(corr_tbl) = this
-                        .doc
-                        .get_mut("lang")
-                        .and_then(Item::as_table_mut)
-                        .and_then(|t| t.get_mut(lang_key.as_str()))
-                        .and_then(Item::as_table_mut)
-                        .and_then(|t| t.get_mut("corrections"))
-                        .and_then(Item::as_table_mut)
-                    {
-                        corr_tbl.remove(typed_lower);
-                    }
+                }
+                if let Some(corr_tbl) = this
+                    .doc
+                    .get_mut("lang")
+                    .and_then(Item::as_table_mut)
+                    .and_then(|t| t.get_mut(lang_key.as_str()))
+                    .and_then(Item::as_table_mut)
+                    .and_then(|t| t.get_mut("corrections"))
+                    .and_then(Item::as_table_mut)
+                {
+                    corr_tbl.remove(typed_lower);
+                }
+                this.state
+                    .rule_stats
+                    .remove(&Self::stat_key_fix(&lang_key, typed_lower));
+                modified = true;
+                state_changed = true;
+            }
+
+            let matching_ctx_prevs: Vec<String> = this
+                .compiled
+                .context_corrections
+                .iter()
+                .filter(|((prev, orig), target)| {
+                    orig == typed_lower
+                        && target.to_lowercase() == rejected_lower
+                        && (!origin.is_machine_learned()
+                            || this
+                                .state
+                                .rule_stats
+                                .get(&Self::stat_key_ctx(prev, orig))
+                                .is_some_and(|s| s.origin.is_machine_learned()))
+                })
+                .map(|((prev, _), _)| prev.clone())
+                .collect();
+            for prev in matching_ctx_prevs {
+                if this.remove_context_correction_entry(&prev, typed_lower) {
                     this.state
                         .rule_stats
-                        .remove(&Self::stat_key_fix(lang_key, typed_lower));
+                        .remove(&Self::stat_key_ctx(&prev, typed_lower));
                     modified = true;
                     state_changed = true;
                 }
+            }
+
+            let pair_suffix = format!(":{typed_lower}->{rejected_lower}");
+            let ctx_suffix = format!("|{typed_lower}->{rejected_lower}");
+            let dead_corr: Vec<String> = this
+                .state
+                .staged_corrections
+                .keys()
+                .filter(|k| k.ends_with(&pair_suffix))
+                .cloned()
+                .collect();
+            for k in dead_corr {
+                this.state.staged_corrections.remove(&k);
+                this.state.staged_timestamps_ms.remove(&format!("corr:{k}"));
+                state_changed = true;
+            }
+            let dead_ctx: Vec<String> = this
+                .state
+                .staged_context
+                .keys()
+                .filter(|k| k.ends_with(&ctx_suffix))
+                .cloned()
+                .collect();
+            for k in dead_ctx {
+                this.state.staged_context.remove(&k);
+                this.state.staged_timestamps_ms.remove(&format!("ctx:{k}"));
+                state_changed = true;
             }
 
             let pair = (typed_lower.to_string(), rejected_lower.to_string());
@@ -2498,9 +2756,15 @@ impl RuleStore {
     pub fn clear_untouched_unknown(&mut self, lang: &LangId, word_lower: &str) {
         self.state.untouched_unknowns.remove(word_lower);
         let key = format!("{}:{word_lower}", lang.as_str());
+        let up_key = format!("case_upgrade:{}:{word_lower}", lang.as_str());
         self.state.untouched_unknowns.remove(&key);
+        self.state.untouched_unknowns.remove(&up_key);
         self.state.staged_personal_canonical.remove(word_lower);
         self.state.staged_personal_canonical.remove(&key);
+        self.state.staged_timestamps_ms.remove(&format!("unk:{key}"));
+        self.state
+            .staged_timestamps_ms
+            .remove(&format!("unk:{up_key}"));
     }
 
     /// Looks up canonical `personal_dict` casing for `lower_word` under `lang`, falling back to
@@ -2633,6 +2897,10 @@ impl RuleStore {
         self.state
             .staged_undo_keep
             .retain(|k, _| !k.starts_with(&prefix));
+        let ts_prefix = format!("undo:{prefix}");
+        self.state
+            .staged_timestamps_ms
+            .retain(|k, _| !k.starts_with(&ts_prefix));
         self.clear_untouched_unknown(lang, word_lower);
     }
 
@@ -2829,7 +3097,18 @@ impl RuleStore {
                 .state
                 .staged_telex_passthrough
                 .remove(raw_ascii_lower)
-                .is_some();
+                .is_some()
+                | this
+                    .state
+                    .staged_telex_repairs
+                    .remove(raw_ascii_lower)
+                    .is_some();
+            this.state
+                .staged_timestamps_ms
+                .remove(&format!("pt:{raw_ascii_lower}"));
+            this.state
+                .staged_timestamps_ms
+                .remove(&format!("ptrep:{raw_ascii_lower}"));
             let is_new = this
                 .compiled
                 .telex_passthrough
@@ -2878,7 +3157,12 @@ impl RuleStore {
         self.with_file_lock(|this| {
             this.sync_external_edits_before_write();
             this.sync_external_state_before_write();
-            let mut state_changed = this.state.staged_telex_passthrough.remove(&word_l).is_some();
+            let mut state_changed = this.state.staged_telex_passthrough.remove(&word_l).is_some()
+                | this.state.staged_telex_repairs.remove(&word_l).is_some();
+            this.state.staged_timestamps_ms.remove(&format!("pt:{word_l}"));
+            this.state
+                .staged_timestamps_ms
+                .remove(&format!("ptrep:{word_l}"));
             let mut rules_changed = false;
             let is_machine = this
                 .state
@@ -3940,6 +4224,16 @@ impl RuleStore {
             "unknown_app_policy" | "app_profiles.unknown_app_policy" => {
                 Some("app_profiles.unknown_app_policy")
             }
+            "learning_mode" | "learning.mode" => Some("learning.mode"),
+            "unknown_words_scope" | "learning.unknown_words_scope" => {
+                Some("learning.unknown_words_scope")
+            }
+            "fix_threshold" | "learning.fix_threshold" => Some("learning.fix_threshold"),
+            "unknown_threshold" | "learning.unknown_threshold" => {
+                Some("learning.unknown_threshold")
+            }
+            "block_threshold" | "learning.block_threshold" => Some("learning.block_threshold"),
+            "staged_ttl_days" | "learning.staged_ttl_days" => Some("learning.staged_ttl_days"),
             _ => None,
         }
     }
@@ -3967,6 +4261,12 @@ impl RuleStore {
             "diagnostics.near_miss_band",
             "diagnostics.annotate_rules",
             "app_profiles.unknown_app_policy",
+            "learning.mode",
+            "learning.unknown_words_scope",
+            "learning.fix_threshold",
+            "learning.unknown_threshold",
+            "learning.block_threshold",
+            "learning.staged_ttl_days",
         ];
         KEYS.iter()
             .filter_map(|&k| self.get_setting(k).map(|v| (k, v)))
@@ -4020,6 +4320,20 @@ impl RuleStore {
                 Some(AppProfile::Chat) => "chat".to_string(),
                 Some(AppProfile::Prose) => "prose".to_string(),
             },
+            "learning.mode" => match c.learning.mode {
+                LearningMode::Full => "full".to_string(),
+                LearningMode::FixesOnly => "fixes_only".to_string(),
+                LearningMode::Off => "off".to_string(),
+            },
+            "learning.unknown_words_scope" => match c.learning.unknown_words_scope {
+                PassiveLearningScope::Everywhere => "everywhere".to_string(),
+                PassiveLearningScope::SkipBrowsers => "skip_browsers".to_string(),
+                PassiveLearningScope::ProseOnly => "prose_only".to_string(),
+            },
+            "learning.fix_threshold" => c.learning.fix_threshold.to_string(),
+            "learning.unknown_threshold" => c.learning.unknown_threshold.to_string(),
+            "learning.block_threshold" => c.learning.block_threshold.to_string(),
+            "learning.staged_ttl_days" => c.learning.staged_ttl_days.to_string(),
             _ => return None,
         };
         Some(val)
@@ -4273,6 +4587,100 @@ impl RuleStore {
                     }
                 }
             }
+            "learning.mode" => {
+                let s = match raw_value.trim().to_ascii_lowercase().as_str() {
+                    "full" => "full",
+                    "fixes_only" | "fixes-only" | "fixesonly" => "fixes_only",
+                    "off" | "none" | "disable" | "disabled" | "false" => "off",
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "invalid learning.mode {raw_value:?} (expected full, fixes_only, or off)"
+                            ),
+                        ));
+                    }
+                };
+                TomlPatch::Str("learning", "mode", s)
+            }
+            "learning.unknown_words_scope" => {
+                let s = match raw_value.trim().to_ascii_lowercase().as_str() {
+                    "everywhere" | "all" => "everywhere",
+                    "skip_browsers" | "skip-browsers" => "skip_browsers",
+                    "prose_only" | "prose-only" | "prose" => "prose_only",
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "invalid learning.unknown_words_scope {raw_value:?} (expected everywhere, skip_browsers, or prose_only)"
+                            ),
+                        ));
+                    }
+                };
+                TomlPatch::Str("learning", "unknown_words_scope", s)
+            }
+            "learning.fix_threshold" => {
+                let n: i64 = raw_value.trim().parse().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid learning.fix_threshold {raw_value:?} (expected 1..=5)"),
+                    )
+                })?;
+                if !(1..=5).contains(&n) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("learning.fix_threshold {n} out of range (expected 1..=5)"),
+                    ));
+                }
+                TomlPatch::Int("learning", "fix_threshold", n)
+            }
+            "learning.unknown_threshold" => {
+                let n: i64 = raw_value.trim().parse().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "invalid learning.unknown_threshold {raw_value:?} (expected 0..=10)"
+                        ),
+                    )
+                })?;
+                if !(0..=10).contains(&n) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("learning.unknown_threshold {n} out of range (expected 0..=10)"),
+                    ));
+                }
+                TomlPatch::Int("learning", "unknown_threshold", n)
+            }
+            "learning.block_threshold" => {
+                let n: i64 = raw_value.trim().parse().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid learning.block_threshold {raw_value:?} (expected 1..=5)"),
+                    )
+                })?;
+                if !(1..=5).contains(&n) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("learning.block_threshold {n} out of range (expected 1..=5)"),
+                    ));
+                }
+                TomlPatch::Int("learning", "block_threshold", n)
+            }
+            "learning.staged_ttl_days" => {
+                let n: i64 = raw_value.trim().parse().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid learning.staged_ttl_days {raw_value:?} (expected 0..=365)"),
+                    )
+                })?;
+                if !(0..=365).contains(&n) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("learning.staged_ttl_days {n} out of range (expected 0..=365)"),
+                    ));
+                }
+                TomlPatch::Int("learning", "staged_ttl_days", n)
+            }
             _ => unreachable!(),
         })
     }
@@ -4332,6 +4740,7 @@ impl RuleStore {
             undo_window_ms: 5000,
             undo_mode: UndoMode::Step,
             scorer_config: ScorerConfig::default(),
+            learning: LearningConfig::default(),
             ..CompiledRules::default()
         };
 
@@ -4464,6 +4873,35 @@ impl RuleStore {
             load_set("browser", &mut out.app_profiles.browser);
             load_set("chat", &mut out.app_profiles.chat);
             load_set("prose", &mut out.app_profiles.prose);
+        }
+
+        if let Some(learn) = doc.get("learning").and_then(Item::as_table) {
+            if let Some(m) = learn.get("mode").and_then(Item::as_str) {
+                out.learning.mode = match m.trim().to_ascii_lowercase().as_str() {
+                    "fixes_only" | "fixes-only" | "fixesonly" => LearningMode::FixesOnly,
+                    "off" | "none" | "disable" | "disabled" | "false" => LearningMode::Off,
+                    _ => LearningMode::Full,
+                };
+            }
+            if let Some(s) = learn.get("unknown_words_scope").and_then(Item::as_str) {
+                out.learning.unknown_words_scope = match s.trim().to_ascii_lowercase().as_str() {
+                    "everywhere" | "all" => PassiveLearningScope::Everywhere,
+                    "prose_only" | "prose-only" | "prose" => PassiveLearningScope::ProseOnly,
+                    _ => PassiveLearningScope::SkipBrowsers,
+                };
+            }
+            if let Some(n) = learn.get("fix_threshold").and_then(Item::as_integer) {
+                out.learning.fix_threshold = n.clamp(1, 5) as u32;
+            }
+            if let Some(n) = learn.get("unknown_threshold").and_then(Item::as_integer) {
+                out.learning.unknown_threshold = n.clamp(0, 10) as u32;
+            }
+            if let Some(n) = learn.get("block_threshold").and_then(Item::as_integer) {
+                out.learning.block_threshold = n.clamp(1, 5) as u32;
+            }
+            if let Some(n) = learn.get("staged_ttl_days").and_then(Item::as_integer) {
+                out.learning.staged_ttl_days = n.clamp(0, 365) as u32;
+            }
         }
 
         if let Some(arr) = doc.get("personal_dict").and_then(Item::as_array) {
@@ -5398,6 +5836,7 @@ fomr = \"from\"
             st.staged_personal_canonical
                 .insert("en:hyprland".to_string(), "Hyprland".to_string());
             st.staged_telex_passthrough.insert("aur".to_string(), 1);
+            st.staged_telex_repairs.insert("was".to_string(), 1);
             store.flush_state().unwrap();
 
             assert!(store.dismiss_staged_entry("fix", "en:teh->the").unwrap());
@@ -5413,6 +5852,9 @@ fomr = \"from\"
             assert!(store
                 .dismiss_staged_entry("telex_passthrough", "aur")
                 .unwrap());
+            assert!(store
+                .dismiss_staged_entry("telex_passthrough", "was")
+                .unwrap());
             assert!(!store.dismiss_staged_entry("fix", "missing").unwrap());
             assert!(!store.dismiss_staged_entry("unknown_queue", "k").unwrap());
         }
@@ -5426,6 +5868,7 @@ fomr = \"from\"
         assert!(st.untouched_unknowns.is_empty());
         assert!(st.staged_personal_canonical.is_empty());
         assert!(st.staged_telex_passthrough.is_empty());
+        assert!(st.staged_telex_repairs.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -5656,6 +6099,105 @@ fomr = \"from\"
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::read_to_string(&rules_path).unwrap(), broken);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn learning_settings_round_trip_privacy_gate_and_unix_0600_permissions() {
+        let dir = temp_store_dir("learning_settings_privacy");
+        let rules_path = dir.join("rules.toml");
+        let state_path = dir.join("learner_state.json");
+
+        {
+            let mut store =
+                RuleStore::load_or_init(rules_path.clone(), state_path.clone(), Preset::Balanced)
+                    .unwrap();
+            assert_eq!(store.get_setting("learning.mode").as_deref(), Some("full"));
+            assert_eq!(
+                store.get_setting("learning.unknown_words_scope").as_deref(),
+                Some("skip_browsers")
+            );
+            assert_eq!(store.get_setting("learning.fix_threshold").as_deref(), Some("2"));
+            assert_eq!(store.get_setting("learning.unknown_threshold").as_deref(), Some("3"));
+            assert_eq!(store.get_setting("learning.block_threshold").as_deref(), Some("1"));
+            assert_eq!(store.get_setting("learning.staged_ttl_days").as_deref(), Some("14"));
+
+            store
+                .set_settings_batch(&[
+                    ("learning.mode", "fixes_only"),
+                    ("learning.unknown_words_scope", "prose_only"),
+                    ("learning.fix_threshold", "4"),
+                    ("learning.unknown_threshold", "5"),
+                    ("learning.block_threshold", "2"),
+                    ("learning.staged_ttl_days", "30"),
+                    ("diagnostics.event_log", "false"),
+                ])
+                .unwrap();
+
+            // When event_log = false, log_unfixed_unknown and record_skipped_if_logging must not
+            // persist diagnostic plaintext into learner_state.json.
+            store.log_unfixed_unknown("SecretToken123", None, 0.0, 0.14);
+            store.record_skipped_if_logging("en", None, "secrta", "secret", "mind_change_distance");
+            assert!(store.state().untouched_unknowns.is_empty());
+            assert!(store.state().recent_events.is_empty());
+            assert!(store.state().skipped_edits.is_empty());
+
+            // Seed one expired and one fresh staged entry to verify startup TTL sweep on reload.
+            let now_ms = current_epoch_ms();
+            let old_ms = now_ms.saturating_sub(45 * 86_400_000);
+            {
+                let st = store.state_mut();
+                LearnerState::bump_staged_with_ttl(
+                    &mut st.staged_corrections,
+                    &mut st.staged_timestamps_ms,
+                    "en:oldtypo->oldfix",
+                    "corr",
+                    1,
+                    old_ms,
+                    30,
+                );
+                LearnerState::bump_staged_with_ttl(
+                    &mut st.staged_corrections,
+                    &mut st.staged_timestamps_ms,
+                    "en:newtypo->newfix",
+                    "corr",
+                    1,
+                    now_ms,
+                    30,
+                );
+            }
+            store.flush_state().unwrap();
+        }
+
+        let reloaded =
+            RuleStore::load_or_init(rules_path.clone(), state_path.clone(), Preset::Balanced)
+                .unwrap();
+        assert!(!reloaded.state().staged_corrections.contains_key("en:oldtypo->oldfix"));
+        assert_eq!(
+            reloaded.state().staged_corrections.get("en:newtypo->newfix").copied(),
+            Some(1)
+        );
+        assert_eq!(reloaded.learning_config().mode, LearningMode::FixesOnly);
+        assert_eq!(
+            reloaded.learning_config().unknown_words_scope,
+            PassiveLearningScope::ProseOnly
+        );
+        assert_eq!(reloaded.learning_config().fix_threshold, 4);
+        assert_eq!(reloaded.learning_config().unknown_threshold, 5);
+        assert_eq!(reloaded.learning_config().block_threshold, 2);
+        assert_eq!(reloaded.learning_config().staged_ttl_days, 30);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let rules_mode = fs::metadata(&rules_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(rules_mode, 0o600);
+            if state_path.exists() {
+                let state_mode = fs::metadata(&state_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(state_mode, 0o600);
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

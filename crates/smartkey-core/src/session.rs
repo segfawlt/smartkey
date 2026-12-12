@@ -981,7 +981,26 @@ impl SmartKeyEngine {
     /// unswitched Vietnamese Telex syllables (`>= 4` ASCII chars that compose to a valid accented
     /// Vietnamese word) when typing in English mode without prior undo confirmation.
     pub fn record_untouched_unknown_token(&mut self, lang: &LangId, word: &str) -> LearnEvent {
-        if lang.as_str() == "en" {
+        if lang.as_str() == "vi" {
+            let trimmed = word.trim();
+            let lower = trimmed.to_lowercase();
+            if trimmed.is_ascii() && !self.is_vi_dict_word(&lower) && !self.is_vi_slang_word(&lower)
+            {
+                let undo_prefix = format!("vi:{lower}->");
+                let has_prior_undo = self
+                    .store
+                    .state()
+                    .staged_undo_keep
+                    .iter()
+                    .any(|(k, &v)| v >= 1 && k.starts_with(&undo_prefix));
+                if !has_prior_undo {
+                    let sim = self.simulate_vi_lotus(&lower, self.effective_lotus_options());
+                    if sim.is_valid_vietnamese && sim.is_composed_vietnamese {
+                        return LearnEvent::None;
+                    }
+                }
+            }
+        } else if lang.as_str() == "en" {
             let trimmed = word.trim();
             let lower = trimmed.to_lowercase();
             if trimmed.len() >= 4
@@ -1228,8 +1247,8 @@ pub struct SmartKeySession {
     /// reconciliation against asynchronous toolkit key-echo lag).
     last_key_ms: u64,
     /// Unknown non-word (`do_not_learn == false`) waiting for confirmation that the user moved on
-    /// without backspacing it (`3x -> personal_dict`).
-    pending_unknown: Option<(LangId, String)>,
+    /// without backspacing it (`3x -> personal_dict`), tagged with the `AppProfile` active at commit.
+    pending_unknown: Option<(LangId, String, AppProfile)>,
     /// Tracks pending mobile `revertCommit` for HeliBoard word-level hooks.
     mobile_pending_undo: Option<(String, String, Option<String>)>,
     /// Contiguous single-word history before a single `' '` for cross-space resegmentation / rollback.
@@ -1420,6 +1439,11 @@ impl SmartKeySession {
     pub fn set_profile(&mut self, profile: AppProfile) {
         if profile == AppProfile::Bypass {
             self.reset_state_only();
+        } else if self.profile != profile {
+            self.mode = Mode::Idle;
+            self.pending_split = None;
+            self.prev_word = None;
+            self.last_contiguous = None;
         }
         self.profile = profile;
     }
@@ -1429,6 +1453,12 @@ impl SmartKeySession {
     }
 
     pub fn set_lang(&mut self, lang: LangId) {
+        if self.lang != lang {
+            self.mode = Mode::Idle;
+            self.pending_split = None;
+            self.prev_word = None;
+            self.last_contiguous = None;
+        }
         self.lang = lang;
     }
 
@@ -1720,12 +1750,20 @@ impl SmartKeySession {
         let mut events = Vec::new();
         if let Mode::EditingRestored {
             ref raw_typed,
+            ref rejected,
             ref buf,
+            is_snippet,
             ..
         } = self.mode
         {
             if eq_ignore_unicode_case(buf, raw_typed) {
-                self.commit_active_without_autocorrect(engine, &mut events);
+                self.shield_restored_session_only(
+                    engine,
+                    raw_typed,
+                    rejected,
+                    is_snippet,
+                    &mut events,
+                );
             }
         }
         self.flush_pending_split(engine, None, &mut events);
@@ -1801,7 +1839,22 @@ impl SmartKeySession {
             ),
         };
 
-        if let Some(w2) = w2_final {
+        let Some(w2) = w2_final else {
+            if let Some((rejected, _)) = restored_info {
+                let raw_lower = orig.trim().to_lowercase();
+                let rej_lower = rejected.to_lowercase();
+                engine.store.add_session_word_shield(self.lang.as_str(), &raw_lower);
+                engine.store.add_session_pair_block(&raw_lower, &rej_lower);
+                engine.store.resolve_pending_undo_log(
+                    &orig,
+                    &rejected,
+                    UndoResolution::KeptVerbatim,
+                );
+            }
+            return;
+        };
+
+        {
             let orig_l = orig.trim().to_lowercase();
             let w1_l = w1.trim().to_lowercase();
             let orig_chars: Vec<char> = orig_l.chars().collect();
@@ -1870,8 +1923,40 @@ impl SmartKeySession {
         }
     }
 
+    fn shield_restored_session_only(
+        &self,
+        engine: &mut SmartKeyEngine,
+        raw_typed: &str,
+        rejected: &str,
+        is_snippet: bool,
+        events: &mut Vec<LearnEvent>,
+    ) {
+        let raw_lower = raw_typed.trim().to_lowercase();
+        let rej_lower = rejected.to_lowercase();
+        if raw_lower.is_empty() {
+            return;
+        }
+        engine
+            .store
+            .resolve_pending_undo_log(raw_typed, rejected, UndoResolution::KeptVerbatim);
+        if !is_snippet {
+            engine
+                .store
+                .add_session_word_shield(self.lang.as_str(), &raw_lower);
+            engine.store.add_session_pair_block(&raw_lower, &rej_lower);
+            events.push(LearnEvent::ShieldedWordSession { word: raw_lower });
+        }
+    }
+
     fn flush_pending_unknown(&mut self, engine: &mut SmartKeyEngine, events: &mut Vec<LearnEvent>) {
-        if let Some((lang, word)) = self.pending_unknown.take() {
+        if let Some((lang, word, typed_profile)) = self.pending_unknown.take() {
+            if !engine
+                .store
+                .learning_config()
+                .allows_passive_unknown_in(typed_profile)
+            {
+                return;
+            }
             let ev = engine.record_untouched_unknown_token(&lang, &word);
             if !matches!(ev, LearnEvent::None) {
                 events.push(ev);
@@ -1959,7 +2044,36 @@ impl SmartKeySession {
         engine.store.set_current_app(self.app.as_deref());
 
         match key {
-            KeyInput::NavOrClick | KeyInput::Tab => {
+            KeyInput::NavOrClick => {
+                self.last_space_ms = None;
+                let mut events = Vec::new();
+                self.flush_pending_split(engine, None, &mut events);
+                if let Mode::EditingRestored {
+                    ref raw_typed,
+                    ref rejected,
+                    ref buf,
+                    is_snippet,
+                    ..
+                } = self.mode
+                {
+                    if eq_ignore_unicode_case(buf, raw_typed) {
+                        self.shield_restored_session_only(
+                            engine,
+                            raw_typed,
+                            rejected,
+                            is_snippet,
+                            &mut events,
+                        );
+                    }
+                }
+                self.flush_pending_unknown(engine, &mut events);
+                self.mode = Mode::Idle;
+                self.prev_word = None;
+                self.last_contiguous = None;
+                self.suppress_sentence_cap = false;
+                SessionOutput::with_events(events)
+            }
+            KeyInput::Tab => {
                 self.last_space_ms = None;
                 let mut events = Vec::new();
                 self.flush_pending_split(engine, None, &mut events);
@@ -2100,7 +2214,14 @@ impl SmartKeySession {
                             self.lotus_composing,
                         ) {
                             self.flush_pending_unknown(engine, events);
-                            self.pending_unknown = Some((self.lang.clone(), buf));
+                            if engine
+                                .store
+                                .learning_config()
+                                .allows_passive_unknown_in(self.profile)
+                            {
+                                self.pending_unknown =
+                                    Some((self.lang.clone(), buf, self.profile));
+                            }
                         }
                     }
                 }
@@ -2216,7 +2337,13 @@ impl SmartKeySession {
                 lotus_active,
             ) {
                 self.flush_pending_unknown(engine, events);
-                self.pending_unknown = Some((self.lang.clone(), buf));
+                if engine
+                    .store
+                    .learning_config()
+                    .allows_passive_unknown_in(self.profile)
+                {
+                    self.pending_unknown = Some((self.lang.clone(), buf, self.profile));
+                }
             }
         }
     }
@@ -2225,7 +2352,7 @@ impl SmartKeySession {
         let mode = std::mem::replace(&mut self.mode, Mode::Idle);
         match mode {
             Mode::Idle => {
-                if let Some((_, pending_w)) = self.pending_unknown.take() {
+                if let Some((_, pending_w, _)) = self.pending_unknown.take() {
                     engine.store.cancel_pending_unfixed_unknown(&pending_w);
                 }
                 self.prev_word = None;
@@ -2410,7 +2537,7 @@ impl SmartKeySession {
                 trailing_spaces,
             } => {
                 // Cancel untouched-unknown staging since user immediately backspaced into this word!
-                if let Some((_, pending_w)) = self.pending_unknown.take() {
+                if let Some((_, pending_w, _)) = self.pending_unknown.take() {
                     engine.store.cancel_pending_unfixed_unknown(&pending_w);
                 }
                 self.last_contiguous = None;
@@ -2686,7 +2813,7 @@ impl SmartKeySession {
                 prev_pair,
                 ..
             } => {
-                if let Some((_, pending_w)) = self.pending_unknown.take() {
+                if let Some((_, pending_w, _)) = self.pending_unknown.take() {
                     engine.store.cancel_pending_unfixed_unknown(&pending_w);
                 }
                 self.last_contiguous = None;
@@ -2765,7 +2892,7 @@ impl SmartKeySession {
             }
             _ => {
                 // Deleting past index 0 into previous word -> reset cleanly to Idle
-                if let Some((_, pending_w)) = self.pending_unknown.take() {
+                if let Some((_, pending_w, _)) = self.pending_unknown.take() {
                     engine.store.cancel_pending_unfixed_unknown(&pending_w);
                 }
                 self.prev_word = None;
@@ -3068,7 +3195,14 @@ impl SmartKeySession {
                                     self.lotus_composing,
                                 ) {
                                     self.flush_pending_unknown(engine, &mut learn_events);
-                                    self.pending_unknown = Some((self.lang.clone(), buf.clone()));
+                                    if engine
+                                        .store
+                                        .learning_config()
+                                        .allows_passive_unknown_in(self.profile)
+                                    {
+                                        self.pending_unknown =
+                                            Some((self.lang.clone(), buf.clone(), self.profile));
+                                    }
                                 }
                             }
                         }
@@ -3836,7 +3970,14 @@ impl SmartKeySession {
                     &eff_cfg,
                     lotus_active,
                 ) {
-                    self.pending_unknown = Some((self.lang.clone(), final_word.clone()));
+                    if engine
+                        .store
+                        .learning_config()
+                        .allows_passive_unknown_in(self.profile)
+                    {
+                        self.pending_unknown =
+                            Some((self.lang.clone(), final_word.clone(), self.profile));
+                    }
                 }
             }
             self.update_context_after_commit(
@@ -4239,7 +4380,14 @@ impl SmartKeySession {
                 }
 
                 if !do_not_learn {
-                    self.pending_unknown = Some((self.lang.clone(), word.clone()));
+                    if engine
+                        .store
+                        .learning_config()
+                        .allows_passive_unknown_in(self.profile)
+                    {
+                        self.pending_unknown =
+                            Some((self.lang.clone(), word.clone(), self.profile));
+                    }
                     if reason != MatchKind::ValidWord {
                         let (best_candidate, best_score, threshold) =
                             if let Some(scorer) = engine.scorer_for(self.lang.as_str()) {
@@ -4560,7 +4708,12 @@ impl SmartKeySession {
                     if replacement != selected {
                         let _ = self.on_mobile_undo_keep(engine, &raw_typed, replacement);
                     }
-                } else if !sim.is_valid_vietnamese {
+                } else if !sim.is_valid_vietnamese
+                    && engine
+                        .store
+                        .learning_config()
+                        .allows_passive_unknown_in(self.profile)
+                {
                     let _ = engine.record_untouched_unknown_token(&self.lang, &preedit);
                     let _ = engine.store.flush_dirty_state();
                 }
@@ -4608,7 +4761,11 @@ impl SmartKeySession {
                     do_not_learn: false,
                     ..
                 }
-            ) {
+            ) && engine
+                .store
+                .learning_config()
+                .allows_passive_unknown_in(self.profile)
+            {
                 let _ = engine.record_untouched_unknown_token(&self.lang, &raw_typed);
                 let _ = engine.store.flush_dirty_state();
             }
@@ -4820,7 +4977,15 @@ impl SmartKeySession {
         engine.store.set_active_lang(self.lang.clone());
         engine.store.set_current_app(self.app.as_deref());
         self.mobile_pending_undo = None;
-        let ev = engine.record_untouched_unknown_token(&self.lang, word);
+        let ev = if engine
+            .store
+            .learning_config()
+            .allows_passive_unknown_in(self.profile)
+        {
+            engine.record_untouched_unknown_token(&self.lang, word)
+        } else {
+            LearnEvent::None
+        };
         self.prev_word = Some(word.to_string());
         ev
     }
@@ -4831,12 +4996,20 @@ impl SmartKeySession {
         engine: &mut SmartKeyEngine,
         raw_ascii: &str,
     ) -> LearnEvent {
-        if !engine.store.compiled().enabled || self.profile == AppProfile::Bypass {
+        if !engine.store.compiled().enabled
+            || self.profile == AppProfile::Bypass
+            || self.in_markdown_code
+            || !engine.store.learning_config().allows_fix_learning()
+        {
+            return LearnEvent::None;
+        }
+        let lower = raw_ascii.trim().to_lowercase();
+        if !engine.is_known_english_or_personal_for_passthrough(&lower) {
             return LearnEvent::None;
         }
         engine.store.set_active_lang(self.lang.clone());
         engine.store.set_current_app(self.app.as_deref());
-        record_telex_passthrough_repair(&mut engine.store, raw_ascii)
+        record_telex_passthrough_repair(&mut engine.store, &lower)
     }
 }
 
