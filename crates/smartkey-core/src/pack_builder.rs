@@ -174,6 +174,8 @@ pub struct OverlaysSpec {
     pub proper_nouns: Vec<String>,
     pub dev_terms: Vec<String>,
     pub rules: Vec<String>,
+    pub neural_model: Option<String>,
+    pub gbdt_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1635,6 +1637,28 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
         feature_flags: 0,
     };
 
+    let neural_model_bytes: Vec<u8> = if let Some(rel) = recipe.overlays.neural_model.as_deref() {
+        let p = pack_dir.join(rel);
+        let bytes = fs::read(&p)
+            .map_err(|e| format!("failed to read neural_model overlay {}: {e}", p.display()))?;
+        crate::neural_ctx::NeuralContextModel::from_bytes(&bytes)
+            .map_err(|e| format!("invalid neural_model overlay {}: {e}", p.display()))?;
+        bytes
+    } else {
+        Vec::new()
+    };
+
+    let gbdt_model_bytes: Vec<u8> = if let Some(rel) = recipe.overlays.gbdt_model.as_deref() {
+        let p = pack_dir.join(rel);
+        let bytes = fs::read(&p)
+            .map_err(|e| format!("failed to read gbdt_model overlay {}: {e}", p.display()))?;
+        crate::reranker::MonotonicGbdt::from_bytes(&bytes)
+            .map_err(|e| format!("invalid gbdt_model overlay {}: {e}", p.display()))?;
+        bytes
+    } else {
+        Vec::new()
+    };
+
     let bytes = serialize_skdict_v3(&SkdictV3Payload {
         header: &header,
         words_fst: &words_fst_bytes,
@@ -1651,7 +1675,8 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
         syllable_dict: &syllable_dict,
         syllable_freqs: &syllable_freqs,
         syllable_bigrams: &syllable_bigrams,
-        gbdt_model: &[],
+        gbdt_model: &gbdt_model_bytes,
+        neural_model: &neural_model_bytes,
         source_manifest: &manifest,
     });
 
@@ -2440,6 +2465,51 @@ mod tests {
         let out_path = dir.join("extracted.txt");
         extract_tar_gz_member(&gz_path, "-sentences.txt", &out_path, "test").unwrap();
         assert_eq!(fs::read(&out_path).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_builder_packs_and_validates_neural_and_gbdt_models() {
+        use crate::neural_ctx::train::{train_neural_context_model, NeuralTrainConfig};
+        use crate::reranker::MonotonicGbdt;
+
+        let dir = tmp_pack_dir("neural_gbdt_overlays");
+        let wl = "hello\t200\nworld\t180\n";
+        fs::write(dir.join("words.txt"), wl).unwrap();
+
+        let corpus = "1\tHello world today.\n2\tWorld hello tomorrow.\n";
+        let cfg = NeuralTrainConfig {
+            vocab_size: 16,
+            epochs: 2,
+            num_negatives: 2,
+            batch_size: 4,
+            val_mod: 10,
+            run_syntactic_probes: false,
+            ..NeuralTrainConfig::default()
+        };
+        let (neural_model, _) = train_neural_context_model(&[corpus], None, &cfg).unwrap();
+        let neural_bytes = neural_model.to_bytes().unwrap();
+        fs::write(dir.join("neural_ctx.bin"), &neural_bytes).unwrap();
+
+        let gbdt_bytes = MonotonicGbdt::neutral().to_bytes().unwrap();
+        fs::write(dir.join("reranker.bin"), &gbdt_bytes).unwrap();
+
+        let pack_toml = format!(
+            "[pack]\ncode = \"en\"\nversion = \"0.4.2\"\nformat_version = 3\ntier = \"data\"\nlicense = \"GPL-3.0-or-later\"\n\n[variants.en_US]\nfreq_slot = 0\ndefault = true\n\n[sources.wl]\nformat = \"wordlist\"\npath = \"words.txt\"\nsha256 = \"{}\"\nlicense = \"Apache-2.0\"\n\n[overlays]\nneural_model = \"neural_ctx.bin\"\ngbdt_model = \"reranker.bin\"\n",
+            sha256_hex(wl.as_bytes())
+        );
+        fs::write(dir.join("pack.toml"), pack_toml).unwrap();
+
+        let built = build_pack_from_dir(&dir, &PackBuildOptions::default()).unwrap();
+        let lex = PackLexicon::from_owned_bytes(built.bytes).unwrap();
+        assert!(lex.neural_model().is_some());
+        assert_eq!(lex.gbdt_model(), gbdt_bytes.as_slice());
+
+        // Corrupt neural model fails validation
+        fs::write(dir.join("neural_ctx.bin"), b"BAD").unwrap();
+        let err = build_pack_from_dir(&dir, &PackBuildOptions::default()).unwrap_err();
+        assert!(err.contains("invalid neural_model overlay"), "got: {err}");
 
         let _ = fs::remove_dir_all(&dir);
     }

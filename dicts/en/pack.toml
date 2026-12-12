@@ -83,6 +83,8 @@ slang = ["slang.txt"]
 proper_nouns = ["proper_nouns.tsv"]
 dev_terms = ["dev_terms.txt"]
 rules = ["rules.toml"]
+neural_model = "neural_ctx.bin"
+gbdt_model = "../../crates/smartkey-core/assets/en_reranker.bin"
 
 [build]
 bigram_top_n = 90000

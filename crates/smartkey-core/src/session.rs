@@ -1355,6 +1355,20 @@ impl ContextRingBuffer {
         }
     }
 
+    /// Writes up to `Self::CAPACITY` (`10`) lowercased context words in chronological order
+    /// (`oldest..=newest`) into `buf` with zero heap allocations and returns the count written.
+    pub fn fill_slice<'a>(&'a self, buf: &mut [&'a str; Self::CAPACITY]) -> usize {
+        let mut count = 0usize;
+        for w in &self.words {
+            if count >= Self::CAPACITY {
+                break;
+            }
+            buf[count] = w.as_str();
+            count += 1;
+        }
+        count
+    }
+
     /// Reconstructs up to the last `10` alphabetic tokens in the current clause after
     /// `reconcile_surrounding` detects a cursor jump (`NavOrClick`).
     ///
@@ -2638,9 +2652,12 @@ impl SmartKeySession {
                         events.push(ev);
                     }
                     if check_unknown {
+                        let mut ctx_buf = [""; ContextRingBuffer::CAPACITY];
+                        let ctx_len = self.context_ring.fill_slice(&mut ctx_buf);
                         let ctx = EvalContext {
                             prev_word: prev_word_before.as_deref(),
                             prev2_word: self.context_ring.prev_pair().0,
+                            recent_context: &ctx_buf[..ctx_len],
                             boundary_punct: None,
                             at_sentence_start: self.at_sentence_start,
                             suppress_sentence_cap: self.suppress_sentence_cap,
@@ -2769,9 +2786,12 @@ impl SmartKeySession {
             true
         };
         if check_unknown {
+            let mut ctx_buf = [""; ContextRingBuffer::CAPACITY];
+            let ctx_len = self.context_ring.fill_slice(&mut ctx_buf);
             let ctx = EvalContext {
                 prev_word: self.prev_word.as_deref(),
                 prev2_word: self.context_ring.prev_pair().0,
+                recent_context: &ctx_buf[..ctx_len],
                 boundary_punct: None,
                 at_sentence_start: self.at_sentence_start,
                 suppress_sentence_cap: self.suppress_sentence_cap,
@@ -3687,9 +3707,12 @@ impl SmartKeySession {
                                 learn_events.push(ev);
                             }
                             if check_unknown {
+                                let mut ctx_buf = [""; ContextRingBuffer::CAPACITY];
+                                let ctx_len = self.context_ring.fill_slice(&mut ctx_buf);
                                 let ctx = EvalContext {
                                     prev_word: prev_word_before.as_deref(),
                                     prev2_word: self.context_ring.prev_pair().0,
+                                    recent_context: &ctx_buf[..ctx_len],
                                     boundary_punct: punct,
                                     at_sentence_start: self.at_sentence_start,
                                     suppress_sentence_cap: self.suppress_sentence_cap,
@@ -4501,9 +4524,12 @@ impl SmartKeySession {
                 true
             };
             if check_unknown && !self.in_markdown_code {
+                let mut ctx_buf = [""; ContextRingBuffer::CAPACITY];
+                let ctx_len = self.context_ring.fill_slice(&mut ctx_buf);
                 let ctx = EvalContext {
                     prev_word: prev_before.as_deref(),
                     prev2_word: prev2_before.as_deref(),
+                    recent_context: &ctx_buf[..ctx_len],
                     boundary_punct: effective_punct,
                     at_sentence_start: self.at_sentence_start,
                     suppress_sentence_cap: self.suppress_sentence_cap,
@@ -4592,9 +4618,12 @@ impl SmartKeySession {
             return SessionOutput::with_events(learn_events);
         }
 
+        let mut ctx_buf = [""; ContextRingBuffer::CAPACITY];
+        let ctx_len = self.context_ring.fill_slice(&mut ctx_buf);
         let ctx = EvalContext {
             prev_word: prev_before.as_deref(),
             prev2_word: prev2_before.as_deref(),
+            recent_context: &ctx_buf[..ctx_len],
             boundary_punct: effective_punct,
             at_sentence_start: self.at_sentence_start,
             suppress_sentence_cap: self.suppress_sentence_cap,
@@ -5133,9 +5162,12 @@ impl SmartKeySession {
                         ) {
                             if scorer.lexicon().header().tier == PackTier::Data {
                                 let rule_view = engine.store.view_for(self.lang.as_str());
-                                let alt = scorer.find_real_word_context_alternative(
+                                let mut ctx_buf = [""; ContextRingBuffer::CAPACITY];
+                                let ctx_len = self.context_ring.fill_slice(&mut ctx_buf);
+                                let alt = scorer.find_real_word_context_alternative_with_ctx(
                                     &word,
                                     prev,
+                                    &ctx_buf[..ctx_len],
                                     &eff_cfg,
                                     &rule_view,
                                 );
@@ -5272,9 +5304,12 @@ impl SmartKeySession {
             std::borrow::Cow::Borrowed(buf)
         };
 
+        let mut ctx_buf = [""; ContextRingBuffer::CAPACITY];
+        let ctx_len = self.context_ring.fill_slice(&mut ctx_buf);
         let ctx = EvalContext {
             prev_word: self.prev_word.as_deref(),
             prev2_word: self.context_ring.prev_pair().0,
+            recent_context: &ctx_buf[..ctx_len],
             boundary_punct: None,
             at_sentence_start: self.at_sentence_start,
             suppress_sentence_cap: self.suppress_sentence_cap,
@@ -5372,9 +5407,12 @@ impl SmartKeySession {
         engine.store.set_active_lang(self.lang.clone());
         engine.store.set_current_app(self.app.as_deref());
         let prev2_before = self.context_ring.prev_pair().0.map(str::to_string);
+        let mut ctx_buf = [""; ContextRingBuffer::CAPACITY];
+        let ctx_len = self.context_ring.fill_slice(&mut ctx_buf);
         let ctx = EvalContext {
             prev_word: prev_word_before.as_deref(),
             prev2_word: prev2_before.as_deref(),
+            recent_context: &ctx_buf[..ctx_len],
             boundary_punct: None,
             at_sentence_start: self.at_sentence_start,
             suppress_sentence_cap: self.suppress_sentence_cap,
@@ -6817,5 +6855,88 @@ mod tests {
             s3.context_ring().words().iter().map(String::as_str).collect::<Vec<_>>(),
             vec!["in", "the", "forms"]
         );
+    }
+
+    #[test]
+    fn context_ring_buffer_fill_slice_chronological_and_zero_alloc_wrap() {
+        let mut ring = ContextRingBuffer::new();
+        {
+            let mut buf = [""; ContextRingBuffer::CAPACITY];
+            assert_eq!(ring.fill_slice(&mut buf), 0);
+        }
+
+        ring.push("The");
+        ring.push("Quick");
+        ring.push("brown,");
+        {
+            let mut buf = [""; ContextRingBuffer::CAPACITY];
+            let n = ring.fill_slice(&mut buf);
+            assert_eq!(n, 3);
+            assert_eq!(&buf[..n], &["the", "quick", "brown"]);
+        }
+
+        let extras = [
+            "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "India",
+            "Juliet",
+        ];
+        for w in extras {
+            ring.push(w);
+        }
+        {
+            let mut buf = [""; ContextRingBuffer::CAPACITY];
+            let n2 = ring.fill_slice(&mut buf);
+            assert_eq!(n2, ContextRingBuffer::CAPACITY);
+            assert_eq!(
+                &buf[..n2],
+                &[
+                    "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
+                    "india", "juliet"
+                ]
+            );
+        }
+    }
+
+    #[cfg(feature = "bundled-en")]
+    #[test]
+    fn editing_previous_and_after_word_reflect_context_before_edited_token() {
+        let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+        let mut session = SmartKeySession::new();
+        let mut buf = String::new();
+        for (idx, ch) in "the quick brown ".chars().enumerate() {
+            let out = session.process_key(&mut engine, KeyInput::Char(ch), (idx as u64 + 1) * 20);
+            apply_key_to_buffer(&mut buf, KeyInput::Char(ch), &out.action);
+        }
+        assert_eq!(session.debug_snapshot().mode, "AfterWord");
+
+        {
+            let mut ctx_buf = [""; ContextRingBuffer::CAPACITY];
+            let n_after = session.context_ring().fill_slice(&mut ctx_buf);
+            assert_eq!(&ctx_buf[..n_after], &["the", "quick", "brown"]);
+        }
+
+        // BackSpace across Space into `EditingPrevious` pops `brown` so context reflects
+        // strictly the tokens BEFORE the edited word (`["the", "quick"]`).
+        let bs = session.process_key(&mut engine, KeyInput::BackSpace, 500);
+        apply_key_to_buffer(&mut buf, KeyInput::BackSpace, &bs.action);
+        assert_eq!(session.debug_snapshot().mode, "EditingPrevious");
+        {
+            let mut ctx_buf = [""; ContextRingBuffer::CAPACITY];
+            let n_edit = session.context_ring().fill_slice(&mut ctx_buf);
+            assert_eq!(&ctx_buf[..n_edit], &["the", "quick"]);
+        }
+
+        // Mobile candidate suggestion while in EditingPrevious sees context before edited token:
+        let cands = session.suggest_composing_candidates(&engine, 3);
+        assert!(!cands.contains(&"brown".to_string()));
+
+        // Re-commit edited token with Space pushes it back onto the ring.
+        let sp = session.process_key(&mut engine, KeyInput::Char(' '), 540);
+        apply_key_to_buffer(&mut buf, KeyInput::Char(' '), &sp.action);
+        assert_eq!(session.debug_snapshot().mode, "AfterWord");
+        {
+            let mut ctx_buf = [""; ContextRingBuffer::CAPACITY];
+            let n_recommit = session.context_ring().fill_slice(&mut ctx_buf);
+            assert_eq!(&ctx_buf[..n_recommit], &["the", "quick", "brown"]);
+        }
     }
 }

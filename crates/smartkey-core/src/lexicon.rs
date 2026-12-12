@@ -61,6 +61,7 @@ pub const TAG_SYLLABLE_FREQS: u16 = 0x000C;
 pub const TAG_SYLLABLE_BIGRAMS: u16 = 0x000D;
 pub const TAG_TRIGRAMS: u16 = 0x000E;
 pub const TAG_GBDT_MODEL: u16 = 0x000F;
+pub const TAG_NEURAL_MODEL: u16 = 0x0010;
 
 pub const FLAG_OFFENSIVE: u8 = 0x01;
 pub const FLAG_SHIELD: u8 = 0x02;
@@ -691,6 +692,7 @@ pub struct PackLexicon {
     syllable_bigram_keys: Vec<u32>,
     syllable_bigram_scores: Vec<u8>,
     gbdt_model: Vec<u8>,
+    neural_model: Option<crate::neural_ctx::NeuralContextModel>,
     source_manifest: Vec<SourceManifestEntry>,
     lev1: LevenshteinAutomatonBuilder,
     lev2: LevenshteinAutomatonBuilder,
@@ -718,6 +720,7 @@ struct ParsedSections {
     syllable_bigram_keys: Vec<u32>,
     syllable_bigram_scores: Vec<u8>,
     gbdt_model: Vec<u8>,
+    neural_model: Option<crate::neural_ctx::NeuralContextModel>,
     source_manifest: Vec<SourceManifestEntry>,
 }
 
@@ -793,6 +796,7 @@ impl PackLexicon {
         let mut syllable_bigram_keys = Vec::new();
         let mut syllable_bigram_scores = Vec::new();
         let mut gbdt_model = Vec::new();
+        let mut neural_model = None;
         let mut source_manifest = Vec::new();
 
         while cursor < bytes.len() {
@@ -997,6 +1001,12 @@ impl PackLexicon {
                 TAG_GBDT_MODEL => {
                     gbdt_model = payload.to_vec();
                 }
+                TAG_NEURAL_MODEL if !payload.is_empty() => {
+                    neural_model = Some(
+                        crate::neural_ctx::NeuralContextModel::from_bytes(payload)
+                            .map_err(|_| LexiconError::CorruptSection("NEURAL_MODEL"))?,
+                    );
+                }
                 _ => {
                     // Forward compatibility: cleanly skip unknown TLV tags.
                 }
@@ -1022,6 +1032,7 @@ impl PackLexicon {
             syllable_bigram_keys,
             syllable_bigram_scores,
             gbdt_model,
+            neural_model,
             source_manifest,
         })
     }
@@ -1067,6 +1078,7 @@ impl PackLexicon {
             syllable_bigram_keys: parsed.syllable_bigram_keys,
             syllable_bigram_scores: parsed.syllable_bigram_scores,
             gbdt_model: parsed.gbdt_model,
+            neural_model: parsed.neural_model,
             source_manifest: parsed.source_manifest,
             lev1: LevenshteinAutomatonBuilder::new(1, true),
             lev2: LevenshteinAutomatonBuilder::new(2, true),
@@ -1116,6 +1128,11 @@ impl PackLexicon {
     #[inline]
     pub fn gbdt_model(&self) -> &[u8] {
         &self.gbdt_model
+    }
+
+    #[inline]
+    pub fn neural_model(&self) -> Option<&crate::neural_ctx::NeuralContextModel> {
+        self.neural_model.as_ref()
     }
 
     #[inline]
@@ -1782,6 +1799,7 @@ pub struct SkdictV3Payload<'a> {
     pub syllable_freqs: &'a [u8],
     pub syllable_bigrams: &'a BTreeMap<u32, u8>,
     pub gbdt_model: &'a [u8],
+    pub neural_model: &'a [u8],
     pub source_manifest: &'a [SourceManifestEntry],
 }
 
@@ -1819,6 +1837,7 @@ impl Default for SkdictV3Payload<'_> {
             syllable_freqs: &[],
             syllable_bigrams: &EMPTY_U32_U8_MAP,
             gbdt_model: &[],
+            neural_model: &[],
             source_manifest: &[],
         }
     }
@@ -1989,6 +2008,10 @@ pub fn serialize_skdict_v3(p: &SkdictV3Payload<'_>) -> Vec<u8> {
 
     if !p.gbdt_model.is_empty() {
         write_tlv_section(&mut out, TAG_GBDT_MODEL, p.gbdt_model);
+    }
+
+    if !p.neural_model.is_empty() {
+        write_tlv_section(&mut out, TAG_NEURAL_MODEL, p.neural_model);
     }
 
     if !p.source_manifest.is_empty() {
@@ -2302,5 +2325,75 @@ dictionary=main:en_us,locale=en_US
         assert_eq!(to_traditional_vi_tone("thuý"), "thúy");
         assert_eq!(to_traditional_vi_tone("soà"), "sòa");
         assert_eq!(to_modern_vi_tone("của"), "của");
+    }
+
+    #[test]
+    fn skdict_v3_neural_model_roundtrip_and_missing_tag_compat() {
+        use crate::neural_ctx::train::{train_neural_context_model, NeuralTrainConfig};
+
+        let corpus = "1\tThe quick brown fox jumps.\n2\tThe lazy dog sleeps.\n";
+        let cfg = NeuralTrainConfig {
+            vocab_size: 32,
+            epochs: 2,
+            num_negatives: 4,
+            batch_size: 8,
+            val_mod: 10,
+            run_syntactic_probes: false,
+            ..NeuralTrainConfig::default()
+        };
+        let (neural_model, _) = train_neural_context_model(&[corpus], None, &cfg).unwrap();
+        let neural_bytes = neural_model.to_bytes().unwrap();
+
+        let mut wb = MapBuilder::memory();
+        let meta = WordMeta {
+            freq0: 200,
+            freq1: 200,
+            variant_mask: 0x03,
+            flags: 0,
+            word_id: 1,
+        };
+        wb.insert(b"the", meta.pack()).unwrap();
+        let words_fst = wb.into_inner().unwrap();
+        let hdr = PackHeader {
+            lang: "en".to_string(),
+            pack_version: [0, 4, 2],
+            tier: PackTier::Data,
+            variants: vec!["en_US".to_string()],
+            freq_slots: vec![0x01],
+            default_variant_idx: 0,
+            feature_flags: 0,
+        };
+
+        // Without TAG_NEURAL_MODEL -> neural_model() == None
+        let without = serialize_skdict_v3(&SkdictV3Payload {
+            header: &hdr,
+            words_fst: &words_fst,
+            ..Default::default()
+        });
+        let lex_without = PackLexicon::from_owned_bytes(without).unwrap();
+        assert!(lex_without.neural_model().is_none());
+
+        // With TAG_NEURAL_MODEL -> neural_model() == Some(...)
+        let with_neural = serialize_skdict_v3(&SkdictV3Payload {
+            header: &hdr,
+            words_fst: &words_fst,
+            neural_model: &neural_bytes,
+            ..Default::default()
+        });
+        let lex_with = PackLexicon::from_owned_bytes(with_neural).unwrap();
+        let loaded = lex_with.neural_model().expect("neural model loaded");
+        assert_eq!(loaded.vocab_size(), neural_model.vocab_size());
+
+        // Corrupt TAG_NEURAL_MODEL fails with CorruptSection("NEURAL_MODEL")
+        let corrupt = serialize_skdict_v3(&SkdictV3Payload {
+            header: &hdr,
+            words_fst: &words_fst,
+            neural_model: b"BAD_SKNC",
+            ..Default::default()
+        });
+        assert!(matches!(
+            PackLexicon::from_owned_bytes(corrupt),
+            Err(LexiconError::CorruptSection("NEURAL_MODEL"))
+        ));
     }
 }

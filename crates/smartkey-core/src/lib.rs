@@ -3,6 +3,7 @@ pub mod event_log;
 pub mod keyboard;
 pub mod learner;
 pub mod lexicon;
+pub mod neural_ctx;
 pub mod pack_builder;
 pub mod reranker;
 pub mod scorer;

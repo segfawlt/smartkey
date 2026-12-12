@@ -100,12 +100,50 @@ Phase 0 and Phase 1 integrate with `LearningConfig` (`mode: LearningMode`, `unkn
 
 ---
 
+## Phase 2 — Lazy `d = 96` Causal-Conv Dual-Encoder, `SKGB` v2 & Path B Allowlist
+
+### 1. `SKNC` v1 Binary Format & `.skdict` v3 `TAG_NEURAL_MODEL` (`neural_ctx.rs`, `lexicon.rs`, `pack_builder.rs`)
+- Adds TLV section `TAG_NEURAL_MODEL = 0x0010` in `.skdict` v3 alongside `TAG_GBDT_MODEL = 0x000F`, packing both quantized models into `crates/smartkey-core/assets/en_lexicon.skdict` so `--no-default-features` and disk-pack builds execute full Phase 2 scoring.
+- Defines little-endian `SKNC` v1 (`32`-byte header + `fst::Map` vocabulary up to `12,288` words + symmetric `i8` word embeddings with per-channel `f32` scales + unigram biases + `4,096`-bucket deterministic affix/word-shape/subword-ngram embeddings + `<OOV_ABSTAIN>` vector + `10`-position relative embeddings + 2 depthwise-separable causal-conv blocks with dilations `[1, 3]` and RMSNorm).
+- Runtime inference (`encode_context`, `score_candidates`) executes with zero heap allocations, `$O(K \cdot d)$` complexity over top-$K \le 8$ candidates (including 2-word space-split shifts), AVX2 `_mm256_madd_epi16` and ARMv8.0-safe NEON `vmull_s8` / `vpadalq_s16` dispatch, and `0.0 µs` overhead on Steps 0–4b and `skip_heavy_dfa` fast paths.
+
+### 2. Pure-Rust `train-neural` Pipeline (`neural_ctx::train`, `smartkey-dev train-neural`)
+- Trains from `CC-BY-4.0` Leipzig sentences (`data/sources/en/eng_news_2020_100K-sentences.txt`, `100,000` sentences, `218,121` train / `11,605` validation clauses, `900,853` examples) using listwise softmax / InfoNCE with curated confusable clusters, syntactic anchors, frequency-sampled negatives, and `<OOV_ABSTAIN>` abstention trials.
+- Quantizes weights to `dicts/en/neural_ctx.bin` (`1,707,830` bytes, `1.63 MiB <= 1,750,000` bytes), achieving `84.93%` held-out confusable accuracy vs `77.09%` unigram baseline (`6,531` examples) and `6/6` syntactic disambiguation probes (`the ___` `recency > recent` margin `+0.758`, `in ___` `recent > recency` `+2.601`, `email ___` `from > form` `+2.414`, `fill out the ___` `form > from` `+2.386`, `i think ___` `they're > their/there` `+0.824`, `at ___` `their > they're/there` `+1.071`).
+
+### 3. `SKGB` v2 25-Feature Monotonic Reranker & Step 5 Integration (`reranker.rs`, `scorer.rs`, `session.rs`, `dev.rs`)
+- Extends `MonotonicGbdt` to `SKGB` v2 (`NUM_FEATURES = 25`, backwards-compatible with v1 `22` features), adding `+1` monotonic features `[22] damped_neural_margin`, `[23] damped_neural_prob`, and `[24] damped_neural_vs_oov`.
+- `ContextRingBuffer::fill_slice` supplies up to `10` preceding clause tokens (`recent_context`) across all `EvalContext` call sites with zero heap allocation.
+- Step 5 pre-ranks up to `8` candidates by `heuristic_base`, computes pre-softmax motor-excess/stem-dominance damped advantage over `<OOV_ABSTAIN>`, feeds `[22..=24]` into GBDT v2 (`crates/smartkey-core/assets/en_reranker.bin`, `8,630` bytes, `32` trees, `40,408` samples, weighted log-loss `0.4769 -> 0.1126`), and preserves post-reranker Stem-Dominance (`"is dsaible" -> "disable"` across all 3 `Aggressiveness` presets).
+
+### 4. Path B Closed Function-Word Confusion Allowlist (`scorer.rs`)
+- Replaces open `d <= 1` Path B diagnostic search with `CONFUSABLE_FUNCTION_PAIRS` (closed-set grammatical/function-word pairs plus `form <-> from`, including `DL >= 2` apostrophe contractions `there/their <-> they're`, `your <-> you're`, `were <-> we're`, `whose <-> who's`), rejecting open-class content words (`rag`, `bot`, `git`, `seen`, `meant`) and gating `or <-> of` behind high-confidence thresholds.
+
+### 5. Measured Phase 2 Benchmarks & Artifact Sizes
+- **Artifact sizes:**
+  - `dicts/en/neural_ctx.bin`: `1,707,830` bytes (`1.63 MiB`, budget `<= 1,750,000` bytes)
+  - `crates/smartkey-core/assets/en_reranker.bin`: `8,630` bytes (`<= 16,384` bytes)
+  - `crates/smartkey-core/assets/en_lexicon.skdict`: `7,696,268` bytes (`7.34 MiB`, embeds both `TAG_NEURAL_MODEL` and `TAG_GBDT_MODEL`)
+  - `crates/smartkey-core/assets/vi_lexicon.skdict`: `522,121` bytes (`0.50 MiB`)
+- **Workspace & lint gates:** `cargo check -p smartkey-core -p smartkey-ffi -p smartkey-cli --no-default-features` clean, `cargo test --workspace` `235/235` passed (`15` suites), `cargo clippy --workspace --all-targets -- -D warnings` clean, `./scripts/check-versions.sh` passed (`0.4.2`).
+- **`smartkey-dev eval`:** `95/95` (`100.0%`) must-fix recall, `141/141` (`100.0%` unchanged, `0` false positives), token latency `p50 = 0.8 µs | p95 = 76.0 µs | p99 = 498.5 µs`.
+- **`smartkey-dev replay-eval`:**
+  - 14-day log replay: `5,012` records, `real_word_declined = 220/220` unchanged (`0` FP), `undo_pairs = 38/113` avoided, `manual_fixes = 128/653` recalled.
+  - Phase 0/1/2 & VI suite: `33/33` passed (`0` failures), including `"the recenyc bias" -> "the recency bias"`, `"in receny years" -> "in recent years"`, `"is dsaible" -> "disable"` across all 3 presets, cold `"intration" -> Unchanged`, and zero-FP developer-Markdown phrases (`"plugins or"`, `"has there"`, `"instead if"`, `"type it"`, `"recency or"`, `"recency then"`).
+  - Latency: general replay `p50 = 58.8 µs | p95 = 595.1 µs | p99 = 690.4 µs`; gated Step 5 neural latency `p50 = 89.7 µs | p95 = 635.2 µs | p99 = 740.9 µs` (`n = 41`).
+
+---
+
 ## Verification & Deployment Checklist
 
 ```bash
 cargo test --workspace
+cargo check -p smartkey-core -p smartkey-ffi -p smartkey-cli --no-default-features
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run --release -p smartkey-cli --bin smartkey-dev -- train-neural
 cargo run --release -p smartkey-cli --bin smartkey-dev -- build-lexicon
 cargo run --release -p smartkey-cli --bin smartkey-dev -- train-reranker
+cargo run --release -p smartkey-cli --bin smartkey-dev -- build-lexicon
 cargo run --release -p smartkey-cli --bin smartkey-dev -- eval
 cargo run --release -p smartkey-cli --bin smartkey-dev -- replay-eval
 ./scripts/check-versions.sh

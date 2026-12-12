@@ -6,9 +6,10 @@ use proptest::prelude::*;
 use serde::Deserialize;
 use smartkey_core::{
     apply_key_to_buffer, build_pack_from_dir, sha256_hex, AppProfile, Candidate, DiagnosticEvent,
-    EvalContext, EvalOutcome, KeyInput, LangId, LanguageScorer, LatinScorer, LearnEvent, MatchKind,
-    PackBuildOptions, PackLexicon, Preset, RuleStore, ScorerConfig, SessionAction, SkipReason,
-    SmartKeyEngine, SmartKeySession, SpaceHabitKind, UndoResolution, UserRuleView,
+    EvalContext, EvalOutcome, EventLog, KeyInput, LangId, LanguageScorer, LatinScorer,
+    LearnEvent, MatchKind, PackBuildOptions, PackLexicon, Preset, RuleStore, ScorerConfig,
+    SessionAction, SkipReason, SmartKeyEngine, SmartKeySession, SpaceHabitKind, UndoResolution,
+    UserRuleView,
 };
 
 static REG_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -3544,6 +3545,56 @@ fn multinomial_motor_matrix_guards_and_zero_clean_prose_writes() {
     assert_eq!(engine.store().state().motor_matrix, matrix_before_off);
     assert_eq!(fs::read_to_string(&rules_path).unwrap(), raw_rules_before_off);
     assert_eq!(fs::read_to_string(&state_path).unwrap(), raw_state_before_off);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "bundled-en")]
+#[test]
+fn test_m3_session_path_b_closed_allowlist_ignores_open_class_words() {
+    let dir = std::env::temp_dir().join(format!(
+        "smartkey_m3_path_b_{}_{}",
+        std::process::id(),
+        REG_NONCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let log_dir = dir.join("logs");
+
+    let mut store = RuleStore::in_memory(Preset::Balanced);
+    store
+        .set_setting("diagnostics.event_log", "true")
+        .unwrap();
+    store.set_log_dir(Some(log_dir.clone()));
+
+    let mut engine = SmartKeyEngine::new_bundled(store).unwrap();
+    let mut session = SmartKeySession::new();
+    let mut buf = String::new();
+
+    // Open-class words (`rag`, `bot`, `git`, `seen`, `meant`) after strong bigrams must NOT emit
+    // `RealWordDeclined`, whereas closed-set `"sent form "` emits `RealWordDeclined("from")`.
+    feed_keys(
+        &mut session,
+        &mut engine,
+        &mut buf,
+        "have seen have meant the rag the bot the git sent form ",
+    );
+    assert_eq!(
+        buf,
+        "have seen have meant the rag the bot the git sent form "
+    );
+
+    let records = EventLog::read_records_in_range(&log_dir, None, None).unwrap();
+    let declined: Vec<_> = records
+        .iter()
+        .filter_map(|r| match &r.event {
+            DiagnosticEvent::RealWordDeclined {
+                word, candidate, ..
+            } => Some((word.as_str(), candidate.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(declined, vec![("form", "from")]);
 
     let _ = fs::remove_dir_all(&dir);
 }

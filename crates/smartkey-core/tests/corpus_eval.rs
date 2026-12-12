@@ -978,3 +978,288 @@ fn challenger_oov_compounds_do_not_false_split() {
         }
     }
 }
+
+#[test]
+fn phase2_m3_synthetic_neural_rare_word_unlock_and_path_b_smoke() {
+    use smartkey_core::neural_ctx::train::{train_neural_context_model, NeuralTrainConfig};
+    use smartkey_core::reranker::{FlatNode, MonotonicGbdt, MonotonicTree, RERANKER_VERSION, NUM_FEATURES};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static M3_SYN_ID: AtomicU64 = AtomicU64::new(1);
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "smartkey_m3_syn_{}_{}",
+        std::process::id(),
+        M3_SYN_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    let corpus = "\
+1\tThe recency bias affects the model.
+2\tThe recency effect shapes memory.
+3\tThe recency boost helps ranking.
+4\tDue to the recency effect we wait.
+5\tIn recent years the system grew.
+6\tIn recent months teams built tools.
+7\tEmail from john arrived today.
+8\tFill out the form before leaving.
+9\tI think they're going to win.
+10\tAt their house we had dinner.
+11\tThe recency metric matters in recent tests.
+12\tI think they're ready and at their desk.
+";
+    let n_cfg = NeuralTrainConfig {
+        vocab_size: 128,
+        epochs: 35,
+        learning_rate: 0.025,
+        num_negatives: 8,
+        batch_size: 16,
+        val_mod: 10,
+        run_syntactic_probes: false,
+        ..NeuralTrainConfig::default()
+    };
+    let (neural, _) =
+        train_neural_context_model(&[corpus], None, &n_cfg).expect("synthetic neural train");
+
+    // Synthetic pack with `recency` (freq=62 < 72), `recent` (freq=144), `the` (freq=250),
+    // and function-word confusables (`there`, `their`, `they're`, `form`, `from`, `rag`, `tag`).
+    let aosp = "\
+ word=the,f=250\n\
+ word=i,f=250\n\
+ word=think,f=210\n\
+ word=recency,f=62\n\
+ word=recent,f=144\n\
+ word=nitration,f=57\n\
+ word=there,f=230\n\
+ word=their,f=230\n\
+ word=they're,f=210\n\
+ word=form,f=210\n\
+ word=from,f=240\n\
+ word=sent,f=200\n\
+ word=rag,f=150\n\
+ word=tag,f=160\n";
+    let bigrams = "sent from 10000000\nsent tag 10000000\n";
+    fs::write(tmp_dir.join("us.combined"), aosp).unwrap();
+    fs::write(tmp_dir.join("bigrams.txt"), bigrams).unwrap();
+    let pack_toml = format!(
+        "[pack]\ncode = \"en\"\nversion = \"0.4.2\"\nformat_version = 3\ntier = \"data\"\nlicense = \"GPL-3.0-or-later\"\n\n\
+         [variants.en_US]\nfreq_slot = 0\ndefault = true\n\n\
+         [sources.en_us]\nformat = \"aosp_combined\"\npath = \"us.combined\"\nsha256 = \"{}\"\nlicense = \"Apache-2.0\"\nvariants = [\"en_US\"]\n\n\
+         [sources.bigrams]\nformat = \"bigram_counts\"\npath = \"bigrams.txt\"\nsha256 = \"{}\"\nlicense = \"MIT\"\n",
+        sha256_hex(aosp.as_bytes()),
+        sha256_hex(bigrams.as_bytes()),
+    );
+    fs::write(tmp_dir.join("pack.toml"), pack_toml).unwrap();
+    let built = build_pack_from_dir(&tmp_dir, &PackBuildOptions::default()).unwrap();
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    let lex = PackLexicon::from_owned_bytes(built.bytes).unwrap();
+    let gbdt = MonotonicGbdt {
+        version: RERANKER_VERSION,
+        max_depth: 1,
+        num_features: NUM_FEATURES as u8,
+        base_score: 0.0,
+        learning_rate: 1.0,
+        trees: vec![MonotonicTree {
+            nodes: vec![
+                FlatNode {
+                    feature_idx: 23,
+                    threshold_or_leaf: 0.55,
+                    left_child: 1,
+                    right_child: 2,
+                },
+                FlatNode {
+                    feature_idx: -1,
+                    threshold_or_leaf: -0.5,
+                    left_child: 0,
+                    right_child: 0,
+                },
+                FlatNode {
+                    feature_idx: -1,
+                    threshold_or_leaf: 2.0,
+                    left_child: 0,
+                    right_child: 0,
+                },
+            ],
+        }],
+    };
+    let scorer = LatinScorer::new(lex)
+        .with_neural_model(neural)
+        .with_reranker(gbdt);
+    let cfg = ScorerConfig::default();
+
+    // Cold `intration` and cold `recenyc` remain Unchanged.
+    assert!(matches!(
+        scorer.evaluate("intration", &EvalContext::default(), &cfg, &EmptyUserRules),
+        EvalOutcome::Unchanged { .. }
+    ));
+    assert!(matches!(
+        scorer.evaluate("recenyc", &EvalContext::default(), &cfg, &EmptyUserRules),
+        EvalOutcome::Unchanged { .. }
+    ));
+
+    // Verify trained neural model populates feat[22..=24] for `"the recenyc"`!
+    let ctx_the = EvalContext {
+        prev_word: Some("the"),
+        recent_context: &["the"],
+        ..EvalContext::default()
+    };
+    let feats = scorer.collect_reranker_training_candidates("recenyc", &ctx_the, &cfg, &EmptyUserRules);
+    let rec_feat = feats
+        .iter()
+        .find(|(c, _)| c == "recency")
+        .expect("recency candidate")
+        .1;
+    assert!(rec_feat[23] > 0.0, "damped_neural_prob should be populated");
+    assert!(rec_feat[22] > 0.0, "the recenyc -> recency margin > 0: {}", rec_feat[22]);
+
+    // Path B: `sent form -> from` fires; open-class `sent rag` is rejected.
+    let (cand, _, _) = scorer
+        .find_real_word_context_alternative("form", "sent", &cfg, &EmptyUserRules)
+        .expect("sent form -> from");
+    assert_eq!(cand, "from");
+    assert!(scorer
+        .find_real_word_context_alternative("rag", "sent", &cfg, &EmptyUserRules)
+        .is_none());
+}
+
+#[cfg(feature = "bundled-en")]
+#[test]
+fn phase2_m3_bundled_en_preserves_stem_dominance_cold_intration_and_path_b_allowlist() {
+    let scorer = LatinScorer::new_bundled().expect("bundled English lexicon must load");
+    let cfg = ScorerConfig::default();
+
+    // Cold `intration` stays Unchanged.
+    assert!(matches!(
+        scorer.evaluate("intration", &EvalContext::default(), &cfg, &EmptyUserRules),
+        EvalOutcome::Unchanged { .. }
+    ));
+
+    // Path B closed allowlist: `sent form -> from` fires, while open-class `rag`/`bot`/`git`/`seen`/`meant`
+    // return None even on the full bundled lexicon.
+    let (cand, cand_bg, typed_bg) = scorer
+        .find_real_word_context_alternative("form", "sent", &cfg, &EmptyUserRules)
+        .expect("sent form -> from on bundled lexicon");
+    assert_eq!(cand, "from");
+    assert!(cand_bg > typed_bg);
+
+    for open_word in ["rag", "bot", "git", "seen", "meant"] {
+        assert!(
+            scorer
+                .find_real_word_context_alternative_with_ctx(
+                    open_word,
+                    "have",
+                    &["i", "have"],
+                    &cfg,
+                    &EmptyUserRules,
+                )
+                .is_none(),
+            "bundled Path B must reject open-class word {open_word:?}"
+        );
+    }
+}
+
+#[test]
+fn phase2_disk_pack_session_disambiguation_and_boundary_isolation() {
+    use smartkey_core::{
+        apply_key_to_buffer, KeyInput, LexiconRegistry, SmartKeyEngine, SmartKeySession,
+    };
+
+    let feed = |session: &mut SmartKeySession, engine: &mut SmartKeyEngine, text: &str| -> String {
+        let mut buf = String::new();
+        for (idx, ch) in text.chars().enumerate() {
+            let key = KeyInput::Char(ch);
+            let out = session.process_key(engine, key, (idx as u64 + 1) * 15);
+            apply_key_to_buffer(&mut buf, key, &out.action);
+        }
+        buf
+    };
+
+    let skdict_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/en_lexicon.skdict");
+    let bytes = fs::read(&skdict_path).expect("read en_lexicon.skdict");
+    let lex = PackLexicon::from_owned_bytes(bytes.clone()).expect("parse en_lexicon.skdict");
+    assert!(
+        lex.neural_model().is_some(),
+        "en_lexicon.skdict must contain TAG_NEURAL_MODEL for --no-default-features runtime parity"
+    );
+    assert!(
+        !lex.gbdt_model().is_empty(),
+        "en_lexicon.skdict must contain TAG_GBDT_MODEL for --no-default-features runtime parity"
+    );
+
+    let scorer = LatinScorer::new(lex);
+    for aggr in [
+        Aggressiveness::Conservative,
+        Aggressiveness::Balanced,
+        Aggressiveness::Aggressive,
+    ] {
+        let aggr_cfg = ScorerConfig {
+            aggressiveness: aggr,
+            ..ScorerConfig::default()
+        };
+        let ctx = EvalContext {
+            prev_word: Some("is"),
+            recent_context: &["is"],
+            ..EvalContext::default()
+        };
+        assert!(
+            matches!(
+                scorer.evaluate("dsaible", &ctx, &aggr_cfg, &EmptyUserRules),
+                EvalOutcome::Autocorrect { ref replacement, .. } if replacement == "disable"
+            ),
+            "disk-pack `is dsaible -> disable` failed under {aggr:?}"
+        );
+    }
+    assert!(matches!(
+        scorer.evaluate(
+            "intration",
+            &EvalContext::default(),
+            &ScorerConfig::default(),
+            &EmptyUserRules,
+        ),
+        EvalOutcome::Unchanged { .. }
+    ));
+
+    let make_disk_engine = || {
+        let mut reg = LexiconRegistry::new();
+        reg.insert_pack(
+            "en",
+            PackLexicon::from_owned_bytes(bytes.clone()).expect("parse en_lexicon.skdict"),
+        );
+        SmartKeyEngine::from_registry(reg, RuleStore::in_memory(Preset::Balanced))
+    };
+
+    // Syntactic disambiguation + dev-Markdown zero-FP checks on a fresh session/engine
+    for (input, expected) in [
+        ("the recenyc bias ", "the recency bias "),
+        ("in receny years ", "in recent years "),
+        ("is dsaible ", "is disable "),
+        ("plugins or ", "plugins or "),
+        ("has there ", "has there "),
+        ("instead if ", "instead if "),
+        ("type it ", "type it "),
+        ("recency or ", "recency or "),
+        ("recency then ", "recency then "),
+        // Sentence / clause boundary isolation: `"the."` and `"the,"` must NOT leak `"the"`
+        ("the. recenyc ", "the. recenyc "),
+        ("the, recenyc ", "the, recenyc "),
+    ] {
+        let mut engine = make_disk_engine();
+        let mut session = SmartKeySession::new();
+        let actual = feed(&mut session, &mut engine, input);
+        assert_eq!(actual, expected, "disk-pack session mismatch for {input:?}");
+    }
+
+    #[cfg(feature = "bundled-en")]
+    {
+        let mut bundled = SmartKeyEngine::in_memory_default().expect("bundled engine");
+        for (input, expected) in [
+            ("the recenyc bias ", "the recency bias "),
+            ("in receny years ", "in recent years "),
+            ("is dsaible ", "is disable "),
+        ] {
+            let mut session = SmartKeySession::new();
+            assert_eq!(feed(&mut session, &mut bundled, input), expected);
+        }
+    }
+}

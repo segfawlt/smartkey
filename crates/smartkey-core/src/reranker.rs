@@ -1,20 +1,22 @@
 //! Pure-Rust compact monotonic Gradient Boosted Decision Tree (GBDT) reranker.
 //!
 //! Zero external ML dependencies. Stores up to 32 depth-4 binary trees in a flat `~8 KB`
-//! little-endian binary format (`SKGB` v1) with hard monotonicity guarantees across
-//! frequency, motor edit cost, context, and heuristic gap features.
+//! little-endian binary format (`SKGB` v1/v2) with hard monotonicity guarantees across
+//! frequency, motor edit cost, context, heuristic gap, and damped neural context features.
 
 use std::cmp::Ordering;
 
 pub const RERANKER_MAGIC: [u8; 4] = *b"SKGB";
-pub const RERANKER_VERSION: u8 = 1;
-pub const NUM_FEATURES: usize = 22;
+pub const RERANKER_VERSION_V1: u8 = 1;
+pub const RERANKER_VERSION: u8 = 2;
+pub const NUM_FEATURES_V1: usize = 22;
+pub const NUM_FEATURES: usize = 25;
 pub const MAX_TREES: usize = 32;
 pub const MAX_DEPTH: usize = 4;
 
 pub type FeatureVec = [f32; NUM_FEATURES];
 
-/// Per-feature monotonicity direction for `SPEC.md` §5.6:
+/// Per-feature monotonicity direction for `SPEC.md` §5.3 / §5.6:
 /// - `+1`: higher feature value may never decrease predicted logit
 /// - `-1`: higher feature value may never increase predicted logit
 /// - `0`: unconstrained
@@ -41,6 +43,9 @@ pub const FEATURE_MONOTONICITY: [i8; NUM_FEATURES] = [
     0,  // [19] pool_size_inv
     -1, // [20] motor_excess_vs_min
     1,  // [21] heuristic_gap_vs_second
+    1,  // [22] damped_neural_margin
+    1,  // [23] damped_neural_prob
+    1,  // [24] damped_neural_vs_oov
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -155,15 +160,17 @@ impl MonotonicGbdt {
             return Err("invalid reranker magic".to_string());
         }
         let version = bytes[4];
-        if version != RERANKER_VERSION {
-            return Err(format!("unsupported reranker version {version}"));
-        }
+        let expected_features = match version {
+            RERANKER_VERSION_V1 => NUM_FEATURES_V1,
+            RERANKER_VERSION => NUM_FEATURES,
+            _ => return Err(format!("unsupported reranker version {version}")),
+        };
         let num_trees = bytes[5] as usize;
         let max_depth = bytes[6];
         let num_features = bytes[7];
-        if num_features as usize != NUM_FEATURES {
+        if num_features as usize != expected_features {
             return Err(format!(
-                "reranker expects {NUM_FEATURES} features, got {num_features}"
+                "reranker v{version} expects {expected_features} features, got {num_features}"
             ));
         }
         let base_score = f32::from_le_bytes(bytes[8..12].try_into().unwrap());
@@ -200,7 +207,7 @@ impl MonotonicGbdt {
                 if !threshold_or_leaf.is_finite() {
                     return Err("non-finite threshold/leaf in reranker".to_string());
                 }
-                if feature_idx < -1 || feature_idx >= NUM_FEATURES as i8 {
+                if feature_idx < -1 || feature_idx >= num_features as i8 {
                     return Err(format!("invalid feature_idx {feature_idx} in tree {t_idx}"));
                 }
                 if feature_idx >= 0
@@ -631,14 +638,20 @@ mod tests {
             feat[19] = 1.0 / (1.0 + (next_f32() * 8.0).floor());
             feat[20] = (feat[1] - 0.5).max(0.0); // motor_excess (-)
             feat[21] = (next_f32() - 0.3) * 0.8; // heuristic_gap (+)
+            feat[22] = (next_f32() - 0.3) * 1.6; // damped_neural_margin (+)
+            feat[23] = next_f32(); // damped_neural_prob (+)
+            feat[24] = (next_f32() - 0.2) * 1.5; // damped_neural_vs_oov (+)
 
             let score = 1.2 * feat[0]
                 - 1.3 * feat[1]
                 + 0.7 * feat[11]
                 + 0.5 * feat[14]
                 + 0.9 * feat[21]
+                + 0.6 * feat[22]
+                + 0.8 * feat[23]
+                + 0.5 * feat[24]
                 + 0.15 * (next_f32() - 0.5);
-            rows.push((feat, score > 0.35));
+            rows.push((feat, score > 0.85));
         }
         rows
     }
@@ -648,6 +661,8 @@ mod tests {
         let data = synthetic_training_dataset(400);
         let cfg = TrainConfig::default();
         let (model, metrics) = train_monotonic_gbdt(&data, &cfg).expect("train should succeed");
+        assert_eq!(model.version, RERANKER_VERSION);
+        assert_eq!(model.num_features, NUM_FEATURES as u8);
         assert!(metrics.final_loss < metrics.initial_loss);
         assert!(metrics.model_bytes <= 16_384, "model too big: {}", metrics.model_bytes);
 
@@ -655,14 +670,143 @@ mod tests {
         let decoded = MonotonicGbdt::from_bytes(&bytes).unwrap();
         assert_eq!(model, decoded);
 
-        // Corrupt magic and feature count must fail gracefully:
+        // Corrupt magic, version, and feature count must fail gracefully:
         let mut bad_magic = bytes.clone();
         bad_magic[0] = b'X';
         assert!(MonotonicGbdt::from_bytes(&bad_magic).is_err());
 
+        let mut bad_version = bytes.clone();
+        bad_version[4] = 99;
+        assert!(MonotonicGbdt::from_bytes(&bad_version).is_err());
+
         let mut bad_feats = bytes.clone();
-        bad_feats[7] = 10;
+        bad_feats[7] = NUM_FEATURES_V1 as u8;
         assert!(MonotonicGbdt::from_bytes(&bad_feats).is_err());
+
+        // v2 model with feature_idx == 25 (out of 0..25) must be rejected:
+        let bad_v2_feat_idx = MonotonicGbdt {
+            version: RERANKER_VERSION,
+            max_depth: 1,
+            num_features: NUM_FEATURES as u8,
+            base_score: 0.0,
+            learning_rate: 0.1,
+            trees: vec![MonotonicTree {
+                nodes: vec![
+                    FlatNode {
+                        feature_idx: NUM_FEATURES as i8,
+                        threshold_or_leaf: 0.5,
+                        left_child: 1,
+                        right_child: 2,
+                    },
+                    FlatNode {
+                        feature_idx: -1,
+                        threshold_or_leaf: -0.2,
+                        left_child: 0,
+                        right_child: 0,
+                    },
+                    FlatNode {
+                        feature_idx: -1,
+                        threshold_or_leaf: 0.2,
+                        left_child: 0,
+                        right_child: 0,
+                    },
+                ],
+            }],
+        };
+        let bad_v2_bytes = bad_v2_feat_idx.to_bytes().unwrap();
+        assert!(MonotonicGbdt::from_bytes(&bad_v2_bytes).is_err());
+
+        // Trailing bytes must be rejected:
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(MonotonicGbdt::from_bytes(&trailing).is_err());
+    }
+
+    #[test]
+    fn test_gbdt_v1_backwards_compat_roundtrip_and_malformed_rejection() {
+        let v1_model = MonotonicGbdt {
+            version: RERANKER_VERSION_V1,
+            max_depth: 1,
+            num_features: NUM_FEATURES_V1 as u8,
+            base_score: -0.25,
+            learning_rate: 0.1,
+            trees: vec![MonotonicTree {
+                nodes: vec![
+                    FlatNode {
+                        feature_idx: (NUM_FEATURES_V1 - 1) as i8, // [21] heuristic_gap_vs_second
+                        threshold_or_leaf: 0.1,
+                        left_child: 1,
+                        right_child: 2,
+                    },
+                    FlatNode {
+                        feature_idx: -1,
+                        threshold_or_leaf: -0.4,
+                        left_child: 0,
+                        right_child: 0,
+                    },
+                    FlatNode {
+                        feature_idx: -1,
+                        threshold_or_leaf: 0.6,
+                        left_child: 0,
+                        right_child: 0,
+                    },
+                ],
+            }],
+        };
+
+        let v1_bytes = v1_model.to_bytes().unwrap();
+        assert_eq!(v1_bytes[4], RERANKER_VERSION_V1);
+        assert_eq!(v1_bytes[7], NUM_FEATURES_V1 as u8);
+
+        let decoded = MonotonicGbdt::from_bytes(&v1_bytes).unwrap();
+        assert_eq!(decoded, v1_model);
+        assert_eq!(decoded.to_bytes().unwrap(), v1_bytes);
+
+        let mut low = [0.0f32; NUM_FEATURES];
+        low[21] = 0.05;
+        low[22] = 5.0; // v1 model ignores [22..25]
+        let mut high = [0.0f32; NUM_FEATURES];
+        high[21] = 0.50;
+        assert!((decoded.predict(&low) - (-0.25 + 0.1 * -0.4)).abs() < 1e-6);
+        assert!((decoded.predict(&high) - (-0.25 + 0.1 * 0.6)).abs() < 1e-6);
+
+        // v1 header claiming 25 features must be rejected:
+        let mut bad_v1_num_feats = v1_bytes.clone();
+        bad_v1_num_feats[7] = NUM_FEATURES as u8;
+        assert!(MonotonicGbdt::from_bytes(&bad_v1_num_feats).is_err());
+
+        // v1 model referencing feature_idx >= 22 (e.g. 22 or 24) must be rejected:
+        let bad_v1_feat_idx = MonotonicGbdt {
+            version: RERANKER_VERSION_V1,
+            max_depth: 1,
+            num_features: NUM_FEATURES_V1 as u8,
+            base_score: 0.0,
+            learning_rate: 0.1,
+            trees: vec![MonotonicTree {
+                nodes: vec![
+                    FlatNode {
+                        feature_idx: NUM_FEATURES_V1 as i8,
+                        threshold_or_leaf: 0.0,
+                        left_child: 1,
+                        right_child: 2,
+                    },
+                    FlatNode {
+                        feature_idx: -1,
+                        threshold_or_leaf: -0.1,
+                        left_child: 0,
+                        right_child: 0,
+                    },
+                    FlatNode {
+                        feature_idx: -1,
+                        threshold_or_leaf: 0.1,
+                        left_child: 0,
+                        right_child: 0,
+                    },
+                ],
+            }],
+        };
+        let bad_v1_bytes = bad_v1_feat_idx.to_bytes().unwrap();
+        assert!(MonotonicGbdt::from_bytes(&bad_v1_bytes).is_err());
     }
 
     #[test]

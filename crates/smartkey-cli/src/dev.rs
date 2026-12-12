@@ -4,6 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use smartkey_core::neural_ctx::train::{train_neural_context_model, NeuralTrainConfig};
+use smartkey_core::neural_ctx::NeuralContextModel;
 use smartkey_core::reranker::train::{train_monotonic_gbdt, TrainConfig};
 use smartkey_core::reranker::FeatureVec;
 use smartkey_core::vi_telex::{
@@ -13,8 +15,9 @@ use smartkey_core::vi_telex::{
 use smartkey_core::{
     apply_key_to_buffer, build_pack_from_dir, default_state_log_dir, Aggressiveness,
     DiagnosticEvent, Dialect, EmptyUserRules, EvalContext, EvalOutcome, EventLog, KeyInput,
-    LanguageScorer, LatinScorer, LearningConfig, LearningMode, PackBuildOptions, PackLexicon,
-    PackTier, Preset, RuleStore, ScorerConfig, SmartKeyEngine, SmartKeySession, UserRuleView,
+    LanguageScorer, LatinScorer, LearningConfig, LearningMode, LexiconRegistry, PackBuildOptions,
+    PackLexicon, PackTier, Preset, RuleStore, ScorerConfig, SmartKeyEngine, SmartKeySession,
+    UserRuleView,
 };
 
 fn workspace_root() -> PathBuf {
@@ -45,22 +48,34 @@ fn corpus_paths(root: &Path, lang: &str) -> (PathBuf, PathBuf) {
     }
 }
 
-fn load_en_scorer() -> Result<LatinScorer, String> {
-    #[cfg(feature = "bundled-en")]
-    {
-        if let Ok(s) = LatinScorer::new_bundled() {
-            return Ok(s);
-        }
-    }
-    let skdict_path = workspace_root().join("crates/smartkey-core/assets/en_lexicon.skdict");
+fn load_en_pack_from_disk(root: &Path) -> Result<PackLexicon, String> {
+    let skdict_path = root.join("crates/smartkey-core/assets/en_lexicon.skdict");
     let bytes = fs::read(&skdict_path).map_err(|e| {
         format!(
             "failed to read {}: {e} (run `smartkey-dev build-lexicon` first)",
             skdict_path.display()
         )
     })?;
-    let lex = PackLexicon::from_owned_bytes(bytes).map_err(|e| e.to_string())?;
-    Ok(LatinScorer::new(lex))
+    PackLexicon::from_owned_bytes(bytes).map_err(|e| e.to_string())
+}
+
+fn load_en_scorer_from_disk(root: &Path) -> Result<LatinScorer, String> {
+    Ok(LatinScorer::new(load_en_pack_from_disk(root)?))
+}
+
+fn load_en_scorer() -> Result<LatinScorer, String> {
+    let root = workspace_root();
+    let skdict_path = root.join("crates/smartkey-core/assets/en_lexicon.skdict");
+    if skdict_path.is_file() {
+        return load_en_scorer_from_disk(&root);
+    }
+    #[cfg(feature = "bundled-en")]
+    {
+        if let Ok(s) = LatinScorer::new_bundled() {
+            return Ok(s);
+        }
+    }
+    load_en_scorer_from_disk(&root)
 }
 
 fn build_single_pack(
@@ -533,6 +548,230 @@ fn generate_qwerty_perturbations(word: &str, seed: &mut u64) -> Vec<String> {
     out
 }
 
+fn cmd_train_neural(args: &[String]) -> Result<(), String> {
+    let root = workspace_root();
+    let mut corpora: Vec<PathBuf> = Vec::new();
+    let mut out_path = root.join("dicts/en/neural_ctx.bin");
+    let mut epochs: Option<usize> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--corpus" => {
+                i += 1;
+                let val = args.get(i).ok_or("--corpus requires a path")?;
+                corpora.push(PathBuf::from(val));
+            }
+            "--out" => {
+                i += 1;
+                let val = args.get(i).ok_or("--out requires a path")?;
+                out_path = PathBuf::from(val);
+            }
+            "--epochs" => {
+                i += 1;
+                let val = args.get(i).ok_or("--epochs requires a positive integer")?;
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --epochs {val:?}: {e}"))?;
+                if parsed == 0 {
+                    return Err("--epochs must be >= 1".to_string());
+                }
+                epochs = Some(parsed);
+            }
+            "--help" | "-h" => {
+                print_dev_help();
+                return Ok(());
+            }
+            other => {
+                return Err(format!(
+                    "unexpected argument {other:?} (usage: smartkey-dev train-neural [--corpus <path>]... [--out <path>] [--epochs <n>])"
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    if corpora.is_empty() {
+        let default_dir = root.join("data/sources/en");
+        let primary = default_dir.join("eng_news_2020_100K-sentences.txt");
+        if !primary.is_file() {
+            return Err(format!(
+                "missing default English corpus at {} (run smartkey-dev build-pack en --fetch)",
+                primary.display()
+            ));
+        }
+        corpora.push(primary.clone());
+        if let Ok(rd) = fs::read_dir(&default_dir) {
+            let mut extras: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p != &primary
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.contains("eng") && n.ends_with("sentences.txt"))
+                })
+                .collect();
+            extras.sort();
+            corpora.extend(extras);
+        }
+    } else {
+        for p in &corpora {
+            if !p.is_file() {
+                return Err(format!(
+                    "missing corpus file {} (run smartkey-dev build-pack en --fetch)",
+                    p.display()
+                ));
+            }
+        }
+    }
+
+    let t0 = Instant::now();
+    let mut texts = Vec::with_capacity(corpora.len());
+    for p in &corpora {
+        let raw = fs::read_to_string(p).map_err(|e| format!("failed to read {}: {e}", p.display()))?;
+        texts.push(raw);
+    }
+    let text_refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+
+    let lexicon = if root
+        .join("crates/smartkey-core/assets/en_lexicon.skdict")
+        .is_file()
+    {
+        Some(load_en_pack_from_disk(&root)?)
+    } else {
+        #[cfg(feature = "bundled-en")]
+        {
+            PackLexicon::from_bundled().ok()
+        }
+        #[cfg(not(feature = "bundled-en"))]
+        {
+            None
+        }
+    };
+
+    let mut cfg = NeuralTrainConfig::default();
+    if let Some(ep) = epochs {
+        cfg.epochs = ep;
+    }
+
+    println!(
+        "Training SKNC v1 neural context model from {} corpus file(s) (epochs={}, vocab_size={})...",
+        corpora.len(),
+        cfg.epochs,
+        cfg.vocab_size
+    );
+    let (model, metrics) = train_neural_context_model(&text_refs, lexicon.as_ref(), &cfg)?;
+    let bytes = model.to_bytes()?;
+    if bytes.len() > 1_750_000 {
+        return Err(format!(
+            "SKNC v1 artifact size {} bytes exceeds 1,750,000 byte budget",
+            bytes.len()
+        ));
+    }
+
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(&out_path, &bytes).map_err(|e| e.to_string())?;
+
+    let reloaded = NeuralContextModel::from_bytes(&bytes)
+        .map_err(|e| format!("failed to reload {}: {e}", out_path.display()))?;
+
+    println!(
+        "Trained {} ({} B / {:.2} MiB, vocab={}, sentences={} [train={}, val={}], examples={}, loss: {:.4} -> {:.4}) in {:.2}s",
+        out_path.display(),
+        bytes.len(),
+        bytes.len() as f64 / (1024.0 * 1024.0),
+        reloaded.vocab_size(),
+        metrics.total_sentences,
+        metrics.train_sentences,
+        metrics.val_sentences,
+        metrics.train_examples,
+        metrics.initial_loss,
+        metrics.final_loss,
+        t0.elapsed().as_secs_f64(),
+    );
+    println!(
+        "Held-out Validation: confusable_acc={:.2}% vs unigram_baseline={:.2}% ({} examples) | probes={}/{}",
+        100.0 * metrics.val_confusable_acc,
+        100.0 * metrics.val_unigram_acc,
+        metrics.val_examples,
+        metrics.probes_passed,
+        metrics.probes_total,
+    );
+
+    let probe_cases: &[(&[&str], &[&str], &str)] = &[
+        (&["the"], &["recency", "recent"], "the ___ (recency vs recent)"),
+        (&["in"], &["recent", "recency"], "in ___ (recent vs recency)"),
+        (&["email"], &["from", "form"], "email ___ (from vs form)"),
+        (
+            &["fill", "out", "the"],
+            &["form", "from"],
+            "fill out the ___ (form vs from)",
+        ),
+        (
+            &["i", "think"],
+            &["they're", "their", "there"],
+            "i think ___ (they're vs their/there)",
+        ),
+        (
+            &["at"],
+            &["their", "they're", "there"],
+            "at ___ (their vs they're/there)",
+        ),
+    ];
+    for &(ctx, cands, label) in probe_cases {
+        let s = reloaded.score_candidates(ctx, cands);
+        let winner = s.scores[0];
+        let runner_up = s.scores[1..s.len]
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        println!(
+            "  Probe {:<38}: winner={:.3} runner_up={:.3} margin={:+.3} oov={:.3}",
+            label,
+            winner,
+            runner_up,
+            winner - runner_up,
+            s.oov_score
+        );
+    }
+    Ok(())
+}
+
+fn is_clause_end_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '…' | '—' | '–'
+    )
+}
+
+fn clean_leipzig_clause_token(raw: &str) -> (Option<String>, bool) {
+    let trimmed_start = raw.trim_start_matches(|c: char| !c.is_ascii_alphabetic());
+    let stripped_end = trimmed_start.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
+    let trailing = &trimmed_start[stripped_end.len()..];
+    let clause_break = trailing.chars().any(is_clause_end_punct);
+
+    if stripped_end.len() < 2 || stripped_end.len() > 32 {
+        return (None, true);
+    }
+    let mut norm = String::with_capacity(stripped_end.len());
+    for ch in stripped_end.chars() {
+        let mapped = if ch == '’' { '\'' } else { ch.to_ascii_lowercase() };
+        if mapped.is_ascii_lowercase() || mapped == '\'' {
+            norm.push(mapped);
+        } else {
+            return (None, true);
+        }
+    }
+    if norm.starts_with('\'') || norm.ends_with('\'') {
+        return (None, true);
+    }
+    (Some(norm), clause_break)
+}
+
 fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
     let root = workspace_root();
     let mut explicit_logs_dir: Option<PathBuf> = None;
@@ -571,7 +810,13 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
     }
 
     let t0 = Instant::now();
-    let scorer = load_en_scorer()?;
+    // Load directly from disk so stale `bundled-en` bytes can never hide updated TAG_NEURAL_MODEL.
+    let scorer = load_en_scorer_from_disk(&root)?;
+    if scorer.lexicon().neural_model().is_none() {
+        return Err(
+            "crates/smartkey-core/assets/en_lexicon.skdict does not contain TAG_NEURAL_MODEL (run `smartkey-dev train-neural` then `smartkey-dev build-lexicon` first)".to_string()
+        );
+    }
     let config = ScorerConfig::default();
     let must_fix_path = corpus_dir.join("must_fix.tsv");
     let must_not_path = corpus_dir.join("must_not_touch.txt");
@@ -580,9 +825,9 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
     let must_not_raw = fs::read_to_string(&must_not_path)
         .map_err(|e| format!("failed to read {}: {e}", must_not_path.display()))?;
 
-    let mut samples: Vec<(FeatureVec, bool)> = Vec::with_capacity(16_384);
+    let mut samples: Vec<(FeatureVec, bool)> = Vec::with_capacity(24_576);
 
-    // 1. Golden corpus: must_fix (8x weight) & must_not_touch + anti-inflection anchors (4x weight)
+    // 1. Golden corpus: must_fix & must_not_touch + anti-inflection & rare-word syntactic anchors
     let mut corpus_rows = 0usize;
     for line in must_fix_raw.lines() {
         let trimmed = line.trim();
@@ -597,26 +842,29 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
         let typed = cols[1].trim();
         let punct_col = cols[2].trim();
         let expected_lower = cols[3].trim().to_lowercase();
+        let prev_word = if prev_col == "-" || prev_col == "^" {
+            None
+        } else {
+            Some(prev_col)
+        };
+        let prev_slice = prev_word.map(|p| [p]);
         let ctx = EvalContext {
-            prev_word: if prev_col == "-" || prev_col == "^" {
-                None
-            } else {
-                Some(prev_col)
-            },
+            prev_word,
             boundary_punct: if punct_col == "-" {
                 None
             } else {
                 punct_col.chars().next()
             },
             at_sentence_start: prev_col == "^",
+            recent_context: prev_slice.as_ref().map_or(&[][..], |s| &s[..]),
             ..EvalContext::default()
         };
         let mut cands =
             scorer.collect_reranker_training_candidates(typed, &ctx, &config, &EmptyUserRules);
         if cands.iter().any(|(c, _)| c == &expected_lower) {
             corpus_rows += 1;
-            // Sort competing negatives by heuristic score gap (`feat[21]`) descending, keeping top-2
-            // hard competitors alongside the positive so class balance stays calibrated for `w_fp = 4.0`.
+            // Sort competing negatives by heuristic score gap (`feat[21]`) descending, keeping top-1
+            // hard competitor alongside the positive so class balance stays calibrated for `w_fp = 4.0`.
             cands.sort_by(|a, b| b.1[21].total_cmp(&a.1[21]));
             for _ in 0..24 {
                 let mut neg_kept = 0usize;
@@ -650,18 +898,29 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
         }
     }
 
-    // Explicit hard-negative stem/rare-word boundary anchors (`intration`, `is dsaible -> disable`):
-    for (prev, typed, expected_opt) in [
-        (None, "intration", None),
-        (None, "receny", None),
-        (Some("is"), "dsaible", Some("disable")),
-        (Some("be"), "dsaible", Some("disable")),
-        (Some("is"), "obvserve", Some("observe")),
-        (Some("is"), "compiel", Some("compile")),
-        (Some("is"), "reuqire", Some("require")),
-    ] {
+    // Explicit hard-negative stem/rare-word & syntactic disambiguation anchors:
+    let explicit_anchors: &[(&[&str], &str, Option<&str>)] = &[
+        (&[], "intration", None),
+        (&[], "receny", None),
+        (&["the"], "recenyc", Some("recency")),
+        (&["due", "to", "the"], "recenyc", Some("recency")),
+        (&["measuring", "the"], "recenyc", Some("recency")),
+        (&["with", "high"], "recenyc", Some("recency")),
+        (&["in"], "receny", Some("recent")),
+        (&["in", "the"], "receny", Some("recent")),
+        (&["is"], "dsaible", Some("disable")),
+        (&["be"], "dsaible", Some("disable")),
+        (&["is"], "obvserve", Some("observe")),
+        (&["is"], "compiel", Some("compile")),
+        (&["is"], "reuqire", Some("require")),
+    ];
+    for &(ctx_toks, typed, expected_opt) in explicit_anchors {
+        let prev_word = ctx_toks.last().copied();
+        let prev2_word = (ctx_toks.len() >= 2).then(|| ctx_toks[ctx_toks.len() - 2]);
         let ctx = EvalContext {
-            prev_word: prev,
+            prev_word,
+            prev2_word,
+            recent_context: ctx_toks,
             ..EvalContext::default()
         };
         let cands =
@@ -776,8 +1035,10 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
                     candidate,
                     ..
                 } => {
+                    let prev_slice = (!prev.is_empty()).then_some([prev.as_str()]);
                     let ctx = EvalContext {
                         prev_word: (!prev.is_empty()).then_some(prev.as_str()),
+                        recent_context: prev_slice.as_ref().map_or(&[][..], |s| &s[..]),
                         ..EvalContext::default()
                     };
                     let cand_l = candidate.to_lowercase();
@@ -801,45 +1062,105 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
         }
     }
 
-    // 3. Synthetic motor perturbations over top English lexicon words & Leipzig 3-gram contexts
-    let mut contexts: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    // 3. Synthetic motor perturbations over Leipzig 10-word clause contexts (including rare & confusable words)
+    let mut contexts: Vec<(String, Vec<String>, u8)> = Vec::new();
     let mut per_word_counts: HashMap<String, usize> = HashMap::new();
+    let mut general_count = 0usize;
+    let mut rare_conf_count = 0usize;
+    let confusable_focus: HashSet<&str> = [
+        "recency",
+        "recent",
+        "recently",
+        "disable",
+        "disabled",
+        "observe",
+        "observed",
+        "compile",
+        "compiled",
+        "require",
+        "requires",
+        "form",
+        "from",
+        "their",
+        "there",
+        "they're",
+        "its",
+        "it's",
+        "than",
+        "then",
+        "your",
+        "you're",
+        "were",
+        "where",
+        "we're",
+        "effect",
+        "affect",
+        "frequency",
+        "frequent",
+        "latency",
+        "consistency",
+        "accuracy",
+    ]
+    .into_iter()
+    .collect();
+
     let leipzig_path = root.join("data/sources/en/eng_news_2020_100K-sentences.txt");
     if leipzig_path.is_file() {
         if let Ok(raw) = fs::read_to_string(&leipzig_path) {
-            for line in raw.lines().take(25_000) {
+            for line in raw.lines() {
                 let text = line.split_once('\t').map(|(_, rhs)| rhs).unwrap_or(line);
-                let tokens: Vec<String> = text
-                    .split_whitespace()
-                    .map(|t| t.trim_matches(|c: char| !c.is_ascii_alphabetic()).to_ascii_lowercase())
-                    .filter(|t| t.len() >= 2 && t.is_ascii() && t.chars().all(|c| c.is_ascii_lowercase()))
-                    .collect();
-                for win in tokens.windows(3) {
-                    let (w0, w1, w2) = (&win[0], &win[1], &win[2]);
-                    if w2.len() < 3 || w2.len() > 12 {
-                        continue;
+                let mut clause: Vec<String> = Vec::new();
+                for raw_tok in text.split_whitespace() {
+                    let (maybe_tok, clause_break) = clean_leipzig_clause_token(raw_tok);
+                    if let Some(tok) = maybe_tok {
+                        if !clause.is_empty() && (3..=12).contains(&tok.len()) {
+                            if let Some(m) = scorer.lexicon().lookup_word(&tok) {
+                                if !m.is_offensive()
+                                    && !m.is_cased_only()
+                                    && scorer.lexicon().is_valid_meta(m, Dialect::EnUs)
+                                {
+                                    let eff_freq =
+                                        scorer.lexicon().effective_freq_meta(m, Dialect::EnUs);
+                                    let is_focus = confusable_focus.contains(tok.as_str());
+                                    let is_rare_anchor = (58..75).contains(&eff_freq);
+                                    if eff_freq >= 58 {
+                                        let seen = per_word_counts.entry(tok.clone()).or_insert(0);
+                                        let take_rare = (is_rare_anchor || is_focus)
+                                            && rare_conf_count < 600
+                                            && *seen < 4;
+                                        let take_general = eff_freq >= 75
+                                            && general_count < 2_200
+                                            && *seen < 2;
+                                        if take_rare || take_general {
+                                            *seen += 1;
+                                            if take_rare {
+                                                rare_conf_count += 1;
+                                            } else {
+                                                general_count += 1;
+                                            }
+                                            let start = clause.len().saturating_sub(10);
+                                            contexts.push((
+                                                tok.clone(),
+                                                clause[start..].to_vec(),
+                                                eff_freq,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        clause.push(tok);
+                        if clause_break {
+                            clause.clear();
+                        }
+                    } else {
+                        clause.clear();
                     }
-                    let Some(m2) = scorer.lexicon().lookup_word(w2) else {
-                        continue;
-                    };
-                    if m2.is_offensive()
-                        || m2.is_cased_only()
-                        || !scorer.lexicon().is_valid_meta(m2, Dialect::EnUs)
-                        || scorer.lexicon().effective_freq_meta(m2, Dialect::EnUs) < 75
-                    {
-                        continue;
-                    }
-                    let seen = per_word_counts.entry(w2.clone()).or_insert(0);
-                    if *seen >= 2 {
-                        continue;
-                    }
-                    *seen += 1;
-                    contexts.push((w2.clone(), Some(w1.clone()), Some(w0.clone())));
-                    if contexts.len() >= 2_500 {
+                    if general_count >= 2_200 && rare_conf_count >= 600 {
                         break;
                     }
                 }
-                if contexts.len() >= 2_500 {
+                if general_count >= 2_200 && rare_conf_count >= 600 {
                     break;
                 }
             }
@@ -847,7 +1168,7 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
     }
     // Supplement with high-frequency smash_entries for longer words (`len >= 7`) even offline:
     for entry in scorer.lexicon().smash_entries().iter().step_by(3) {
-        if contexts.len() >= 3_200 {
+        if contexts.len() >= 3_400 {
             break;
         }
         if entry.freq < 95 || entry.word.len() > 12 {
@@ -857,16 +1178,20 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
         let seen = per_word_counts.entry(w.to_string()).or_insert(0);
         if *seen == 0 {
             *seen = 1;
-            contexts.push((w.to_string(), None, None));
+            contexts.push((w.to_string(), Vec::new(), entry.freq));
         }
     }
 
     let mut seed: u64 = 0x51A7_C0DE_2026_0004;
     let mut synth_rows = 0usize;
-    for (target, prev1, prev2) in &contexts {
+    for (target, recent, eff_freq) in &contexts {
+        let recent_refs: Vec<&str> = recent.iter().map(String::as_str).collect();
+        let prev1 = recent_refs.last().copied();
+        let prev2 = (recent_refs.len() >= 2).then(|| recent_refs[recent_refs.len() - 2]);
         let ctx = EvalContext {
-            prev_word: prev1.as_deref(),
-            prev2_word: prev2.as_deref(),
+            prev_word: prev1,
+            prev2_word: prev2,
+            recent_context: &recent_refs,
             ..EvalContext::default()
         };
         for typo in generate_qwerty_perturbations(target, &mut seed) {
@@ -880,8 +1205,22 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
                 let mut neg_kept = 0usize;
                 for (cand, feat) in &cands {
                     if cand == target {
-                        let unctx_tie = feat[21] < 0.05 && feat[11] <= 0.01 && feat[12] <= 0.01;
-                        samples.push((*feat, !unctx_tie));
+                        let has_ctx_unlock = (feat[23] >= 0.55 && feat[24] >= 0.60 && feat[22] >= 0.25)
+                            || feat[11] >= 0.35
+                            || feat[12] >= 0.35;
+                        if *eff_freq < 72 {
+                            if has_ctx_unlock {
+                                for _ in 0..8 {
+                                    samples.push((*feat, true));
+                                }
+                            }
+                        } else {
+                            let unctx_tie = feat[21] < 0.05
+                                && feat[11] <= 0.01
+                                && feat[12] <= 0.01
+                                && feat[22] < 0.15;
+                            samples.push((*feat, !unctx_tie));
+                        }
                     } else if neg_kept < 1 {
                         samples.push((*feat, false));
                         neg_kept += 1;
@@ -908,8 +1247,10 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
     fs::write(&out_path, &bytes).map_err(|e| e.to_string())?;
 
     println!(
-        "Trained {} ({} B, trees={}, samples={} [pos={}, neg={}], corpus={}, logs={}, synth={}, loss: {:.4} -> {:.4}) in {:.2}s",
+        "Trained {} (v{}, feats={}, {} B, trees={}, samples={} [pos={}, neg={}], corpus={}, logs={}, synth={}, rare_ctx={}, loss: {:.4} -> {:.4}) in {:.2}s",
         out_path.display(),
+        model.version,
+        model.num_features,
         metrics.model_bytes,
         model.trees.len(),
         metrics.samples,
@@ -918,12 +1259,13 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
         corpus_rows,
         log_rows,
         synth_rows,
+        rare_conf_count,
         metrics.initial_loss,
         metrics.final_loss,
         t0.elapsed().as_secs_f64(),
     );
 
-    // Immediately verify trained model against the golden corpus gate + stem-dominance regression:
+    // Immediately verify trained model against the golden corpus gate + Phase 2 syntactic/stem-dominance checks:
     let verified_scorer = scorer.with_reranker(model);
     eval_with_scorer(&verified_scorer, "en", false, &must_fix_path, &must_not_path)?;
     for aggr in [
@@ -937,6 +1279,7 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
         };
         let ctx = EvalContext {
             prev_word: Some("is"),
+            recent_context: &["is"],
             ..EvalContext::default()
         };
         let out = verified_scorer.evaluate("dsaible", &ctx, &aggr_cfg, &EmptyUserRules);
@@ -949,7 +1292,55 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
             }
         }
     }
-    println!("Verified post-reranker Stem-Dominance (`is dsaible -> disable`) across all 3 aggressiveness levels.");
+
+    let recency_ctx = EvalContext {
+        prev_word: Some("the"),
+        recent_context: &["the"],
+        ..EvalContext::default()
+    };
+    match verified_scorer.evaluate("recenyc", &recency_ctx, &config, &EmptyUserRules) {
+        EvalOutcome::Autocorrect { replacement, .. } if replacement == "recency" => {}
+        other => {
+            let expl = verified_scorer.explain("recenyc", &recency_ctx, &config, &EmptyUserRules);
+            let cands = verified_scorer.collect_reranker_training_candidates(
+                "recenyc",
+                &recency_ctx,
+                &config,
+                &EmptyUserRules,
+            );
+            let rec_feat = cands
+                .iter()
+                .find(|(c, _)| c == "recency")
+                .map(|(_, f)| format!("n_margin={:.3} n_prob={:.3} n_vs_oov={:.3}", f[22], f[23], f[24]))
+                .unwrap_or_default();
+            return Err(format!(
+                "post-reranker `the recenyc -> recency` failed: got {other:?}, {rec_feat}, top={:?}",
+                expl.top_candidates
+            ));
+        }
+    }
+    let recent_ctx = EvalContext {
+        prev_word: Some("in"),
+        recent_context: &["in"],
+        ..EvalContext::default()
+    };
+    match verified_scorer.evaluate("receny", &recent_ctx, &config, &EmptyUserRules) {
+        EvalOutcome::Autocorrect { replacement, .. } if replacement == "recent" => {}
+        other => {
+            return Err(format!(
+                "post-reranker `in receny -> recent` failed: got {other:?}"
+            ));
+        }
+    }
+    match verified_scorer.evaluate("intration", &EvalContext::default(), &config, &EmptyUserRules) {
+        EvalOutcome::Unchanged { .. } => {}
+        other => {
+            return Err(format!(
+                "post-reranker cold `intration -> Unchanged` failed: got {other:?}"
+            ));
+        }
+    }
+    println!("Verified post-reranker Stem-Dominance (`is dsaible -> disable`), `the recenyc -> recency`, `in receny -> recent`, and cold `intration -> Unchanged`.");
     Ok(())
 }
 
@@ -1043,6 +1434,18 @@ fn feed_session_text(
     buf
 }
 
+fn build_replay_engine(root: &Path) -> Result<SmartKeyEngine, String> {
+    let mut reg = LexiconRegistry::new();
+    let en_pack = load_en_pack_from_disk(root)?;
+    let vi_pack = load_vi_pack(root)?;
+    reg.insert_pack("en", en_pack);
+    reg.insert_pack("vi", vi_pack);
+    Ok(SmartKeyEngine::from_registry(
+        reg,
+        RuleStore::in_memory(Preset::Balanced),
+    ))
+}
+
 fn cmd_replay_eval(args: &[String]) -> Result<(), String> {
     let root = workspace_root();
     let mut explicit_logs_dir: Option<PathBuf> = None;
@@ -1086,6 +1489,7 @@ fn cmd_replay_eval(args: &[String]) -> Result<(), String> {
 
     let config = ScorerConfig::default();
     let mut latencies_ns: Vec<u64> = Vec::new();
+    let mut neural_latencies_ns: Vec<u64> = Vec::new();
     let mut reg_failures: Vec<String> = Vec::new();
     let mut reg_passed = 0usize;
     let mut reg_total = 0usize;
@@ -1098,6 +1502,16 @@ fn cmd_replay_eval(args: &[String]) -> Result<(), String> {
             reg_failures.push(format!("  [{name}] {detail}"));
         }
     };
+
+    check_reg(
+        "en_pack_neural_and_gbdt_present",
+        scorer.lexicon().neural_model().is_some() && !scorer.lexicon().gbdt_model().is_empty(),
+        format!(
+            "neural_present={} gbdt_bytes={}",
+            scorer.lexicon().neural_model().is_some(),
+            scorer.lexicon().gbdt_model().len()
+        ),
+    );
 
     // 1. 14-day event log replay (skipped cleanly when default logs dir is absent)
     let logs_dir = match explicit_logs_dir {
@@ -1146,8 +1560,10 @@ fn cmd_replay_eval(args: &[String]) -> Result<(), String> {
                     if seen_declined.insert((w_l.clone(), p_l.clone()))
                         && scorer.lexicon().contains_valid(&w_l, Dialect::EnUs)
                     {
+                        let prev_slice = (!prev.is_empty()).then_some([prev.as_str()]);
                         let ctx = EvalContext {
                             prev_word: (!prev.is_empty()).then_some(prev.as_str()),
+                            recent_context: prev_slice.as_ref().map_or(&[][..], |s| &s[..]),
                             ..EvalContext::default()
                         };
                         let t0 = Instant::now();
@@ -1239,7 +1655,7 @@ fn cmd_replay_eval(args: &[String]) -> Result<(), String> {
         }
     }
 
-    // 2. Phase 0 / Phase 1 EN Regression Suite
+    // 2. Phase 0 / Phase 1 / Phase 2 EN Regression Suite
     {
         let t0 = Instant::now();
         let out = scorer.evaluate("intration", &EvalContext::default(), &config, &EmptyUserRules);
@@ -1261,8 +1677,7 @@ fn cmd_replay_eval(args: &[String]) -> Result<(), String> {
             format!("expected recent, got {out:?}"),
         );
 
-        let mut engine =
-            SmartKeyEngine::new_from_dirs(&[], true, RuleStore::in_memory(Preset::Balanced));
+        let mut engine = build_replay_engine(&root)?;
         let mut session = SmartKeySession::new();
         // Preset::Balanced uses UndoMode::Step: 1st BS pops space, 2nd BS reverts `recent -> receny`,
         // next 6 BS erase `receny`, then typing `recency ok ` resolves EditedToThird and confirms `recency`.
@@ -1288,6 +1703,73 @@ fn cmd_replay_eval(args: &[String]) -> Result<(), String> {
         );
     }
 
+    // Phase 2 multi-word syntactic disambiguation & zero-FP developer-Markdown checks
+    {
+        let ctx_the = EvalContext {
+            prev_word: Some("the"),
+            recent_context: &["the"],
+            ..EvalContext::default()
+        };
+        let t0 = Instant::now();
+        let out_recency = scorer.evaluate("recenyc", &ctx_the, &config, &EmptyUserRules);
+        neural_latencies_ns.push(t0.elapsed().as_nanos() as u64);
+        check_reg(
+            "the_recenyc->recency",
+            matches!(&out_recency, EvalOutcome::Autocorrect { replacement, .. } if replacement == "recency"),
+            format!("expected recency, got {out_recency:?}"),
+        );
+
+        let ctx_in = EvalContext {
+            prev_word: Some("in"),
+            recent_context: &["in"],
+            ..EvalContext::default()
+        };
+        let t1 = Instant::now();
+        let out_recent = scorer.evaluate("receny", &ctx_in, &config, &EmptyUserRules);
+        neural_latencies_ns.push(t1.elapsed().as_nanos() as u64);
+        check_reg(
+            "in_receny->recent",
+            matches!(&out_recent, EvalOutcome::Autocorrect { replacement, .. } if replacement == "recent"),
+            format!("expected recent, got {out_recent:?}"),
+        );
+
+        let mut engine = build_replay_engine(&root)?;
+        let mut session = SmartKeySession::new();
+        let buf_recency = feed_session_text(&mut session, &mut engine, "the recenyc bias ");
+        check_reg(
+            "session_the_recenyc_bias",
+            buf_recency == "the recency bias ",
+            format!("expected \"the recency bias \", got {buf_recency:?}"),
+        );
+
+        let mut engine2 = build_replay_engine(&root)?;
+        let mut session2 = SmartKeySession::new();
+        let buf_recent = feed_session_text(&mut session2, &mut engine2, "in receny years ");
+        check_reg(
+            "session_in_receny_years",
+            buf_recent == "in recent years ",
+            format!("expected \"in recent years \", got {buf_recent:?}"),
+        );
+
+        for phrase in [
+            "plugins or ",
+            "has there ",
+            "instead if ",
+            "type it ",
+            "recency or ",
+            "recency then ",
+        ] {
+            let mut eng = build_replay_engine(&root)?;
+            let mut sess = SmartKeySession::new();
+            let actual = feed_session_text(&mut sess, &mut eng, phrase);
+            check_reg(
+                "dev_markdown_zero_fp",
+                actual == phrase,
+                format!("expected {phrase:?} unchanged, got {actual:?}"),
+            );
+        }
+    }
+
     {
         let t0 = Instant::now();
         let out = scorer.evaluate("pinnig", &EvalContext::default(), &config, &EmptyUserRules);
@@ -1301,8 +1783,7 @@ fn cmd_replay_eval(args: &[String]) -> Result<(), String> {
     }
 
     {
-        let mut engine =
-            SmartKeyEngine::new_from_dirs(&[], true, RuleStore::in_memory(Preset::Balanced));
+        let mut engine = build_replay_engine(&root)?;
         let mut session = SmartKeySession::new();
         session.on_mobile_manual_fix(&mut engine, "antigraviy", "antigravity");
         session.on_mobile_manual_fix(&mut engine, "antigravti", "antigravity");
@@ -1348,16 +1829,46 @@ fn cmd_replay_eval(args: &[String]) -> Result<(), String> {
         };
         let ctx = EvalContext {
             prev_word: Some("is"),
+            recent_context: &["is"],
             ..EvalContext::default()
         };
         let t0 = Instant::now();
         let out = scorer.evaluate("dsaible", &ctx, &aggr_cfg, &EmptyUserRules);
-        latencies_ns.push(t0.elapsed().as_nanos() as u64);
+        neural_latencies_ns.push(t0.elapsed().as_nanos() as u64);
         check_reg(
             "is_dsaible->disable",
             matches!(&out, EvalOutcome::Autocorrect { replacement, .. } if replacement == "disable"),
             format!("aggr={aggr:?} expected disable, got {out:?}"),
         );
+    }
+
+    // Additional Step 5 gated neural latency samples over context-enabled non-word tokens
+    let neural_bench_cases: &[(&[&str], &str)] = &[
+        (&["due", "to", "the"], "recenyc"),
+        (&["in", "the"], "receny"),
+        (&["it", "is"], "obvserve"),
+        (&["we", "should"], "compiel"),
+        (&["the", "system", "will"], "reuqire"),
+        (&["email", "sent"], "fomr"),
+        (&["fill", "out", "the"], "fomr"),
+        (&["we", "need", "to"], "improvment"),
+        (&["at", "their"], "houes"),
+        (&["i", "think"], "theyre"),
+        (&["in", "recent"], "yeasr"),
+        (&["measuring", "the"], "recenyc"),
+    ];
+    for &(ctx_toks, typed) in neural_bench_cases {
+        let ctx = EvalContext {
+            prev_word: ctx_toks.last().copied(),
+            prev2_word: (ctx_toks.len() >= 2).then(|| ctx_toks[ctx_toks.len() - 2]),
+            recent_context: ctx_toks,
+            ..EvalContext::default()
+        };
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            let _ = scorer.evaluate(typed, &ctx, &config, &EmptyUserRules);
+            neural_latencies_ns.push(t0.elapsed().as_nanos() as u64);
+        }
     }
 
     for (input, expected) in [
@@ -1367,8 +1878,7 @@ fn cmd_replay_eval(args: &[String]) -> Result<(), String> {
         ("an user ", "a user "),
         ("a unique ", "a unique "),
     ] {
-        let mut engine =
-            SmartKeyEngine::new_from_dirs(&[], true, RuleStore::in_memory(Preset::Balanced));
+        let mut engine = build_replay_engine(&root)?;
         let mut session = SmartKeySession::new();
         let buf = feed_session_text(&mut session, &mut engine, input);
         check_reg(
@@ -1405,8 +1915,7 @@ fn cmd_replay_eval(args: &[String]) -> Result<(), String> {
         );
     }
     {
-        let mut engine =
-            SmartKeyEngine::new_from_dirs(&[], true, RuleStore::in_memory(Preset::Balanced));
+        let mut engine = build_replay_engine(&root)?;
         *engine.store_mut().learning_config_mut() = LearningConfig {
             mode: LearningMode::Full,
             unknown_threshold: 3,
@@ -1425,22 +1934,30 @@ fn cmd_replay_eval(args: &[String]) -> Result<(), String> {
     }
 
     latencies_ns.sort_unstable();
-    let pct = |p: f64| -> f64 {
-        if latencies_ns.is_empty() {
+    neural_latencies_ns.sort_unstable();
+    let pct = |samples: &[u64], p: f64| -> f64 {
+        if samples.is_empty() {
             return 0.0;
         }
-        let idx = (((latencies_ns.len() - 1) as f64) * p).round() as usize;
-        latencies_ns[idx] as f64 / 1000.0
+        let idx = (((samples.len() - 1) as f64) * p).round() as usize;
+        samples[idx] as f64 / 1000.0
     };
     println!(
-        "Phase 0/1 & VI Gate: {reg_passed}/{reg_total} passed ({} failures)",
+        "Phase 0/1/2 & VI   : {reg_passed}/{reg_total} passed ({} failures)",
         reg_failures.len()
     );
     println!(
         "Replay Latency     : p50 = {:.1} µs | p95 = {:.1} µs | p99 = {:.1} µs",
-        pct(0.50),
-        pct(0.95),
-        pct(0.99)
+        pct(&latencies_ns, 0.50),
+        pct(&latencies_ns, 0.95),
+        pct(&latencies_ns, 0.99)
+    );
+    println!(
+        "Gated Neural Step5 : p50 = {:.1} µs | p95 = {:.1} µs | p99 = {:.1} µs (n={})",
+        pct(&neural_latencies_ns, 0.50),
+        pct(&neural_latencies_ns, 0.95),
+        pct(&neural_latencies_ns, 0.99),
+        neural_latencies_ns.len()
     );
     if !reg_failures.is_empty() {
         println!("\nReplay Regression Failures ({}):", reg_failures.len());
@@ -1466,9 +1983,11 @@ COMMANDS:
   eval [--lang <code>] [--without-count2w]
                   Run golden must-fix / must-not-touch corpus gate & latency benchmark
   replay-eval [--logs-dir <path>] [--corpus-dir <path>]
-                  Benchmark golden corpus, 14-day event logs, Phase 0/1 & VI Telex regressions
+                  Benchmark golden corpus, 14-day event logs, Phase 0/1/2 & VI Telex regressions
+  train-neural [--corpus <path>]... [--out <path>] [--epochs <n>]
+                  Train pure-Rust SKNC v1 neural context encoder (dicts/en/neural_ctx.bin)
   train-reranker [--logs-dir <path>] [--corpus-dir <path>] [--out <path>]
-                  Train compact monotonic GBDT reranker (crates/smartkey-core/assets/en_reranker.bin)
+                  Train compact monotonic GBDT v2 reranker (crates/smartkey-core/assets/en_reranker.bin)
   build-pack <lang|all> [--dicts-dir <path>] [--out <path>] [--fetch] [--verify] [--without-count2w] [--allow-ambiguous]
                   Compile a .skdict v3 pack from dicts/<lang>/pack.toml
   build-lexicon [--fetch]
@@ -1488,6 +2007,7 @@ fn main() {
         Some("build-lexicon") => cmd_build_lexicon(&args[1..]),
         Some("eval") => cmd_eval(&args[1..]),
         Some("replay-eval") => cmd_replay_eval(&args[1..]),
+        Some("train-neural") => cmd_train_neural(&args[1..]),
         Some("train-reranker") => cmd_train_reranker(&args[1..]),
         Some("--help" | "-h" | "help") => {
             print_dev_help();
@@ -1499,7 +2019,7 @@ fn main() {
         }
         Some(other) => {
             eprintln!(
-                "error: unexpected argument {other:?} (usage: smartkey-dev <eval | replay-eval | train-reranker | build-pack | build-lexicon>)"
+                "error: unexpected argument {other:?} (usage: smartkey-dev <eval | replay-eval | train-neural | train-reranker | build-pack | build-lexicon>)"
             );
             std::process::exit(2);
         }
