@@ -5233,7 +5233,6 @@ mod tests {
 
     #[test]
     fn cli_dict_install_validates_v3_header_lang_and_lists_legacy_and_manifest() {
-        use std::collections::BTreeMap;
         use smartkey_core::lexicon::{
             build_words_fst_bytes, serialize_skdict_v3, LanguageRules, PackHeader, PackTier,
             SkdictV3Payload, SourceManifestEntry, WordMeta,
@@ -5273,17 +5272,9 @@ mod tests {
         let es_bytes = serialize_skdict_v3(&SkdictV3Payload {
             header: &es_hdr,
             words_fst: &words_fst,
-            typos_fst: &[],
-            typo_pool: &[],
-            variant_rewrites: &[],
-            bigrams: &BTreeMap::new(),
-            smash_entries: &[],
-            proper_nouns: &[],
-            shorthand: &[],
-            slang_set: &[],
             rules: Some(&LanguageRules::default()),
-            syllable_dict: &[],
             source_manifest: &manifest,
+            ..Default::default()
         });
 
         // Wrong expected lang must fail and clean up staged file.

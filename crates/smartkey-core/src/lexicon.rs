@@ -57,11 +57,16 @@ pub const TAG_SLANG_SET: u16 = 0x0008;
 pub const TAG_LANGUAGE_RULES: u16 = 0x0009;
 pub const TAG_SYLLABLE_DICT: u16 = 0x000A;
 pub const TAG_SOURCE_MANIFEST: u16 = 0x000B;
+pub const TAG_SYLLABLE_FREQS: u16 = 0x000C;
+pub const TAG_SYLLABLE_BIGRAMS: u16 = 0x000D;
+pub const TAG_TRIGRAMS: u16 = 0x000E;
+pub const TAG_GBDT_MODEL: u16 = 0x000F;
 
 pub const FLAG_OFFENSIVE: u8 = 0x01;
 pub const FLAG_SHIELD: u8 = 0x02;
 pub const FLAG_TECH: u8 = FLAG_SHIELD;
 pub const FLAG_AMBIGUOUS_PROPER: u8 = 0x04;
+pub const FLAG_CASED_ONLY: u8 = 0x08;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -194,6 +199,11 @@ impl WordMeta {
     #[inline]
     pub fn is_ambiguous_proper(self) -> bool {
         (self.flags & FLAG_AMBIGUOUS_PROPER) != 0
+    }
+
+    #[inline]
+    pub fn is_cased_only(self) -> bool {
+        (self.flags & FLAG_CASED_ONLY) != 0
     }
 
     #[inline]
@@ -561,6 +571,106 @@ pub fn peek_skdict_header_and_manifest(
     Ok((header, manifest))
 }
 
+fn swap_open_diphthong_tone(syl_lower: &str, to_modern: bool) -> String {
+    let mut chars: Vec<char> = syl_lower.chars().collect();
+    if chars.len() >= 2 {
+        let i = chars.len() - 2;
+        let a = chars[i];
+        let b = chars[i + 1];
+        if to_modern {
+            let new_pair = match (a, b) {
+                ('ò', 'a') => Some(('o', 'à')),
+                ('ó', 'a') => Some(('o', 'á')),
+                ('ỏ', 'a') => Some(('o', 'ả')),
+                ('õ', 'a') => Some(('o', 'ã')),
+                ('ọ', 'a') => Some(('o', 'ạ')),
+                ('ò', 'e') => Some(('o', 'è')),
+                ('ó', 'e') => Some(('o', 'é')),
+                ('ỏ', 'e') => Some(('o', 'ẻ')),
+                ('õ', 'e') => Some(('o', 'ẽ')),
+                ('ọ', 'e') => Some(('o', 'ẹ')),
+                ('ù', 'y') => Some(('u', 'ỳ')),
+                ('ú', 'y') => Some(('u', 'ý')),
+                ('ủ', 'y') => Some(('u', 'ỷ')),
+                ('ũ', 'y') => Some(('u', 'ỹ')),
+                ('ụ', 'y') => Some(('u', 'ỵ')),
+                _ => None,
+            };
+            if let Some((na, nb)) = new_pair {
+                chars[i] = na;
+                chars[i + 1] = nb;
+                return chars.into_iter().collect();
+            }
+        } else {
+            let new_pair = match (a, b) {
+                ('o', 'à') => Some(('ò', 'a')),
+                ('o', 'á') => Some(('ó', 'a')),
+                ('o', 'ả') => Some(('ỏ', 'a')),
+                ('o', 'ã') => Some(('õ', 'a')),
+                ('o', 'ạ') => Some(('ọ', 'a')),
+                ('o', 'è') => Some(('ò', 'e')),
+                ('o', 'é') => Some(('ó', 'e')),
+                ('o', 'ẻ') => Some(('ỏ', 'e')),
+                ('o', 'ẽ') => Some(('õ', 'e')),
+                ('o', 'ẹ') => Some(('ọ', 'e')),
+                ('u', 'ỳ') => Some(('ù', 'y')),
+                ('u', 'ý') => Some(('ú', 'y')),
+                ('u', 'ỷ') => Some(('ủ', 'y')),
+                ('u', 'ỹ') => Some(('ũ', 'y')),
+                ('u', 'ỵ') => Some(('ụ', 'y')),
+                _ => None,
+            };
+            if let Some((na, nb)) = new_pair {
+                chars[i] = na;
+                chars[i + 1] = nb;
+                return chars.into_iter().collect();
+            }
+        }
+    }
+    syl_lower.to_string()
+}
+
+/// Normalizes Vietnamese open `oa`/`oe`/`uy` syllables to modern tone placement (`hoà`, `thuý`, `quỳ`).
+pub fn to_modern_vi_tone(syl_lower: &str) -> String {
+    swap_open_diphthong_tone(syl_lower, true)
+}
+
+/// Normalizes Vietnamese open `oa`/`oe`/`uy` syllables to traditional tone placement (`hòa`, `thúy`, `qùy`).
+pub fn to_traditional_vi_tone(syl_lower: &str) -> String {
+    swap_open_diphthong_tone(syl_lower, false)
+}
+
+/// Canonical Vietnamese tone key (modern style `hoà`, `thuý`, `quỳ`).
+pub fn canonical_vi_tone_key(syl_lower: &str) -> String {
+    to_modern_vi_tone(syl_lower)
+}
+
+/// Resolves a Vietnamese syllable against a sorted `syllable_dict` across modern/traditional tone variants.
+pub fn resolve_vi_syllable_index<S: AsRef<str>>(
+    syllable_dict: &[S],
+    syl_lower: &str,
+) -> Option<usize> {
+    if syllable_dict.is_empty() || syl_lower.is_empty() {
+        return None;
+    }
+    let modern = to_modern_vi_tone(syl_lower);
+    if let Ok(idx) = syllable_dict.binary_search_by(|s| s.as_ref().cmp(&modern)) {
+        return Some(idx);
+    }
+    let trad = to_traditional_vi_tone(syl_lower);
+    if trad != modern {
+        if let Ok(idx) = syllable_dict.binary_search_by(|s| s.as_ref().cmp(&trad)) {
+            return Some(idx);
+        }
+    }
+    if syl_lower != modern && syl_lower != trad {
+        if let Ok(idx) = syllable_dict.binary_search_by(|s| s.as_ref().cmp(syl_lower)) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
 /// Loaded language pack lexicon, known-smash table, variant rewriter, and bigram scorer.
 pub struct PackLexicon {
     header: PackHeader,
@@ -571,11 +681,16 @@ pub struct PackLexicon {
     proper_nouns: Vec<(Box<str>, Box<str>)>,
     bigram_keys: Vec<u32>,
     bigram_scores: Vec<u8>,
+    trigram_entries: Vec<[u8; 6]>,
     smash_entries: Vec<SmashEntry>,
     shorthand: Vec<(Box<str>, Box<str>)>,
     slang_set: Vec<Box<str>>,
     rules: LanguageRules,
     syllable_dict: Vec<Box<str>>,
+    syllable_freqs: Vec<u8>,
+    syllable_bigram_keys: Vec<u32>,
+    syllable_bigram_scores: Vec<u8>,
+    gbdt_model: Vec<u8>,
     source_manifest: Vec<SourceManifestEntry>,
     lev1: LevenshteinAutomatonBuilder,
     lev2: LevenshteinAutomatonBuilder,
@@ -593,11 +708,16 @@ struct ParsedSections {
     proper_nouns: Vec<(Box<str>, Box<str>)>,
     bigram_keys: Vec<u32>,
     bigram_scores: Vec<u8>,
+    trigram_entries: Vec<[u8; 6]>,
     smash_entries: Vec<SmashEntry>,
     shorthand: Vec<(Box<str>, Box<str>)>,
     slang_set: Vec<Box<str>>,
     rules: LanguageRules,
     syllable_dict: Vec<Box<str>>,
+    syllable_freqs: Vec<u8>,
+    syllable_bigram_keys: Vec<u32>,
+    syllable_bigram_scores: Vec<u8>,
+    gbdt_model: Vec<u8>,
     source_manifest: Vec<SourceManifestEntry>,
 }
 
@@ -662,12 +782,17 @@ impl PackLexicon {
         let mut variant_rewrites = vec![Vec::new(); variant_count];
         let mut bigram_keys = Vec::new();
         let mut bigram_scores = Vec::new();
+        let mut trigram_entries = Vec::new();
         let mut smash_entries = Vec::new();
         let mut proper_nouns = Vec::new();
         let mut shorthand = Vec::new();
         let mut slang_set = Vec::new();
         let mut rules = LanguageRules::default();
         let mut syllable_dict = Vec::new();
+        let mut syllable_freqs = Vec::new();
+        let mut syllable_bigram_keys = Vec::new();
+        let mut syllable_bigram_scores = Vec::new();
+        let mut gbdt_model = Vec::new();
         let mut source_manifest = Vec::new();
 
         while cursor < bytes.len() {
@@ -826,6 +951,52 @@ impl PackLexicon {
                 TAG_SOURCE_MANIFEST => {
                     source_manifest = parse_source_manifest_payload(payload)?;
                 }
+                TAG_SYLLABLE_FREQS => {
+                    let mut r = PayloadReader::new(payload, "SYLLABLE_FREQS");
+                    let count = r.read_u32()? as usize;
+                    if r.remaining() != count {
+                        return Err(LexiconError::CorruptSection("SYLLABLE_FREQS"));
+                    }
+                    syllable_freqs = r.read_bytes(count)?.to_vec();
+                    r.finish()?;
+                }
+                TAG_SYLLABLE_BIGRAMS => {
+                    let mut r = PayloadReader::new(payload, "SYLLABLE_BIGRAMS");
+                    let count = r.read_u32()? as usize;
+                    let expected_bytes = count
+                        .checked_mul(5)
+                        .ok_or(LexiconError::CorruptSection("SYLLABLE_BIGRAMS"))?;
+                    if r.remaining() != expected_bytes {
+                        return Err(LexiconError::CorruptSection("SYLLABLE_BIGRAMS"));
+                    }
+                    syllable_bigram_keys = Vec::with_capacity(count);
+                    syllable_bigram_scores = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let key = r.read_u32()?;
+                        let score = r.read_u8()?;
+                        syllable_bigram_keys.push(key);
+                        syllable_bigram_scores.push(score);
+                    }
+                    r.finish()?;
+                }
+                TAG_TRIGRAMS => {
+                    let mut r = PayloadReader::new(payload, "TRIGRAMS");
+                    let count = r.read_u32()? as usize;
+                    let expected_bytes = count
+                        .checked_mul(6)
+                        .ok_or(LexiconError::CorruptSection("TRIGRAMS"))?;
+                    if r.remaining() != expected_bytes {
+                        return Err(LexiconError::CorruptSection("TRIGRAMS"));
+                    }
+                    trigram_entries = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        trigram_entries.push(r.read_fixed::<6>()?);
+                    }
+                    r.finish()?;
+                }
+                TAG_GBDT_MODEL => {
+                    gbdt_model = payload.to_vec();
+                }
                 _ => {
                     // Forward compatibility: cleanly skip unknown TLV tags.
                 }
@@ -841,11 +1012,16 @@ impl PackLexicon {
             proper_nouns,
             bigram_keys,
             bigram_scores,
+            trigram_entries,
             smash_entries,
             shorthand,
             slang_set,
             rules,
             syllable_dict,
+            syllable_freqs,
+            syllable_bigram_keys,
+            syllable_bigram_scores,
+            gbdt_model,
             source_manifest,
         })
     }
@@ -856,6 +1032,12 @@ impl PackLexicon {
         typo_pool: Cow<'static, [u8]>,
         parsed: ParsedSections,
     ) -> Result<Self, LexiconError> {
+        if !parsed.syllable_freqs.is_empty()
+            && parsed.syllable_freqs.len() != parsed.syllable_dict.len()
+        {
+            return Err(LexiconError::CorruptSection("SYLLABLE_FREQS"));
+        }
+
         let words_fst = Map::new(words_cow)?;
         let typos_fst = Map::new(typos_cow)?;
 
@@ -875,11 +1057,16 @@ impl PackLexicon {
             proper_nouns: parsed.proper_nouns,
             bigram_keys: parsed.bigram_keys,
             bigram_scores: parsed.bigram_scores,
+            trigram_entries: parsed.trigram_entries,
             smash_entries: parsed.smash_entries,
             shorthand: parsed.shorthand,
             slang_set: parsed.slang_set,
             rules: parsed.rules,
             syllable_dict: parsed.syllable_dict,
+            syllable_freqs: parsed.syllable_freqs,
+            syllable_bigram_keys: parsed.syllable_bigram_keys,
+            syllable_bigram_scores: parsed.syllable_bigram_scores,
+            gbdt_model: parsed.gbdt_model,
             source_manifest: parsed.source_manifest,
             lev1: LevenshteinAutomatonBuilder::new(1, true),
             lev2: LevenshteinAutomatonBuilder::new(2, true),
@@ -909,6 +1096,62 @@ impl PackLexicon {
     #[inline]
     pub fn syllable_dict(&self) -> &[Box<str>] {
         &self.syllable_dict
+    }
+
+    #[inline]
+    pub fn syllable_freqs(&self) -> &[u8] {
+        &self.syllable_freqs
+    }
+
+    #[inline]
+    pub fn syllable_bigram_count(&self) -> usize {
+        self.syllable_bigram_keys.len()
+    }
+
+    #[inline]
+    pub fn trigram_count(&self) -> usize {
+        self.trigram_entries.len()
+    }
+
+    #[inline]
+    pub fn gbdt_model(&self) -> &[u8] {
+        &self.gbdt_model
+    }
+
+    #[inline]
+    pub fn resolve_canonical_vi_index(&self, syl_lower: &str) -> Option<usize> {
+        resolve_vi_syllable_index(&self.syllable_dict, syl_lower)
+    }
+
+    #[inline]
+    pub fn vi_syllable_freq(&self, syl_lower: &str) -> u8 {
+        if self.syllable_freqs.is_empty() {
+            return 0;
+        }
+        self.resolve_canonical_vi_index(syl_lower)
+            .and_then(|idx| self.syllable_freqs.get(idx).copied())
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn vi_bigram_score(&self, prev_syl_lower: &str, curr_syl_lower: &str) -> f32 {
+        if self.syllable_bigram_keys.is_empty() {
+            return 0.0;
+        }
+        let Some(i1) = self.resolve_canonical_vi_index(prev_syl_lower) else {
+            return 0.0;
+        };
+        let Some(i2) = self.resolve_canonical_vi_index(curr_syl_lower) else {
+            return 0.0;
+        };
+        if i1 > u16::MAX as usize || i2 > u16::MAX as usize {
+            return 0.0;
+        }
+        let key = ((i1 as u32) << 16) | (i2 as u32);
+        match self.syllable_bigram_keys.binary_search(&key) {
+            Ok(idx) => self.syllable_bigram_scores[idx] as f32 / 255.0,
+            Err(_) => 0.0,
+        }
     }
 
     #[inline]
@@ -1076,6 +1319,53 @@ impl PackLexicon {
         let key = ((prev_id as u32) << 16) | (cand_id as u32);
         match self.bigram_keys.binary_search(&key) {
             Ok(idx) => self.bigram_scores[idx] as f32 / 255.0,
+            Err(_) => 0.0,
+        }
+    }
+
+    /// Returns normalized trigram PMI boost `0.0..=1.0` for `(w0, w1, w2)` where all three
+    /// words have `1 <= word_id <= 16_383`.
+    #[inline]
+    pub fn trigram_score(&self, w0: &str, w1: &str, w2: &str) -> f32 {
+        if self.trigram_entries.is_empty() {
+            return 0.0;
+        }
+        let Some(m0) = self.lookup_word(w0) else {
+            return 0.0;
+        };
+        let Some(m1) = self.lookup_word(w1) else {
+            return 0.0;
+        };
+        let Some(m2) = self.lookup_word(w2) else {
+            return 0.0;
+        };
+        self.trigram_score_ids(m0.word_id, m1.word_id, m2.word_id)
+    }
+
+    #[inline]
+    pub fn trigram_score_ids(&self, id0: u16, id1: u16, id2: u16) -> f32 {
+        if self.trigram_entries.is_empty()
+            || id0 == 0
+            || id1 == 0
+            || id2 == 0
+            || id0 > 16_383
+            || id1 > 16_383
+            || id2 > 16_383
+        {
+            return 0.0;
+        }
+        let target_key = ((id0 as u64) << 28) | ((id1 as u64) << 14) | (id2 as u64);
+        match self.trigram_entries.binary_search_by_key(&target_key, |entry| {
+            let mut buf = [0u8; 8];
+            buf[..6].copy_from_slice(entry);
+            u64::from_le_bytes(buf) >> 6
+        }) {
+            Ok(idx) => {
+                let mut buf = [0u8; 8];
+                buf[..6].copy_from_slice(&self.trigram_entries[idx]);
+                let pmi_q = (u64::from_le_bytes(buf) & 0x3F) as f32;
+                pmi_q / 63.0
+            }
             Err(_) => 0.0,
         }
     }
@@ -1460,11 +1750,7 @@ fn compile_skdict_in_memory(
         bigrams: &bg_map,
         smash_entries: &smash_entries,
         proper_nouns: &pn_vec,
-        shorthand: &[],
-        slang_set: &[],
-        rules: None,
-        syllable_dict: &[],
-        source_manifest: &[],
+        ..Default::default()
     })
 }
 
@@ -1486,13 +1772,56 @@ pub struct SkdictV3Payload<'a> {
     pub typo_pool: &'a [u8],
     pub variant_rewrites: &'a [(u8, Vec<(String, String)>)],
     pub bigrams: &'a BTreeMap<u32, u8>,
+    pub trigrams: &'a [[u8; 6]],
     pub smash_entries: &'a [(u32, u8, u8, String)],
     pub proper_nouns: &'a [(String, String)],
     pub shorthand: &'a [(String, String)],
     pub slang_set: &'a [String],
     pub rules: Option<&'a LanguageRules>,
     pub syllable_dict: &'a [String],
+    pub syllable_freqs: &'a [u8],
+    pub syllable_bigrams: &'a BTreeMap<u32, u8>,
+    pub gbdt_model: &'a [u8],
     pub source_manifest: &'a [SourceManifestEntry],
+}
+
+fn default_pack_header() -> &'static PackHeader {
+    static DEFAULT_HEADER: OnceLock<PackHeader> = OnceLock::new();
+    DEFAULT_HEADER.get_or_init(|| PackHeader {
+        lang: String::new(),
+        pack_version: [0, 0, 0],
+        tier: PackTier::Data,
+        variants: Vec::new(),
+        freq_slots: Vec::new(),
+        default_variant_idx: 0,
+        feature_flags: 0,
+    })
+}
+
+static EMPTY_U32_U8_MAP: BTreeMap<u32, u8> = BTreeMap::new();
+
+impl Default for SkdictV3Payload<'_> {
+    fn default() -> Self {
+        Self {
+            header: default_pack_header(),
+            words_fst: &[],
+            typos_fst: &[],
+            typo_pool: &[],
+            variant_rewrites: &[],
+            bigrams: &EMPTY_U32_U8_MAP,
+            trigrams: &[],
+            smash_entries: &[],
+            proper_nouns: &[],
+            shorthand: &[],
+            slang_set: &[],
+            rules: None,
+            syllable_dict: &[],
+            syllable_freqs: &[],
+            syllable_bigrams: &EMPTY_U32_U8_MAP,
+            gbdt_model: &[],
+            source_manifest: &[],
+        }
+    }
 }
 
 fn write_u32_slice(buf: &mut Vec<u8>, data: &[u8]) {
@@ -1630,6 +1959,36 @@ pub fn serialize_skdict_v3(p: &SkdictV3Payload<'_>) -> Vec<u8> {
             write_u32_slice(&mut sec, syl.as_bytes());
         }
         write_tlv_section(&mut out, TAG_SYLLABLE_DICT, &sec);
+    }
+
+    if !p.syllable_freqs.is_empty() {
+        let mut sec = Vec::with_capacity(4 + p.syllable_freqs.len());
+        sec.extend_from_slice(&(p.syllable_freqs.len() as u32).to_le_bytes());
+        sec.extend_from_slice(p.syllable_freqs);
+        write_tlv_section(&mut out, TAG_SYLLABLE_FREQS, &sec);
+    }
+
+    if !p.syllable_bigrams.is_empty() {
+        let mut sec = Vec::with_capacity(4 + p.syllable_bigrams.len() * 5);
+        sec.extend_from_slice(&(p.syllable_bigrams.len() as u32).to_le_bytes());
+        for (&key, &score) in p.syllable_bigrams {
+            sec.extend_from_slice(&key.to_le_bytes());
+            sec.push(score);
+        }
+        write_tlv_section(&mut out, TAG_SYLLABLE_BIGRAMS, &sec);
+    }
+
+    if !p.trigrams.is_empty() {
+        let mut sec = Vec::with_capacity(4 + p.trigrams.len() * 6);
+        sec.extend_from_slice(&(p.trigrams.len() as u32).to_le_bytes());
+        for entry in p.trigrams {
+            sec.extend_from_slice(entry);
+        }
+        write_tlv_section(&mut out, TAG_TRIGRAMS, &sec);
+    }
+
+    if !p.gbdt_model.is_empty() {
+        write_tlv_section(&mut out, TAG_GBDT_MODEL, p.gbdt_model);
     }
 
     if !p.source_manifest.is_empty() {
@@ -1779,17 +2138,7 @@ dictionary=main:en_us,locale=en_US
         let bad_img = serialize_skdict_v3(&SkdictV3Payload {
             header: &bad_hdr,
             words_fst: &bad_wb.into_inner().unwrap(),
-            typos_fst: &[],
-            typo_pool: &[],
-            variant_rewrites: &[],
-            bigrams: &BTreeMap::new(),
-            smash_entries: &[],
-            proper_nouns: &[],
-            shorthand: &[],
-            slang_set: &[],
-            rules: None,
-            syllable_dict: &[],
-            source_manifest: &[],
+            ..Default::default()
         });
         assert!(matches!(
             PackLexicon::from_owned_bytes(bad_img),
@@ -1823,17 +2172,12 @@ dictionary=main:en_us,locale=en_US
         let mut img = serialize_skdict_v3(&SkdictV3Payload {
             header: &es_hdr,
             words_fst: &wb.into_inner().unwrap(),
-            typos_fst: &[],
-            typo_pool: &[],
-            variant_rewrites: &[],
-            bigrams: &BTreeMap::new(),
-            smash_entries: &[],
-            proper_nouns: &[],
             shorthand: &[("xq".to_string(), "porque".to_string())],
             slang_set: &["holi".to_string()],
             rules: Some(&LanguageRules::default()),
             syllable_dict: &["syl".to_string()],
             source_manifest: &manifest,
+            ..Default::default()
         });
         // Append an unknown future TLV tag 0x9999 with 4 bytes payload
         img.extend_from_slice(&0x9999u16.to_le_bytes());
@@ -1855,5 +2199,108 @@ dictionary=main:en_us,locale=en_US
         assert!(lex.is_slang_word("holi"));
         assert_eq!(lex.syllable_dict(), &["syl".to_string().into_boxed_str()]);
         assert_eq!(lex.source_manifest(), manifest.as_slice());
+    }
+
+    #[test]
+    fn skdict_v3_trigrams_vi_syllables_and_gbdt_roundtrip() {
+        let mut wb = MapBuilder::memory();
+        let meta = |wid: u16| WordMeta {
+            freq0: 200,
+            freq1: 200,
+            variant_mask: 0x03,
+            flags: 0,
+            word_id: wid,
+        };
+        wb.insert(b"brown", meta(2).pack()).unwrap();
+        wb.insert(b"fox", meta(3).pack()).unwrap();
+        wb.insert(b"over", meta(16_384).pack()).unwrap(); // > 14-bit 16_383 limit
+        wb.insert(b"quick", meta(1).pack()).unwrap();
+
+        let packed_tg = (((1u64) << 34) | ((2u64) << 20) | ((3u64) << 6) | 42u64)
+            .to_le_bytes()[0..6]
+            .try_into()
+            .unwrap();
+        let hdr = PackHeader {
+            lang: "en".to_string(),
+            pack_version: [0, 4, 2],
+            tier: PackTier::Data,
+            variants: vec!["en_US".to_string()],
+            freq_slots: vec![0x01],
+            default_variant_idx: 0,
+            feature_flags: 0,
+        };
+        let bytes = serialize_skdict_v3(&SkdictV3Payload {
+            header: &hdr,
+            words_fst: &wb.into_inner().unwrap(),
+            trigrams: &[packed_tg],
+            gbdt_model: b"GBDT_DUMMY",
+            ..Default::default()
+        });
+        let lex = PackLexicon::from_owned_bytes(bytes).unwrap();
+        assert_eq!(lex.trigram_count(), 1);
+        assert!((lex.trigram_score("quick", "brown", "fox") - (42.0 / 63.0)).abs() < 1e-6);
+        assert_eq!(lex.trigram_score("quick", "brown", "over"), 0.0);
+        assert_eq!(lex.gbdt_model(), b"GBDT_DUMMY");
+
+        // VI canonicalization + TAG_SYLLABLE_FREQS + TAG_SYLLABLE_BIGRAMS
+        let mut syls = vec![
+            "hoà".to_string(),
+            "nam".to_string(),
+            "quỳ".to_string(),
+            "sòa".to_string(),
+            "thuý".to_string(),
+        ];
+        syls.sort();
+        let vi_hdr = PackHeader {
+            lang: "vi".to_string(),
+            pack_version: [0, 4, 2],
+            tier: PackTier::ImeBridge,
+            variants: vec!["vi".to_string()],
+            freq_slots: vec![0x01],
+            default_variant_idx: 0,
+            feature_flags: 0,
+        };
+        let i_hoa = syls.binary_search(&"hoà".to_string()).unwrap() as u32;
+        let i_thuy = syls.binary_search(&"thuý".to_string()).unwrap() as u32;
+        let mut vi_bg = BTreeMap::new();
+        vi_bg.insert((i_hoa << 16) | i_thuy, 180u8);
+        let syl_freqs = vec![200u8, 120, 90, 50, 170];
+        let vi_bytes = serialize_skdict_v3(&SkdictV3Payload {
+            header: &vi_hdr,
+            syllable_dict: &syls,
+            syllable_freqs: &syl_freqs,
+            syllable_bigrams: &vi_bg,
+            ..Default::default()
+        });
+        let vi_lex = PackLexicon::from_owned_bytes(vi_bytes).unwrap();
+        assert_eq!(vi_lex.vi_syllable_freq("hoà"), 200);
+        assert_eq!(vi_lex.vi_syllable_freq("hòa"), 200);
+        assert_eq!(vi_lex.vi_syllable_freq("qùy"), 90);
+        assert_eq!(vi_lex.vi_syllable_freq("soà"), 50);
+        assert!((vi_lex.vi_bigram_score("hòa", "thúy") - (180.0 / 255.0)).abs() < 1e-6);
+
+        // Corrupt SYLLABLE_FREQS length mismatch fails hard
+        let bad_vi = serialize_skdict_v3(&SkdictV3Payload {
+            header: &vi_hdr,
+            syllable_dict: &syls,
+            syllable_freqs: &[100u8, 200],
+            ..Default::default()
+        });
+        assert!(matches!(
+            PackLexicon::from_owned_bytes(bad_vi),
+            Err(LexiconError::CorruptSection("SYLLABLE_FREQS"))
+        ));
+    }
+
+    #[test]
+    fn vi_tone_canonicalization_roundtrips() {
+        assert_eq!(to_modern_vi_tone("hòa"), "hoà");
+        assert_eq!(to_modern_vi_tone("thúy"), "thuý");
+        assert_eq!(to_modern_vi_tone("qùy"), "quỳ");
+        assert_eq!(canonical_vi_tone_key("hòa"), "hoà");
+        assert_eq!(to_traditional_vi_tone("hoà"), "hòa");
+        assert_eq!(to_traditional_vi_tone("thuý"), "thúy");
+        assert_eq!(to_traditional_vi_tone("soà"), "sòa");
+        assert_eq!(to_modern_vi_tone("của"), "của");
     }
 }

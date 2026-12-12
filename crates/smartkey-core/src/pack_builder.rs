@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use fst::MapBuilder;
 use serde::Deserialize;
@@ -10,9 +10,9 @@ use toml_edit::DocumentMut;
 
 use crate::keyboard::ascii_letter_mask;
 use crate::lexicon::{
-    lint_proper_nouns, serialize_skdict_v3, LanguageRules, PackHeader, PackLexicon, PackTier,
-    ReplacementKind, SkdictV3Payload, SourceManifestEntry, WordMeta, FLAG_AMBIGUOUS_PROPER,
-    FLAG_OFFENSIVE, FLAG_SHIELD, PROPER_NOUN_MIN_CASE_GAP,
+    lint_proper_nouns, resolve_vi_syllable_index, serialize_skdict_v3, LanguageRules, PackHeader,
+    PackLexicon, PackTier, ReplacementKind, SkdictV3Payload, SourceManifestEntry, WordMeta,
+    FLAG_AMBIGUOUS_PROPER, FLAG_CASED_ONLY, FLAG_OFFENSIVE, FLAG_SHIELD, PROPER_NOUN_MIN_CASE_GAP,
 };
 
 const SHA256_H0: [u32; 8] = [
@@ -162,6 +162,8 @@ pub struct SourceSpec {
     pub variants: Vec<String>,
     #[serde(default)]
     pub capture_bigrams: bool,
+    #[serde(default)]
+    pub optional: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -178,6 +180,8 @@ pub struct OverlaysSpec {
 #[serde(default)]
 pub struct BuildSpec {
     pub bigram_top_n: usize,
+    pub trigram_top_n: usize,
+    pub vi_bigram_top_n: usize,
     pub smash_min_freq: u8,
     pub proper_noun_freq: u8,
     pub tech_freq: u8,
@@ -188,6 +192,8 @@ impl Default for BuildSpec {
     fn default() -> Self {
         Self {
             bigram_top_n: 90_000,
+            trigram_top_n: 95_000,
+            vi_bigram_top_n: 88_000,
             smash_min_freq: 105,
             proper_noun_freq: 160,
             tech_freq: 172,
@@ -201,6 +207,7 @@ pub struct PackBuildOptions<'a> {
     pub sources_cache_dir: Option<&'a Path>,
     pub fetch: bool,
     pub allow_ambiguous: bool,
+    pub strict_gpl_licenses: bool,
     pub skip_sources: &'a [&'a str],
 }
 
@@ -213,11 +220,14 @@ pub struct BuiltPack {
     pub word_count: usize,
     pub typo_count: usize,
     pub bigram_count: usize,
+    pub trigram_count: usize,
     pub smash_count: usize,
     pub proper_noun_count: usize,
     pub shorthand_count: usize,
     pub slang_count: usize,
     pub syllable_count: usize,
+    pub syllable_freq_count: usize,
+    pub syllable_bigram_count: usize,
 }
 
 /// Parses `pack.toml` while preserving the TOML declaration order of `[variants.*]`.
@@ -276,6 +286,32 @@ fn license_has_nc_or_nd(license: &str) -> bool {
         })
 }
 
+const GPL3_COMPATIBLE_LICENSES: &[&str] = &[
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "Unlicense",
+    "CC-BY-4.0",
+    "GPL-2.0-or-later",
+    "GPL-3.0-or-later",
+];
+
+fn is_gpl3_compatible_spdx(license: &str) -> bool {
+    if license_has_nc_or_nd(license) {
+        return false;
+    }
+    license.split(" OR ").any(|branch| {
+        let branch = branch.trim().trim_start_matches('(').trim_end_matches(')').trim();
+        !branch.is_empty()
+            && branch.split(" AND ").all(|atom| {
+                let atom = atom.trim().trim_start_matches('(').trim_end_matches(')').trim();
+                GPL3_COMPATIBLE_LICENSES.contains(&atom)
+            })
+    })
+}
+
 fn check_license_warnings(
     src_name: &str,
     license: &str,
@@ -299,6 +335,24 @@ fn check_license_warnings(
         );
         eprintln!("warning: {msg}");
         warnings.push(msg);
+    }
+    Ok(())
+}
+
+fn check_license_policy(
+    src_name: &str,
+    license: &str,
+    strict_gpl_licenses: bool,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    check_license_warnings(src_name, license, warnings)?;
+    if strict_gpl_licenses {
+        let trimmed = license.trim();
+        if !is_gpl3_compatible_spdx(trimmed) {
+            return Err(format!(
+                "source {src_name:?} has license {trimmed:?}, which is not in the GPL-3.0-or-later-compatible allowlist"
+            ));
+        }
     }
     Ok(())
 }
@@ -343,14 +397,153 @@ fn resolve_source_path(
             .filter(|s| !s.is_empty())
             .unwrap_or(src_name);
         let decompressed_name = if spec.decompress.as_deref() == Some("gzip") {
-            base.strip_suffix(".gz").unwrap_or(base)
+            base.strip_suffix(".gz").unwrap_or(base).to_string()
+        } else if let Some(suffix) = spec
+            .decompress
+            .as_deref()
+            .and_then(|d| d.strip_prefix("tar_gz:"))
+        {
+            let stem = base
+                .strip_suffix(".tar.gz")
+                .or_else(|| base.strip_suffix(".tgz"))
+                .unwrap_or(base);
+            format!("{stem}{suffix}")
         } else {
-            base
+            base.to_string()
         };
         return Ok((cache_dir.join(lang).join(decompressed_name), false));
     }
     Err(format!(
         "source {src_name:?} must specify `path`, `cache_file`, or `url`"
+    ))
+}
+
+fn parse_tar_octal_or_base256(field: &[u8]) -> Result<u64, String> {
+    if field.first().is_some_and(|&b| (b & 0x80) != 0) {
+        let mut val = (field[0] & 0x7F) as u64;
+        for &b in &field[1..] {
+            val = (val << 8) | (b as u64);
+        }
+        return Ok(val);
+    }
+    let s = std::str::from_utf8(field)
+        .map_err(|_| "non-UTF-8 tar size field".to_string())?
+        .trim_matches(|c: char| c == '\0' || c == ' ');
+    if s.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(s, 8).map_err(|e| format!("invalid tar octal size {s:?}: {e}"))
+}
+
+fn extract_tar_gz_member(
+    tar_gz_path: &Path,
+    suffix: &str,
+    dest_file_path: &Path,
+    src_name: &str,
+) -> Result<(), String> {
+    if suffix.is_empty() {
+        return Err(format!("source {src_name:?} has empty tar_gz:<suffix>"));
+    }
+    let mut child = Command::new("gzip")
+        .args(["-dc", tar_gz_path.to_str().ok_or("non-UTF-8 tar.gz path")?])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn gzip for {src_name:?}: {e}"))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("missing gzip stdout for {src_name:?}"))?;
+
+    let mut hdr = [0u8; 512];
+    let mut found = false;
+    let mut extract_err: Option<String> = None;
+
+    loop {
+        match stdout.read_exact(&mut hdr) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => {
+                extract_err = Some(format!("failed reading tar header for {src_name:?}: {e}"));
+                break;
+            }
+        }
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        let name_end = hdr[0..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let name = String::from_utf8_lossy(&hdr[0..name_end]);
+        let prefix_end = hdr[345..500].iter().position(|&b| b == 0).unwrap_or(155);
+        let prefix = String::from_utf8_lossy(&hdr[345..345 + prefix_end]);
+        let full_path = if prefix.is_empty() {
+            name.into_owned()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let typeflag = hdr[156];
+        let size = match parse_tar_octal_or_base256(&hdr[124..136]) {
+            Ok(s) => s,
+            Err(e) => {
+                extract_err = Some(format!("corrupt tar entry in {src_name:?}: {e}"));
+                break;
+            }
+        };
+        let is_regular = typeflag == b'0' || typeflag == 0;
+        if is_regular && full_path.ends_with(suffix) {
+            let mut out = match fs::File::create(dest_file_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    extract_err = Some(format!("failed to create {}: {e}", dest_file_path.display()));
+                    break;
+                }
+            };
+            let mut limited = (&mut stdout).take(size);
+            match std::io::copy(&mut limited, &mut out) {
+                Ok(n) if n == size => {
+                    found = true;
+                }
+                Ok(n) => {
+                    extract_err = Some(format!(
+                        "truncated tar member {full_path:?} in {src_name:?}: expected {size} bytes, got {n}"
+                    ));
+                }
+                Err(e) => {
+                    extract_err = Some(format!("failed extracting {full_path:?} for {src_name:?}: {e}"));
+                }
+            }
+            break;
+        }
+        let padded = size.div_ceil(512) * 512;
+        if padded > 0 {
+            let mut skipper = (&mut stdout).take(padded);
+            if let Err(e) = std::io::copy(&mut skipper, &mut std::io::sink()) {
+                extract_err = Some(format!("failed skipping tar member in {src_name:?}: {e}"));
+                break;
+            }
+        }
+    }
+
+    drop(stdout);
+    if found {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(());
+    }
+    let output = child.wait_with_output();
+    if let Some(err) = extract_err {
+        return Err(err);
+    }
+    if let Ok(out) = output {
+        if !out.status.success() {
+            return Err(format!(
+                "gzip -dc failed for {src_name:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+    Err(format!(
+        "tar_gz member ending with {suffix:?} not found in {src_name:?}"
     ))
 }
 
@@ -395,7 +588,7 @@ fn fetch_source_if_needed(
                     "--retry",
                     "3",
                     "--max-time",
-                    "60",
+                    "180",
                     url,
                     "-o",
                     tmp_dest.to_str().ok_or("non-UTF-8 temp path")?,
@@ -430,7 +623,7 @@ fn fetch_source_if_needed(
                     "--retry",
                     "3",
                     "--max-time",
-                    "60",
+                    "180",
                     url,
                     "-o",
                     tmp_gz.to_str().ok_or("non-UTF-8 gzip temp path")?,
@@ -459,11 +652,52 @@ fn fetch_source_if_needed(
             file.write_all(&output.stdout)
                 .map_err(|e| format!("failed to write {}: {e}", tmp_dest.display()))?;
         }
+        tar_mode if tar_mode.starts_with("tar_gz:") => {
+            let suffix = &tar_mode["tar_gz:".len()..];
+            let tmp_tar_gz = dest_path.with_file_name(format!(
+                ".{}.tmp.{pid}.tar.gz",
+                dest_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(src_name)
+            ));
+            println!("Fetching {src_name} (tar.gz:{suffix}) from {url}...");
+            let status = Command::new("curl")
+                .args([
+                    "-fsSL",
+                    "--retry",
+                    "3",
+                    "--max-time",
+                    "180",
+                    url,
+                    "-o",
+                    tmp_tar_gz.to_str().ok_or("non-UTF-8 tar.gz temp path")?,
+                ])
+                .status()
+                .map_err(|e| format!("failed to run curl for {src_name:?}: {e}"))?;
+            if !status.success() {
+                let _ = fs::remove_file(&tmp_tar_gz);
+                return Err(format!("curl failed for {src_name:?} ({url}): {status}"));
+            }
+            let res = extract_tar_gz_member(&tmp_tar_gz, suffix, &tmp_dest, src_name);
+            let _ = fs::remove_file(&tmp_tar_gz);
+            res?;
+        }
         other => {
             return Err(format!(
                 "source {src_name:?} has unsupported decompress mode {other:?}"
             ));
         }
+    }
+
+    let extracted = fs::read(&tmp_dest)
+        .map_err(|e| format!("failed to verify extracted {}: {e}", tmp_dest.display()))?;
+    let actual_hex = sha256_hex(&extracted);
+    if actual_hex != expected_sha {
+        let _ = fs::remove_file(&tmp_dest);
+        return Err(format!(
+            "SHA-256 mismatch for fetched source {src_name:?}: expected {expected_sha}, got {actual_hex}"
+        ));
     }
 
     fs::rename(&tmp_dest, dest_path)
@@ -475,6 +709,8 @@ fn fetch_source_if_needed(
 struct RawWord {
     freq0: u8,
     freq1: u8,
+    lower_freq: u8,
+    upper_freq: u8,
     variant_mask: u8,
     flags: u8,
 }
@@ -566,11 +802,17 @@ fn parse_aosp_combined(
             }
 
             let lower = raw_w.to_lowercase();
+            let has_any_upper = raw_w.chars().any(char::is_uppercase);
             let entry = words.entry(lower.clone()).or_default();
             if offensive || freq == 0 {
                 entry.flags |= FLAG_OFFENSIVE;
             } else {
                 add_word_for_targets(entry, freq, target_variants);
+                if has_any_upper {
+                    entry.upper_freq = entry.upper_freq.max(freq);
+                } else {
+                    entry.lower_freq = entry.lower_freq.max(freq);
+                }
                 if capture_bigrams {
                     current_word = Some(lower);
                 }
@@ -637,8 +879,14 @@ fn parse_wordlist(
             continue;
         }
         let lower = raw_w.to_lowercase();
+        let has_any_upper = raw_w.chars().any(char::is_uppercase);
         let entry = words.entry(lower).or_default();
         add_word_for_targets(entry, freq, target_variants);
+        if has_any_upper {
+            entry.upper_freq = entry.upper_freq.max(freq);
+        } else {
+            entry.lower_freq = entry.lower_freq.max(freq);
+        }
     }
 }
 
@@ -755,6 +1003,12 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
     let mut typos_csv_texts: Vec<String> = Vec::new();
     let mut variant_map_sources: Vec<(SourceSpec, String)> = Vec::new();
     let mut bigram_count_texts: Vec<String> = Vec::new();
+    let mut leipzig_en_trigram_texts: Vec<String> = Vec::new();
+    let mut trigram_count_texts: Vec<String> = Vec::new();
+    let mut leipzig_vi_sentence_texts: Vec<String> = Vec::new();
+    let mut vi_syllable_freq_texts: Vec<String> = Vec::new();
+    let mut vi_compound_bigram_texts: Vec<String> = Vec::new();
+    let mut vi_compound_attestation_texts: Vec<String> = Vec::new();
 
     let resolve_source_targets = |src_variants: &[String]| -> Result<Vec<(usize, u8)>, String> {
         if src_variants.is_empty() {
@@ -786,7 +1040,7 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
             continue;
         }
 
-        check_license_warnings(src_name, &src_spec.license, &mut warnings)?;
+        check_license_policy(src_name, &src_spec.license, opts.strict_gpl_licenses, &mut warnings)?;
         let expected_sha = validate_sha256_hex(src_name, &src_spec.sha256)?;
         let (src_path, is_local_path) =
             resolve_source_path(pack_dir, &cache_dir, &recipe.pack.code, src_name, src_spec)?;
@@ -795,17 +1049,29 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
             fetch_source_if_needed(src_name, src_spec, &src_path, &expected_sha)?;
         }
 
-        let raw_bytes = fs::read(&src_path).map_err(|e| {
-            format!(
-                "missing source {src_name:?} at {}: {e}{}",
-                src_path.display(),
-                if !is_local_path && !opts.fetch {
-                    " (run with --fetch to download)"
-                } else {
-                    ""
-                }
-            )
-        })?;
+        let raw_bytes = match fs::read(&src_path) {
+            Ok(bytes) => bytes,
+            Err(e) if src_spec.optional && !opts.fetch && e.kind() == std::io::ErrorKind::NotFound => {
+                let msg = format!(
+                    "optional source {src_name:?} not cached at {} — skipping (run with --fetch to download)",
+                    src_path.display()
+                );
+                eprintln!("warning: {msg}");
+                warnings.push(msg);
+                continue;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "missing source {src_name:?} at {}: {e}{}",
+                    src_path.display(),
+                    if !is_local_path && !opts.fetch {
+                        " (run with --fetch to download)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+        };
         let actual_digest = sha256_bytes(&raw_bytes);
         let actual_hex = sha256_hex(&raw_bytes);
         if actual_hex != expected_sha {
@@ -854,6 +1120,24 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
             }
             "bigram_counts" => {
                 bigram_count_texts.push(text);
+            }
+            "leipzig_en_sentences_trigrams" => {
+                leipzig_en_trigram_texts.push(text);
+            }
+            "trigram_counts" => {
+                trigram_count_texts.push(text);
+            }
+            "leipzig_vi_sentences" => {
+                leipzig_vi_sentence_texts.push(text);
+            }
+            "vi_syllable_freqs" => {
+                vi_syllable_freq_texts.push(text);
+            }
+            "vi_compound_bigrams" => {
+                vi_compound_bigram_texts.push(text);
+            }
+            "vi_compound_attestation" => {
+                vi_compound_attestation_texts.push(text);
             }
             other => {
                 return Err(format!(
@@ -1001,6 +1285,7 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
     }
 
     let mut proper_nouns: Vec<(String, String)> = Vec::new();
+    let mut proper_noun_lowers: BTreeSet<String> = BTreeSet::new();
     for line in proper_raw_combined.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -1026,6 +1311,7 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
             has_slot0,
             has_slot1,
         );
+        proper_noun_lowers.insert(lower.clone());
         proper_nouns.push((lower, proper));
     }
     proper_nouns.sort_unstable();
@@ -1166,11 +1452,23 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
         let mut words_builder = MapBuilder::memory();
         for (w, m) in &words {
             let wid = word_ids.get(w).copied().unwrap_or(0);
+            let is_tech = (m.flags & FLAG_SHIELD) != 0;
+            let is_offensive = (m.flags & FLAG_OFFENSIVE) != 0;
+            let in_proper_nouns_tsv = proper_noun_lowers.contains(w);
+            let mut flags = m.flags;
+            if m.upper_freq > 0
+                && m.lower_freq < 30
+                && !is_tech
+                && !in_proper_nouns_tsv
+                && !is_offensive
+            {
+                flags |= FLAG_CASED_ONLY;
+            }
             let meta = WordMeta {
                 freq0: m.freq0,
                 freq1: m.freq1,
                 variant_mask: m.variant_mask,
-                flags: m.flags,
+                flags,
                 word_id: wid,
             };
             words_builder.insert(w.as_bytes(), meta.pack()).unwrap();
@@ -1300,11 +1598,27 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
         }
     }
 
+    // Build `TRIGRAMS` (`word_id` in `1..=16_383`)
+    let trigrams: Vec<[u8; 6]> = build_trigrams_section(
+        &word_ids,
+        &leipzig_en_trigram_texts,
+        &trigram_count_texts,
+        recipe.build.trigram_top_n,
+    );
+
     let syllable_dict: Vec<String> = if recipe.build.syllable_dict {
         syllables.into_iter().collect()
     } else {
         Vec::new()
     };
+    let (syllable_freqs, syllable_bigrams) = build_vi_syllable_sections(
+        &syllable_dict,
+        &leipzig_vi_sentence_texts,
+        &vi_syllable_freq_texts,
+        &vi_compound_bigram_texts,
+        &vi_compound_attestation_texts,
+        recipe.build.vi_bigram_top_n,
+    );
     let slang_set: Vec<String> = if recipe.build.syllable_dict || tier == PackTier::ImeBridge {
         slang_words.into_iter().collect()
     } else {
@@ -1328,12 +1642,16 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
         typo_pool: &typo_pool,
         variant_rewrites: &variant_rewrites,
         bigrams: &bigram_map,
+        trigrams: &trigrams,
         smash_entries: &smash_entries,
         proper_nouns: &proper_nouns,
         shorthand: &shorthand_pairs,
         slang_set: &slang_set,
         rules: language_rules.as_ref(),
         syllable_dict: &syllable_dict,
+        syllable_freqs: &syllable_freqs,
+        syllable_bigrams: &syllable_bigrams,
+        gbdt_model: &[],
         source_manifest: &manifest,
     });
 
@@ -1352,12 +1670,428 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
         word_count,
         typo_count,
         bigram_count: bigram_map.len(),
+        trigram_count: trigrams.len(),
         smash_count: smash_entries.len(),
         proper_noun_count: proper_nouns.len(),
         shorthand_count: shorthand_pairs.len(),
         slang_count: slang_set.len(),
         syllable_count: syllable_dict.len(),
+        syllable_freq_count: syllable_freqs.len(),
+        syllable_bigram_count: syllable_bigrams.len(),
     })
+}
+
+const MAX_TRIGRAM_WORD_ID: u16 = 16_383;
+
+#[inline]
+fn pack_trigram_key(id0: u16, id1: u16, id2: u16) -> u64 {
+    ((id0 as u64) << 28) | ((id1 as u64) << 14) | (id2 as u64)
+}
+
+#[inline]
+fn pack_trigram_record(id0: u16, id1: u16, id2: u16, pmi_q: u8) -> [u8; 6] {
+    let packed: u64 = ((id0 as u64) << 34)
+        | ((id1 as u64) << 20)
+        | ((id2 as u64) << 6)
+        | ((pmi_q.min(63)) as u64);
+    packed.to_le_bytes()[0..6].try_into().unwrap()
+}
+
+#[inline]
+fn is_clause_end_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '…' | '—' | '–'
+    )
+}
+
+fn build_trigrams_section(
+    word_ids: &HashMap<String, u16>,
+    leipzig_texts: &[String],
+    trigram_count_texts: &[String],
+    top_n: usize,
+) -> Vec<[u8; 6]> {
+    if top_n == 0 || word_ids.is_empty() || (leipzig_texts.is_empty() && trigram_count_texts.is_empty()) {
+        return Vec::new();
+    }
+
+    let mut merged: BTreeMap<u64, u8> = BTreeMap::new();
+
+    if !leipzig_texts.is_empty() {
+        let mut total_tokens: u64 = 0;
+        let mut unigrams: HashMap<u16, u64> = HashMap::new();
+        let mut bigrams_01: HashMap<u32, u64> = HashMap::new();
+        let mut trigrams: HashMap<u64, u64> = HashMap::new();
+
+        for text in leipzig_texts {
+            for line in text.lines() {
+                let sentence = line.split_once('\t').map_or(line, |(_, s)| s);
+                let mut prev0: Option<u16> = None;
+                let mut prev1: Option<u16> = None;
+
+                for raw_tok in sentence.split_whitespace() {
+                    let trimmed_start = raw_tok.trim_start_matches(|c: char| !c.is_ascii_alphabetic());
+                    let stripped_end = trimmed_start.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
+                    let trailing = &trimmed_start[stripped_end.len()..];
+                    let clause_break = trailing.chars().any(is_clause_end_punct);
+
+                    if stripped_end.is_empty() || !stripped_end.bytes().all(|b| b.is_ascii_alphabetic()) {
+                        prev0 = None;
+                        prev1 = None;
+                        continue;
+                    }
+                    let lower = stripped_end.to_ascii_lowercase();
+                    let wid = word_ids
+                        .get(&lower)
+                        .copied()
+                        .filter(|&id| (1..=MAX_TRIGRAM_WORD_ID).contains(&id));
+                    let Some(id) = wid else {
+                        prev0 = None;
+                        prev1 = None;
+                        continue;
+                    };
+
+                    total_tokens += 1;
+                    *unigrams.entry(id).or_insert(0) += 1;
+                    if let Some(p1) = prev1 {
+                        let bg_key = ((p1 as u32) << 16) | (id as u32);
+                        *bigrams_01.entry(bg_key).or_insert(0) += 1;
+                    }
+                    if let (Some(p0), Some(p1)) = (prev0, prev1) {
+                        let tg_key = pack_trigram_key(p0, p1, id);
+                        *trigrams.entry(tg_key).or_insert(0) += 1;
+                    }
+
+                    if clause_break {
+                        prev0 = None;
+                        prev1 = None;
+                    } else {
+                        prev0 = prev1;
+                        prev1 = Some(id);
+                    }
+                }
+            }
+        }
+
+        if total_tokens > 0 {
+            // (key_42, pmi, salience = count * pmi)
+            let mut scored: Vec<(u64, f64, f64)> = Vec::new();
+            for (key, cnt) in trigrams {
+                if cnt < 2 {
+                    continue;
+                }
+                let id0 = ((key >> 28) & 0x3FFF) as u16;
+                let id1 = ((key >> 14) & 0x3FFF) as u16;
+                let id2 = (key & 0x3FFF) as u16;
+                let bg_key = ((id0 as u32) << 16) | (id1 as u32);
+                let Some(&c01) = bigrams_01.get(&bg_key) else {
+                    continue;
+                };
+                let Some(&c2) = unigrams.get(&id2) else {
+                    continue;
+                };
+                if c01 == 0 || c2 == 0 {
+                    continue;
+                }
+                let pmi = ((cnt as f64) * (total_tokens as f64) / (c01 as f64 * c2 as f64)).ln();
+                if !pmi.is_finite() || pmi <= 0.0 {
+                    continue;
+                }
+                scored.push((key, pmi, (cnt as f64) * pmi));
+            }
+            scored.sort_unstable_by(|a, b| {
+                b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0))
+            });
+            scored.truncate(top_n);
+            let pmi_max = scored
+                .iter()
+                .map(|x| x.1)
+                .fold(0.0_f64, f64::max)
+                .max(1e-9);
+            for (key, pmi, _) in scored {
+                let q = ((pmi / pmi_max) * 63.0).round().clamp(1.0, 63.0) as u8;
+                merged.entry(key).and_modify(|e| *e = (*e).max(q)).or_insert(q);
+            }
+        }
+    }
+
+    if !trigram_count_texts.is_empty() {
+        let mut raw_counts: HashMap<u64, u64> = HashMap::new();
+        for text in trigram_count_texts {
+            for line in text.lines() {
+                let mut parts = line.split_whitespace();
+                let (Some(w0), Some(w1), Some(w2), Some(cnt_str), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                let Ok(cnt) = cnt_str.parse::<u64>() else {
+                    continue;
+                };
+                if cnt == 0 {
+                    continue;
+                }
+                let (Some(&id0), Some(&id1), Some(&id2)) = (
+                    word_ids.get(&w0.to_lowercase()),
+                    word_ids.get(&w1.to_lowercase()),
+                    word_ids.get(&w2.to_lowercase()),
+                ) else {
+                    continue;
+                };
+                if id0 == 0
+                    || id1 == 0
+                    || id2 == 0
+                    || id0 > MAX_TRIGRAM_WORD_ID
+                    || id1 > MAX_TRIGRAM_WORD_ID
+                    || id2 > MAX_TRIGRAM_WORD_ID
+                {
+                    continue;
+                }
+                *raw_counts.entry(pack_trigram_key(id0, id1, id2)).or_insert(0) += cnt;
+            }
+        }
+        let mut ranked: Vec<(u64, u64)> = raw_counts.into_iter().collect();
+        ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(top_n);
+        let ln_max = ranked
+            .first()
+            .map(|&(_, c)| (c.max(1) as f64).ln())
+            .unwrap_or(1.0);
+        let ln_base = (ln_max - 10.0).max(0.0);
+        let span = (ln_max - ln_base).max(1.0);
+        for (key, cnt) in ranked {
+            let ln_val = (cnt.max(1) as f64).ln();
+            let norm = ((ln_val - ln_base) / span).clamp(0.0, 1.0);
+            let q = (1.0 + norm * 62.0).round().clamp(1.0, 63.0) as u8;
+            merged.entry(key).and_modify(|e| *e = (*e).max(q)).or_insert(q);
+        }
+    }
+
+    merged
+        .into_iter()
+        .map(|(key, q)| {
+            let id0 = ((key >> 28) & 0x3FFF) as u16;
+            let id1 = ((key >> 14) & 0x3FFF) as u16;
+            let id2 = (key & 0x3FFF) as u16;
+            pack_trigram_record(id0, id1, id2, q)
+        })
+        .collect()
+}
+
+fn build_vi_syllable_sections(
+    syllable_dict: &[String],
+    leipzig_vi_texts: &[String],
+    vi_syllable_freq_texts: &[String],
+    vi_compound_bigram_texts: &[String],
+    vi_compound_attestation_texts: &[String],
+    vi_bigram_top_n: usize,
+) -> (Vec<u8>, BTreeMap<u32, u8>) {
+    if syllable_dict.is_empty()
+        || (leipzig_vi_texts.is_empty()
+            && vi_syllable_freq_texts.is_empty()
+            && vi_compound_bigram_texts.is_empty()
+            && vi_compound_attestation_texts.is_empty())
+    {
+        return (Vec::new(), BTreeMap::new());
+    }
+
+    let mut syl_counts = vec![0u64; syllable_dict.len()];
+    let mut total_syl_tokens: u64 = 0;
+    let mut vi_bg_counts: HashMap<u32, u64> = HashMap::new();
+
+    for text in leipzig_vi_texts {
+        for line in text.lines() {
+            let sentence = line.split_once('\t').map_or(line, |(_, s)| s);
+            let mut prev_idx: Option<u16> = None;
+
+            for raw_tok in sentence.split_whitespace() {
+                let trimmed_start = raw_tok.trim_start_matches(|c: char| !c.is_alphabetic());
+                let stripped_end = trimmed_start.trim_end_matches(|c: char| !c.is_alphabetic());
+                let trailing = &trimmed_start[stripped_end.len()..];
+                let clause_break = trailing.chars().any(is_clause_end_punct);
+
+                if stripped_end.is_empty() {
+                    prev_idx = None;
+                    continue;
+                }
+                let lower = stripped_end.to_lowercase();
+                let Some(idx) = resolve_vi_syllable_index(syllable_dict, &lower) else {
+                    prev_idx = None;
+                    continue;
+                };
+                if idx > u16::MAX as usize {
+                    prev_idx = None;
+                    continue;
+                }
+
+                syl_counts[idx] += 1;
+                total_syl_tokens += 1;
+                if let Some(p_idx) = prev_idx {
+                    let key = ((p_idx as u32) << 16) | (idx as u32);
+                    *vi_bg_counts.entry(key).or_insert(0) += 1;
+                }
+                prev_idx = if clause_break {
+                    None
+                } else {
+                    Some(idx as u16)
+                };
+            }
+        }
+    }
+
+    for text in vi_syllable_freq_texts {
+        for line in text.lines() {
+            let s = line.trim();
+            if s.is_empty() || s.starts_with('#') {
+                continue;
+            }
+            let mut parts = s.split_whitespace();
+            let (Some(syl), Some(cnt_str), None) = (parts.next(), parts.next(), parts.next()) else {
+                continue;
+            };
+            let Ok(cnt) = cnt_str.parse::<u64>() else {
+                continue;
+            };
+            if cnt == 0 {
+                continue;
+            }
+            let lower = syl.to_lowercase();
+            if let Some(idx) = resolve_vi_syllable_index(syllable_dict, &lower) {
+                syl_counts[idx] += cnt;
+                total_syl_tokens += cnt;
+            }
+        }
+    }
+
+    for text in vi_compound_bigram_texts {
+        for line in text.lines() {
+            let s = line.trim();
+            if s.is_empty() || s.starts_with('#') {
+                continue;
+            }
+            let mut parts = s.split_whitespace();
+            let (Some(s1), Some(s2), Some(cnt_str), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let Ok(cnt) = cnt_str.parse::<u64>() else {
+                continue;
+            };
+            if cnt == 0 {
+                continue;
+            }
+            if let (Some(i1), Some(i2)) = (
+                resolve_vi_syllable_index(syllable_dict, &s1.to_lowercase()),
+                resolve_vi_syllable_index(syllable_dict, &s2.to_lowercase()),
+            ) {
+                if i1 <= u16::MAX as usize && i2 <= u16::MAX as usize {
+                    let key = ((i1 as u32) << 16) | (i2 as u32);
+                    *vi_bg_counts.entry(key).or_insert(0) += cnt;
+                }
+            }
+        }
+    }
+
+    let has_any_syl_count = syl_counts.iter().any(|&c| c > 0);
+    let syllable_freqs: Vec<u8> = if has_any_syl_count {
+        let max_cnt = syl_counts.iter().copied().max().unwrap_or(1).max(1) as f64;
+        let denom = (1.0 + max_cnt).ln().max(1e-9);
+        syl_counts
+            .iter()
+            .map(|&c| {
+                if c == 0 {
+                    0
+                } else {
+                    (((1.0 + c as f64).ln() / denom) * 255.0)
+                        .round()
+                        .clamp(1.0, 255.0) as u8
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut syllable_bigrams: BTreeMap<u32, u8> = BTreeMap::new();
+    if vi_bigram_top_n > 0 && !vi_bg_counts.is_empty() {
+        let mut ranked: Vec<(u32, f64)> = Vec::new();
+        if has_any_syl_count && total_syl_tokens > 0 {
+            let n_total = total_syl_tokens as f64;
+            for (key, cnt) in vi_bg_counts {
+                if cnt < 2 {
+                    continue;
+                }
+                let i1 = (key >> 16) as usize;
+                let i2 = (key & 0xFFFF) as usize;
+                let c1 = syl_counts[i1] as f64;
+                let c2 = syl_counts[i2] as f64;
+                if c1 <= 0.0 || c2 <= 0.0 {
+                    continue;
+                }
+                let pmi = ((cnt as f64) * n_total / (c1 * c2)).ln();
+                if !pmi.is_finite() || pmi <= 0.0 {
+                    continue;
+                }
+                let salience = (cnt as f64) * pmi;
+                ranked.push((key, salience));
+            }
+        } else {
+            for (key, cnt) in vi_bg_counts {
+                if cnt > 0 {
+                    ranked.push((key, cnt as f64));
+                }
+            }
+        }
+        ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(vi_bigram_top_n);
+        let max_sal = ranked
+            .first()
+            .map(|x| x.1)
+            .unwrap_or(1.0)
+            .max(1e-9);
+        let denom = (1.0 + max_sal).ln().max(1e-9);
+        for (key, sal) in ranked {
+            let q = (((1.0 + sal).ln() / denom) * 255.0)
+                .round()
+                .clamp(1.0, 255.0) as u8;
+            syllable_bigrams.insert(key, q);
+        }
+    }
+
+    if !vi_compound_attestation_texts.is_empty() && !syllable_freqs.is_empty() {
+        for text in vi_compound_attestation_texts {
+            for line in text.lines() {
+                let s = line.trim();
+                if s.is_empty() || s.starts_with('#') {
+                    continue;
+                }
+                let mut parts = s.split_whitespace();
+                let (Some(s1), Some(s2)) = (parts.next(), parts.next()) else {
+                    continue;
+                };
+                if let (Some(i1), Some(i2)) = (
+                    resolve_vi_syllable_index(syllable_dict, &s1.to_lowercase()),
+                    resolve_vi_syllable_index(syllable_dict, &s2.to_lowercase()),
+                ) {
+                    if i1 <= u16::MAX as usize && i2 <= u16::MAX as usize {
+                        let f1 = syllable_freqs[i1] as f32;
+                        let f2 = syllable_freqs[i2] as f32;
+                        if f1 > 0.0 && f2 > 0.0 {
+                            let geom = (f1 * f2).sqrt().round().clamp(1.0, 255.0) as u8;
+                            let key = ((i1 as u32) << 16) | (i2 as u32);
+                            syllable_bigrams
+                                .entry(key)
+                                .and_modify(|e| *e = (*e).max(geom))
+                                .or_insert(geom);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (syllable_freqs, syllable_bigrams)
 }
 
 #[cfg(test)]
@@ -1523,6 +2257,189 @@ mod tests {
         assert_eq!(lex.strict_dialect_rewrite("edema", Dialect::EnGb), Some("oedema"));
         assert_eq!(lex.strict_dialect_rewrite("yogurt", Dialect::EnGb), Some("yoghurt"));
         assert_eq!(lex.strict_dialect_rewrite("tranquilly", Dialect::EnUs), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_gpl_licenses_and_optional_source_semantics() {
+        let dir = tmp_pack_dir("strict_gpl");
+        let aosp = " word=hello,f=180\n word=world,f=170\n";
+        fs::write(dir.join("words.combined"), aosp).unwrap();
+
+        for bad_lic in [
+            "UNVERIFIED",
+            "CC-BY-NC-4.0",
+            "CC-BY-2.0",
+            "CC-BY-SA-4.0",
+            "GPL-2.0-only",
+            "GPL-3.0",
+        ] {
+            let pack_toml = format!(
+                "[pack]\ncode = \"en\"\nversion = \"0.3.0\"\nformat_version = 3\ntier = \"data\"\nlicense = \"GPL-3.0-or-later\"\n\n[variants.en_US]\nfreq_slot = 0\ndefault = true\n\n[sources.main]\nformat = \"aosp_combined\"\npath = \"words.combined\"\nsha256 = \"{}\"\nlicense = \"{bad_lic}\"\n",
+                sha256_hex(aosp.as_bytes()),
+            );
+            fs::write(dir.join("pack.toml"), pack_toml).unwrap();
+            let err = build_pack_from_dir(
+                &dir,
+                &PackBuildOptions {
+                    strict_gpl_licenses: true,
+                    ..PackBuildOptions::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("GPL-3.0-or-later-compatible allowlist"),
+                "expected reject for {bad_lic}, got: {err}"
+            );
+        }
+
+        // Optional uncached source is skipped when !fetch, and fails when cached sha mismatches
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(cache_dir.join("en")).unwrap();
+        let fake_sha = "a".repeat(64);
+        let pack_toml = format!(
+            "[pack]\ncode = \"en\"\nversion = \"0.3.0\"\nformat_version = 3\ntier = \"data\"\nlicense = \"GPL-3.0-or-later\"\n\n[variants.en_US]\nfreq_slot = 0\ndefault = true\n\n[sources.main]\nformat = \"aosp_combined\"\npath = \"words.combined\"\nsha256 = \"{}\"\nlicense = \"Apache-2.0\"\n\n[sources.opt]\nformat = \"leipzig_en_sentences_trigrams\"\ncache_file = \"en/missing.txt\"\nsha256 = \"{fake_sha}\"\nlicense = \"CC-BY-4.0\"\noptional = true\n",
+            sha256_hex(aosp.as_bytes()),
+        );
+        fs::write(dir.join("pack.toml"), pack_toml).unwrap();
+
+        let built = build_pack_from_dir(
+            &dir,
+            &PackBuildOptions {
+                sources_cache_dir: Some(&cache_dir),
+                strict_gpl_licenses: true,
+                ..PackBuildOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(built.warnings.iter().any(|w| w.contains("optional source")));
+
+        // Corrupt cached optional file must fail hard even when !fetch
+        fs::write(cache_dir.join("en/missing.txt"), "corrupt").unwrap();
+        let err = build_pack_from_dir(
+            &dir,
+            &PackBuildOptions {
+                sources_cache_dir: Some(&cache_dir),
+                strict_gpl_licenses: true,
+                ..PackBuildOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("SHA-256 mismatch"), "got: {err}");
+
+        // Optional source with fetch=true and missing url fails hard
+        let _ = fs::remove_file(cache_dir.join("en/missing.txt"));
+        let err = build_pack_from_dir(
+            &dir,
+            &PackBuildOptions {
+                sources_cache_dir: Some(&cache_dir),
+                fetch: true,
+                strict_gpl_licenses: true,
+                ..PackBuildOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("missing `url`"), "got: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leipzig_trigrams_and_vi_syllable_pmi_merge_tones() {
+        let dir = tmp_pack_dir("leipzig_pmi");
+        let en_aosp = " word=the,f=220\n word=quick,f=180\n word=brown,f=175\n word=fox,f=160\n word=jumps,f=150\n word=lazy,f=145\n word=dog,f=170\n";
+        let sentences = "\
+1\tThe quick brown fox jumps.
+2\tThe quick brown fox runs.
+3\tThe quick brown fox sleeps.
+4\tA lazy dog sleeps in the park.
+5\tA lazy dog barks at the cat.
+6\tThe lazy dog rests.
+";
+        fs::write(dir.join("en.combined"), en_aosp).unwrap();
+        fs::write(dir.join("en_sent.txt"), sentences).unwrap();
+        let pack_toml = format!(
+            "[pack]\ncode = \"en\"\nversion = \"0.3.0\"\nformat_version = 3\ntier = \"data\"\nlicense = \"GPL-3.0-or-later\"\n\n[variants.en_US]\nfreq_slot = 0\ndefault = true\n\n[sources.main]\nformat = \"aosp_combined\"\npath = \"en.combined\"\nsha256 = \"{}\"\nlicense = \"Apache-2.0\"\n\n[sources.sent]\nformat = \"leipzig_en_sentences_trigrams\"\npath = \"en_sent.txt\"\nsha256 = \"{}\"\nlicense = \"CC-BY-4.0\"\n",
+            sha256_hex(en_aosp.as_bytes()),
+            sha256_hex(sentences.as_bytes()),
+        );
+        fs::write(dir.join("pack.toml"), pack_toml).unwrap();
+        let built = build_pack_from_dir(
+            &dir,
+            &PackBuildOptions {
+                strict_gpl_licenses: true,
+                ..PackBuildOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(built.trigram_count >= 1);
+        let lex = PackLexicon::from_owned_bytes(built.bytes).unwrap();
+        assert!(lex.trigram_score("quick", "brown", "fox") > 0.0);
+
+        // VI tone merging (`hòa` + `hoà`) and syllable bigram PMI
+        let vi_dir = tmp_pack_dir("leipzig_vi_pmi");
+        let cm = "hoà\nhoà\nhòa\nnam\nviệt\ncông\nnghệ\n";
+        let vi_sent = "\
+1\tViệt Nam công nghệ.
+2\tViệt Nam phát triển.
+3\tHòa nam hoà nam.
+4\tCông nghệ mới.
+5\tCông nghệ cao.
+6\tViệt Nam.
+";
+        fs::write(vi_dir.join("vi.dict"), cm).unwrap();
+        fs::write(vi_dir.join("vi_sent.txt"), vi_sent).unwrap();
+        let vi_toml = format!(
+            "[pack]\ncode = \"vi\"\nversion = \"0.2.0\"\nformat_version = 3\ntier = \"ime_bridge\"\nlicense = \"GPL-3.0-or-later\"\n\n[variants.vi]\nfreq_slot = 0\ndefault = true\n\n[sources.lotus]\nformat = \"fcitx_cm_dict\"\npath = \"vi.dict\"\nsha256 = \"{}\"\nlicense = \"GPL-3.0-or-later\"\n\n[sources.vi_sent]\nformat = \"leipzig_vi_sentences\"\npath = \"vi_sent.txt\"\nsha256 = \"{}\"\nlicense = \"CC-BY-4.0\"\n\n[build]\nsyllable_dict = true\n",
+            sha256_hex(cm.as_bytes()),
+            sha256_hex(vi_sent.as_bytes()),
+        );
+        fs::write(vi_dir.join("pack.toml"), vi_toml).unwrap();
+        let vi_built = build_pack_from_dir(
+            &vi_dir,
+            &PackBuildOptions {
+                strict_gpl_licenses: true,
+                ..PackBuildOptions::default()
+            },
+        )
+        .unwrap();
+        let vi_lex = PackLexicon::from_owned_bytes(vi_built.bytes).unwrap();
+        assert!(vi_lex.vi_syllable_freq("hòa") > 0);
+        assert_eq!(vi_lex.vi_syllable_freq("hòa"), vi_lex.vi_syllable_freq("hoà"));
+        assert!(vi_lex.vi_bigram_score("việt", "nam") > 0.0);
+        assert!(vi_lex.vi_bigram_score("công", "nghệ") > 0.0);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&vi_dir);
+    }
+
+    #[test]
+    fn tar_gz_ustar_extractor_handles_prefix_and_typeflag() {
+        let dir = tmp_pack_dir("ustar");
+        let payload = b"1\tHello world.\n";
+        let mut tar = Vec::new();
+        let mut hdr = [0u8; 512];
+        hdr[0..18].copy_from_slice(b"test-sentences.txt");
+        hdr[124..136].copy_from_slice(&format!("{:011o}\0", payload.len()).as_bytes()[..12]);
+        hdr[156] = b'0';
+        hdr[345..354].copy_from_slice(b"corpus/v1");
+        tar.extend_from_slice(&hdr);
+        tar.extend_from_slice(payload);
+        tar.resize(tar.len().div_ceil(512) * 512, 0);
+        tar.extend_from_slice(&[0u8; 1024]);
+
+        let tar_path = dir.join("test.tar");
+        fs::write(&tar_path, &tar).unwrap();
+        let status = Command::new("gzip")
+            .args(["-f", tar_path.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let gz_path = dir.join("test.tar.gz");
+        let out_path = dir.join("extracted.txt");
+        extract_tar_gz_member(&gz_path, "-sentences.txt", &out_path, "test").unwrap();
+        assert_eq!(fs::read(&out_path).unwrap(), payload);
 
         let _ = fs::remove_dir_all(&dir);
     }

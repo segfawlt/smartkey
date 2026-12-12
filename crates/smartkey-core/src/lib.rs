@@ -4,6 +4,7 @@ pub mod keyboard;
 pub mod learner;
 pub mod lexicon;
 pub mod pack_builder;
+pub mod reranker;
 pub mod scorer;
 pub mod session;
 pub mod store;

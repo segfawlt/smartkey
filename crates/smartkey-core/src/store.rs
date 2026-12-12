@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -359,6 +359,12 @@ pub struct LearnerState {
     /// rejection can tell how many corrections were accepted in between (evidence decay).
     pub staged_contraction_reject_applied_at: BTreeMap<String, u32>,
     pub untouched_unknowns: BTreeMap<String, u32>,
+    /// Unprefixed per-token counts for diagnostic `log_unfixed_unknown` (kept separate from `untouched_unknowns`).
+    pub unfixed_unknown_counts: BTreeMap<String, u32>,
+    /// Sparse top-256 decayed manual-edit span counts (`"{orig_span}->{fixed_span}"`, `gamma = 0.995`).
+    pub motor_matrix: BTreeMap<String, f32>,
+    /// Decayed total manual-edit observations `N` for multinomial motor-bias smoothing.
+    pub motor_total_n: f32,
     /// Preserves canonical casing (`"Hyprland"`, `"PyTorch"`, `"Domixi"`) while staging before `personal_dict` graduation.
     pub staged_personal_canonical: BTreeMap<String, String>,
     pub staged_telex_passthrough: BTreeMap<String, u32>,
@@ -384,6 +390,25 @@ pub struct LearnerState {
 const MAX_RECENT_EVENTS: usize = 256;
 
 impl LearnerState {
+    pub fn migrate_legacy_unfixed_unknowns(&mut self) -> bool {
+        let legacy_keys: Vec<String> = self
+            .untouched_unknowns
+            .keys()
+            .filter(|k| !k.contains(':'))
+            .cloned()
+            .collect();
+        if legacy_keys.is_empty() {
+            return false;
+        }
+        for k in legacy_keys {
+            if let Some(cnt) = self.untouched_unknowns.remove(&k) {
+                let entry = self.unfixed_unknown_counts.entry(k).or_insert(0);
+                *entry = entry.saturating_add(cnt);
+            }
+        }
+        true
+    }
+
     pub fn push_event(&mut self, ev: DiagnosticEvent) {
         if self.recent_events.len() >= MAX_RECENT_EVENTS {
             self.recent_events.remove(0);
@@ -1080,6 +1105,20 @@ fn salvage_safety_flags_from_broken_toml(raw: &str, compiled: &mut CompiledRules
     }
 }
 
+pub const RECENT_WORD_CAP: usize = 512;
+
+#[derive(Debug, Clone, Default)]
+struct RecentWordCache {
+    per_lang: HashMap<String, VecDeque<String>>,
+}
+
+fn is_prose_word_token_store(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().any(|c| c.is_alphabetic())
+        && s.chars()
+            .all(|c| c.is_alphabetic() || c == '\'' || c == '’')
+}
+
 /// Comment-preserving `rules.toml` + `learner_state.json` store.
 /// Never reads `$HOME` implicitly; paths are always injected by the host or kept in-memory.
 pub struct RuleStore {
@@ -1106,6 +1145,12 @@ pub struct RuleStore {
     pending_personal_hits: BTreeMap<String, (u32, u64)>,
     /// Startup pack notices collected before `set_log_dir` configures JSONL logging.
     pending_pack_notices: Vec<(String, String)>,
+    /// RAM-only confirmed recent prose words (512-word LRU per language, preserved across reloads).
+    recent_words: RecentWordCache,
+    /// Monotonic count of committed word boundaries in the active session/runtime.
+    committed_word_seq: u32,
+    /// In-memory decaying pair cooldowns for ambiguous 3rd-word undos `(typed_lower, rejected_lower) -> seq`.
+    pair_cooldowns: HashMap<(String, String), u32>,
 }
 
 impl Drop for RuleStore {
@@ -1148,6 +1193,9 @@ impl RuleStore {
             session_blocked_pairs: BTreeSet::new(),
             pending_personal_hits: BTreeMap::new(),
             pending_pack_notices: Vec::new(),
+            recent_words: RecentWordCache::default(),
+            committed_word_seq: 0,
+            pair_cooldowns: HashMap::new(),
         }
     }
 
@@ -1177,6 +1225,9 @@ impl RuleStore {
             session_blocked_pairs: BTreeSet::new(),
             pending_personal_hits: BTreeMap::new(),
             pending_pack_notices: Vec::new(),
+            recent_words: RecentWordCache::default(),
+            committed_word_seq: 0,
+            pair_cooldowns: HashMap::new(),
         })
     }
 
@@ -1235,6 +1286,7 @@ impl RuleStore {
         } else {
             LearnerState::default()
         };
+        let migrated = state.migrate_legacy_unfixed_unknowns();
         let swept = state.prune_expired_staged(current_epoch_ms(), compiled.learning.staged_ttl_days);
         let last_state_stamp = FileStamp::of(&state_path);
 
@@ -1275,11 +1327,15 @@ impl RuleStore {
             session_blocked_pairs: BTreeSet::new(),
             pending_personal_hits: BTreeMap::new(),
             pending_pack_notices: Vec::new(),
+            recent_words: RecentWordCache::default(),
+            committed_word_seq: 0,
+            pair_cooldowns: HashMap::new(),
         };
         drop(_init_lock);
-        if swept {
+        if swept || migrated {
             let _ = store.with_file_lock(|this| {
                 this.sync_external_state_before_write();
+                this.state.migrate_legacy_unfixed_unknowns();
                 this.state
                     .prune_expired_staged(current_epoch_ms(), this.compiled.learning.staged_ttl_days);
                 this.flush_state()
@@ -1332,6 +1388,7 @@ impl RuleStore {
         } else {
             LearnerState::default()
         };
+        state.migrate_legacy_unfixed_unknowns();
         state.prune_expired_staged(current_epoch_ms(), compiled.learning.staged_ttl_days);
 
         let lotus_conf_path = rules_path
@@ -1377,6 +1434,9 @@ impl RuleStore {
             session_blocked_pairs: BTreeSet::new(),
             pending_personal_hits: BTreeMap::new(),
             pending_pack_notices: Vec::new(),
+            recent_words: RecentWordCache::default(),
+            committed_word_seq: 0,
+            pair_cooldowns: HashMap::new(),
         };
         Ok((store, rules_exists))
     }
@@ -1421,6 +1481,160 @@ impl RuleStore {
             self.event_log
                 .record(&self.compiled.diagnostics, self.active_lang.as_str(), ev);
         }
+    }
+
+    pub fn record_recent_word(&mut self, lang: &LangId, raw_or_lower: &str) {
+        let trimmed = raw_or_lower.trim_matches(|c: char| !c.is_alphabetic() && c != '\'' && c != '’');
+        let lower = trimmed.to_lowercase();
+        if lower.chars().count() < 2 || !is_prose_word_token_store(&lower) {
+            return;
+        }
+        let queue = self
+            .recent_words
+            .per_lang
+            .entry(lang.as_str().to_string())
+            .or_default();
+        if let Some(pos) = queue.iter().position(|w| w == &lower) {
+            queue.remove(pos);
+        }
+        if queue.len() >= RECENT_WORD_CAP {
+            queue.pop_back();
+        }
+        queue.push_front(lower);
+    }
+
+    pub fn is_recent_word_for(&self, lang: &str, lower_word: &str) -> bool {
+        self.recent_words
+            .per_lang
+            .get(lang)
+            .is_some_and(|q| q.iter().any(|w| w == lower_word))
+    }
+
+    pub fn recency_boost_for(&self, lang: &str, lower_word: &str) -> f32 {
+        let Some(queue) = self.recent_words.per_lang.get(lang) else {
+            return 0.0;
+        };
+        match queue.iter().position(|w| w == lower_word) {
+            Some(rank) if rank < 16 => 0.14,
+            Some(rank) if rank < 64 => 0.08,
+            _ => 0.0,
+        }
+    }
+
+    pub fn bump_committed_word_seq(&mut self) {
+        self.committed_word_seq = self.committed_word_seq.saturating_add(1);
+        if !self.pair_cooldowns.is_empty() {
+            let cur = self.committed_word_seq;
+            self.pair_cooldowns
+                .retain(|_, &mut seq| cur.saturating_sub(seq) < 32);
+        }
+    }
+
+    pub fn record_pair_cooldown(&mut self, typed_lower: &str, rejected_lower: &str) {
+        self.pair_cooldowns.insert(
+            (typed_lower.to_string(), rejected_lower.to_string()),
+            self.committed_word_seq,
+        );
+    }
+
+    pub fn pair_cooldown_penalty_for(&self, typed_lower: &str, candidate_lower: &str) -> f32 {
+        if self.pair_cooldowns.is_empty() {
+            return 0.0;
+        }
+        if let Some(&seq) = self
+            .pair_cooldowns
+            .get(&(typed_lower.to_string(), candidate_lower.to_string()))
+        {
+            let words_since_undo = self.committed_word_seq.saturating_sub(seq);
+            if words_since_undo < 32 {
+                return -0.25 * 0.90_f32.powi(words_since_undo as i32);
+            }
+        }
+        0.0
+    }
+
+    pub fn record_motor_edit(&mut self, orig_lower: &str, fixed_lower: &str) {
+        const GAMMA: f32 = 0.995;
+        const MAX_ENTRIES: usize = 256;
+        let Some((orig_span, fixed_span)) =
+            crate::learner::extract_motor_edit_span(orig_lower, fixed_lower)
+        else {
+            return;
+        };
+        let key = format!("{orig_span}->{fixed_span}");
+        self.state.motor_total_n = self.state.motor_total_n * GAMMA + 1.0;
+        for val in self.state.motor_matrix.values_mut() {
+            *val *= GAMMA;
+        }
+        *self.state.motor_matrix.entry(key).or_insert(0.0) += 1.0;
+        while self.state.motor_matrix.len() > MAX_ENTRIES {
+            let min_key = self
+                .state
+                .motor_matrix
+                .iter()
+                .min_by(|a, b| a.1.total_cmp(b.1).then_with(|| a.0.cmp(b.0)))
+                .map(|(k, _)| k.clone());
+            let Some(k) = min_key else {
+                break;
+            };
+            self.state.motor_matrix.remove(&k);
+        }
+    }
+
+    pub fn penalize_motor_edit(&mut self, orig_lower: &str, rejected_lower: &str) -> bool {
+        let Some((orig_span, fixed_span)) =
+            crate::learner::extract_motor_edit_span(orig_lower, rejected_lower)
+        else {
+            return false;
+        };
+        let mut buf = [0u8; 10];
+        let total_len = orig_span.len() + 2 + fixed_span.len();
+        buf[..orig_span.len()].copy_from_slice(orig_span.as_bytes());
+        buf[orig_span.len()..orig_span.len() + 2].copy_from_slice(b"->");
+        buf[orig_span.len() + 2..total_len].copy_from_slice(fixed_span.as_bytes());
+        let Ok(key) = std::str::from_utf8(&buf[..total_len]) else {
+            return false;
+        };
+        if let Some(c_e) = self.state.motor_matrix.get_mut(key) {
+            let updated = (*c_e * 0.80 - 0.50).max(0.0);
+            if updated <= 0.0 {
+                self.state.motor_matrix.remove(key);
+            } else {
+                *c_e = updated;
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn motor_edit_boost_for(&self, typed_lower: &str, cand_lower: &str) -> f32 {
+        const LAMBDA: f32 = 0.18;
+        const KAPPA: f32 = 10.0;
+        if self.state.motor_total_n < 1.0 || self.state.motor_matrix.is_empty() {
+            return 0.0;
+        }
+        let Some((orig_span, fixed_span)) =
+            crate::learner::extract_motor_edit_span(typed_lower, cand_lower)
+        else {
+            return 0.0;
+        };
+        let mut buf = [0u8; 10];
+        let total_len = orig_span.len() + 2 + fixed_span.len();
+        buf[..orig_span.len()].copy_from_slice(orig_span.as_bytes());
+        buf[orig_span.len()..orig_span.len() + 2].copy_from_slice(b"->");
+        buf[orig_span.len() + 2..total_len].copy_from_slice(fixed_span.as_bytes());
+        let Ok(key) = std::str::from_utf8(&buf[..total_len]) else {
+            return 0.0;
+        };
+        let c_e = self.state.motor_matrix.get(key).copied().unwrap_or(0.0);
+        let ob = orig_span.as_bytes();
+        let fb = fixed_span.as_bytes();
+        let is_simple = (ob.len() <= 1 && fb.len() <= 1)
+            || (ob.len() == 2 && fb.len() == 2 && ob[0] == fb[1] && ob[1] == fb[0]);
+        let pi_0 = if is_simple { 0.02_f32 } else { 0.005_f32 };
+        let num = c_e + KAPPA * pi_0;
+        let den = (self.state.motor_total_n + KAPPA) * pi_0;
+        (LAMBDA * (num / den).ln()).clamp(-0.30, 0.25)
     }
 
     pub fn set_active_lang(&mut self, lang: LangId) {
@@ -1562,7 +1776,8 @@ impl RuleStore {
             match fs::read(&path) {
                 Ok(raw_bytes) if !raw_bytes.iter().all(|b| b.is_ascii_whitespace()) => {
                     match serde_json::from_slice::<LearnerState>(&raw_bytes) {
-                        Ok(fresh_state) => {
+                        Ok(mut fresh_state) => {
+                            fresh_state.migrate_legacy_unfixed_unknowns();
                             self.state = fresh_state;
                             self.last_state_stamp = current_stamp;
                         }
@@ -1999,9 +2214,14 @@ impl RuleStore {
         (tier, stat, effective_hits, strikes)
     }
 
+    #[inline]
+    fn should_flush_passive_state(&self) -> bool {
+        self.compiled.learning.mode != LearningMode::Off || self.compiled.diagnostics.event_log
+    }
+
     /// Flushes `learner_state.json` only when in-memory personal-word hit increments are pending.
     pub fn flush_dirty_state(&mut self) -> io::Result<()> {
-        if self.pending_personal_hits.is_empty() {
+        if self.pending_personal_hits.is_empty() || !self.should_flush_passive_state() {
             return Ok(());
         }
         self.with_file_lock(|this| {
@@ -2034,6 +2254,9 @@ impl RuleStore {
         kind: MatchKind,
     ) {
         self.with_file_lock(|this| {
+            if !this.should_flush_passive_state() {
+                return;
+            }
             this.sync_external_state_before_write();
             this.record_rule_hit_from_autocorrect(prev_word, typed, applied, kind);
             let key = format!("{}->{}", typed.to_lowercase(), applied.to_lowercase());
@@ -2056,6 +2279,9 @@ impl RuleStore {
 
     pub fn log_backspace_undo(&mut self, typed: &str, rejected: &str, resolution: UndoResolution) {
         self.with_file_lock(|this| {
+            if !this.should_flush_passive_state() {
+                return;
+            }
             this.sync_external_state_before_write();
             let key = format!("{}->{}", typed.to_lowercase(), rejected.to_lowercase());
             let undo_count = {
@@ -2087,6 +2313,9 @@ impl RuleStore {
         resolution: UndoResolution,
     ) {
         self.with_file_lock(|this| {
+            if !this.should_flush_passive_state() {
+                return;
+            }
             this.sync_external_state_before_write();
             let mut resolved_count = None;
             if let Some(DiagnosticEvent::BackspaceUndo {
@@ -2125,6 +2354,14 @@ impl RuleStore {
 
     pub fn record_space_habit(&mut self, habit: SpaceHabitKind) -> u32 {
         self.with_file_lock(|this| {
+            if !this.should_flush_passive_state() {
+                return match habit {
+                    SpaceHabitKind::MissedSpace => this.state.space_habits.missed_space,
+                    SpaceHabitKind::LateSpace => this.state.space_habits.late_space,
+                    SpaceHabitKind::EarlySpace => this.state.space_habits.early_space,
+                    SpaceHabitKind::ExtraSpace => this.state.space_habits.extra_space,
+                };
+            }
             this.sync_external_state_before_write();
             let slot = match habit {
                 SpaceHabitKind::MissedSpace => &mut this.state.space_habits.missed_space,
@@ -2141,6 +2378,9 @@ impl RuleStore {
 
     pub fn record_space_fix_undo(&mut self) -> u32 {
         self.with_file_lock(|this| {
+            if !this.should_flush_passive_state() {
+                return this.state.space_habits.space_fix_undos;
+            }
             this.sync_external_state_before_write();
             let slot = &mut this.state.space_habits.space_fix_undos;
             *slot = slot.saturating_add(1);
@@ -2159,6 +2399,9 @@ impl RuleStore {
             return;
         }
         self.with_file_lock(|this| {
+            if !this.should_flush_passive_state() {
+                return;
+            }
             this.sync_external_state_before_write();
             let key = if orig_l == fixed_l {
                 format!("{orig_t}->{fixed_t}")
@@ -2202,7 +2445,7 @@ impl RuleStore {
             let total_count = {
                 let e = this
                     .state
-                    .untouched_unknowns
+                    .unfixed_unknown_counts
                     .entry(word_l.clone())
                     .or_insert(0);
                 *e = e.saturating_add(1);
@@ -2230,10 +2473,13 @@ impl RuleStore {
             return;
         }
         self.with_file_lock(|this| {
+            if !this.should_flush_passive_state() {
+                return;
+            }
             this.sync_external_state_before_write();
-            if let Some(cnt) = this.state.untouched_unknowns.get_mut(&word_l) {
+            if let Some(cnt) = this.state.unfixed_unknown_counts.get_mut(&word_l) {
                 if *cnt <= 1 {
-                    this.state.untouched_unknowns.remove(&word_l);
+                    this.state.unfixed_unknown_counts.remove(&word_l);
                 } else {
                     *cnt -= 1;
                 }
@@ -2332,6 +2578,7 @@ impl RuleStore {
             this.state.undo_counts.clear();
             this.state.manual_fix_counts.clear();
             this.state.untouched_unknowns.clear();
+            this.state.unfixed_unknown_counts.clear();
             this.state.staged_personal_canonical.clear();
             this.state
                 .staged_timestamps_ms
@@ -5228,6 +5475,36 @@ impl UserRuleView for LangRuleView<'_> {
     fn lang_personal_words(&self) -> Option<&BTreeSet<String>> {
         self.lang_personal_words_ref()
     }
+
+    fn is_recent_word(&self, lower_word: &str) -> bool {
+        self.store.is_recent_word_for(self.lang, lower_word)
+    }
+
+    fn recency_boost(&self, lower_word: &str) -> f32 {
+        self.store.recency_boost_for(self.lang, lower_word)
+    }
+
+    fn pair_cooldown_penalty(&self, typed_lower: &str, candidate_lower: &str) -> f32 {
+        self.store
+            .pair_cooldown_penalty_for(typed_lower, candidate_lower)
+    }
+
+    fn trouble_word_count(&self, candidate_lower: &str) -> u32 {
+        self.store
+            .state
+            .trouble_words
+            .get(candidate_lower)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn trouble_words(&self) -> Option<&BTreeMap<String, u32>> {
+        Some(&self.store.state.trouble_words)
+    }
+
+    fn motor_edit_boost(&self, typed_lower: &str, cand_lower: &str) -> f32 {
+        self.store.motor_edit_boost_for(typed_lower, cand_lower)
+    }
 }
 
 impl UserRuleView for RuleStore {
@@ -5291,6 +5568,34 @@ impl UserRuleView for RuleStore {
     fn lang_personal_words(&self) -> Option<&BTreeSet<String>> {
         self.view_for(self.active_lang.as_str())
             .lang_personal_words_ref()
+    }
+
+    fn is_recent_word(&self, lower_word: &str) -> bool {
+        self.is_recent_word_for(self.active_lang.as_str(), lower_word)
+    }
+
+    fn recency_boost(&self, lower_word: &str) -> f32 {
+        self.recency_boost_for(self.active_lang.as_str(), lower_word)
+    }
+
+    fn pair_cooldown_penalty(&self, typed_lower: &str, candidate_lower: &str) -> f32 {
+        self.pair_cooldown_penalty_for(typed_lower, candidate_lower)
+    }
+
+    fn trouble_word_count(&self, candidate_lower: &str) -> u32 {
+        self.state
+            .trouble_words
+            .get(candidate_lower)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn trouble_words(&self) -> Option<&BTreeMap<String, u32>> {
+        Some(&self.state.trouble_words)
+    }
+
+    fn motor_edit_boost(&self, typed_lower: &str, cand_lower: &str) -> f32 {
+        self.motor_edit_boost_for(typed_lower, cand_lower)
     }
 }
 
@@ -6140,6 +6445,7 @@ fomr = \"from\"
             store.log_unfixed_unknown("SecretToken123", None, 0.0, 0.14);
             store.record_skipped_if_logging("en", None, "secrta", "secret", "mind_change_distance");
             assert!(store.state().untouched_unknowns.is_empty());
+            assert!(store.state().unfixed_unknown_counts.is_empty());
             assert!(store.state().recent_events.is_empty());
             assert!(store.state().skipped_edits.is_empty());
 

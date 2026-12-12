@@ -425,18 +425,23 @@ fn heliboard_mobile_word_hooks_work_portably() {
     let mut engine = SmartKeyEngine::in_memory_default().unwrap();
     let mut session = SmartKeySession::new();
 
-    // 1. Mobile auto-commit followed by Undo + Edit (`fomr -> from` reverted to `form`)
-    session.on_mobile_auto_commit("fomr", "from");
-    let evs = session.on_mobile_manual_fix(&mut engine, "fomr", "form");
-    assert!(evs.contains(&LearnEvent::BlockedPairPermanent {
+    // 1. Mobile auto-commit followed by Undo + Edit (`fomr -> foam` reverted to `form`)
+    //    1x clearly-worse static guess blocks `(fomr, foam)` in-session; 2x persists permanently.
+    session.on_mobile_auto_commit("fomr", "foam");
+    let evs1 = session.on_mobile_manual_fix(&mut engine, "fomr", "form");
+    assert!(!evs1.iter().any(|e| matches!(e, LearnEvent::BlockedPairPermanent { .. })));
+    assert!(engine.store().is_pair_blocked("fomr", "foam"));
+    session.on_mobile_auto_commit("fomr", "foam");
+    let evs2 = session.on_mobile_manual_fix(&mut engine, "fomr", "form");
+    assert!(evs2.contains(&LearnEvent::BlockedPairPermanent {
         typed: "fomr".to_string(),
-        rejected: "from".to_string(),
+        rejected: "foam".to_string(),
     }));
 
-    // 2. Candidate filtering drops blocked `from` and boosts trouble word `form`
+    // 2. Candidate filtering drops blocked `foam` and boosts trouble word `form`
     let mut cands = vec![
         Candidate {
-            replacement: "from".to_string(),
+            replacement: "foam".to_string(),
             score: 1.2,
             edit_cost: 0.5,
             freq: 190,
@@ -715,7 +720,8 @@ fn test_unfixed_unknown_logging() {
     assert_eq!(buf, "xkzqw ");
 
     let st = engine.store().state();
-    assert!(st.untouched_unknowns.contains_key("xkzqw"));
+    assert!(st.unfixed_unknown_counts.contains_key("xkzqw"));
+    assert!(!st.untouched_unknowns.contains_key("xkzqw"));
     assert!(st.recent_events.iter().any(|ev| matches!(
         ev,
         DiagnosticEvent::UnfixedUnknown { word, .. } if word == "xkzqw"
@@ -1248,8 +1254,13 @@ fn test_untouched_unknowns_cleanup_on_manual_fix_backspace_and_demotion() {
             .store()
             .state()
             .untouched_unknowns
-            .contains_key("zellij"),
-        "immediate Ctrl+BackSpace must cancel tentative untouched_unknowns entry"
+            .contains_key("zellij")
+            && !engine
+                .store()
+                .state()
+                .unfixed_unknown_counts
+                .contains_key("zellij"),
+        "immediate Ctrl+BackSpace must cancel tentative unfixed_unknown_counts entry"
     );
 
     // 2. Typing a typo 2x untouched and then manually fixing it clears untouched_unknowns
@@ -3160,6 +3171,379 @@ fn learning_config_modes_scopes_thresholds_and_ttl() {
         14,
     );
     assert_eq!((c2, exp2), (1, true));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unfixed_unknown_counts_split_and_legacy_migration() {
+    let (dir, rules_path, state_path) = contraction_tmp_paths("unfixed_split");
+    let legacy_json = r#"{
+  "version": 1,
+  "staged_corrections": {},
+  "staged_context": {},
+  "untouched_unknowns": {
+    "legacyunfixed": 3,
+    "en:stagedword": 1
+  },
+  "trouble_words": {},
+  "skipped_edits": [],
+  "applied_counts": {},
+  "undo_counts": {},
+  "manual_fix_counts": {},
+  "recent_events": []
+}"#;
+    fs::write(&state_path, legacy_json).unwrap();
+
+    let mut store =
+        RuleStore::load_or_init(rules_path.clone(), state_path.clone(), Preset::Balanced).unwrap();
+    assert_eq!(
+        store.state().unfixed_unknown_counts.get("legacyunfixed"),
+        Some(&3),
+        "legacy unprefixed untouched_unknowns must migrate to unfixed_unknown_counts"
+    );
+    assert!(
+        !store
+            .state()
+            .untouched_unknowns
+            .contains_key("legacyunfixed"),
+        "migrated unprefixed key must be removed from untouched_unknowns"
+    );
+    assert_eq!(
+        store.state().untouched_unknowns.get("en:stagedword"),
+        Some(&1),
+        "prefixed {{lang}}:{{lower}} untouched_unknowns must remain intact"
+    );
+
+    store.log_unfixed_unknown("FreshUnfixed", None, 0.0, 0.14);
+    store.log_unfixed_unknown("FreshUnfixed", None, 0.0, 0.14);
+    store.cancel_pending_unfixed_unknown("FreshUnfixed");
+    assert_eq!(
+        store.state().unfixed_unknown_counts.get("freshunfixed"),
+        Some(&1)
+    );
+    assert!(
+        store
+            .state()
+            .untouched_unknowns
+            .keys()
+            .all(|k| k.contains(':')),
+        "untouched_unknowns must contain only {{lang}}:{{lower}} prefixed keys: {:?}",
+        store.state().untouched_unknowns
+    );
+
+    store.clear_diagnostic_logs().unwrap();
+    assert!(store.state().unfixed_unknown_counts.is_empty());
+    assert!(store.state().untouched_unknowns.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recent_word_cache_deferred_confirmation_privacy_and_reload() {
+    let (dir, rules_path, state_path) = contraction_tmp_paths("recent_cache");
+    let store =
+        RuleStore::load_or_init(rules_path.clone(), state_path.clone(), Preset::Balanced).unwrap();
+    let mut engine = SmartKeyEngine::new_bundled(store).unwrap();
+    let mut session = SmartKeySession::new();
+    let mut buf = String::new();
+
+    // 1. `nitration <BS>` edited to `nutrition ` cancels pending_recent_word (`nitration` never enters cache).
+    feed_keys(
+        &mut session,
+        &mut engine,
+        &mut buf,
+        "nitration <CBS>nutrition next ",
+    );
+    assert_eq!(buf, "nutrition next ");
+    assert!(
+        !engine.store().is_recent_word_for("en", "nitration"),
+        "cancelled nitration must not enter RecentWordCache"
+    );
+    assert!(
+        engine.store().is_recent_word_for("en", "nutrition"),
+        "confirmed nutrition must flush into RecentWordCache after moving on"
+    );
+
+    // 2. UndoMode::Step 1st-BS + edit (`teh <BS>m next `) cancels `the` and records `them`.
+    buf.clear();
+    let _ = session.reset(&mut engine);
+    feed_keys(&mut session, &mut engine, &mut buf, "teh <BS>m next ");
+    assert_eq!(buf, "them next ");
+    assert!(
+        !engine.store().is_recent_word_for("en", "the"),
+        "1st-BS + edit in UndoMode::Step must cancel pending `the`"
+    );
+    assert!(engine.store().is_recent_word_for("en", "them"));
+
+    // 3. `AppProfile::Bypass` and `in_markdown_code` never populate RecentWordCache.
+    session.set_profile(AppProfile::Bypass);
+    buf.clear();
+    feed_keys(&mut session, &mut engine, &mut buf, "bypasssecret move ");
+    assert!(!engine.store().is_recent_word_for("en", "bypasssecret"));
+    session.set_profile(AppProfile::Prose);
+
+    buf.clear();
+    feed_keys(&mut session, &mut engine, &mut buf, "`markdownsecret` move ");
+    assert!(!engine.store().is_recent_word_for("en", "markdownsecret"));
+
+    // 4. LRU rank tiers (`0..16` -> +0.14, `16..64` -> +0.08, `64..512` -> 0.0) & 512 cap.
+    let alpha_tok = |i: usize| -> String {
+        let a = (b'a' + (i / 26) as u8) as char;
+        let b = (b'a' + (i % 26) as u8) as char;
+        format!("tok{a}{b}")
+    };
+    let mut rank_store =
+        RuleStore::load_or_init(rules_path.clone(), state_path.clone(), Preset::Balanced).unwrap();
+    for i in 0..150usize {
+        rank_store.record_recent_word(&LangId::en(), &alpha_tok(i));
+    }
+    // `i=149` = rank 0, `i=134` = rank 15, `i=133` = rank 16, `i=86` = rank 63, `i=49` = rank 100
+    assert!((rank_store.recency_boost_for("en", &alpha_tok(149)) - 0.14).abs() < 1e-6);
+    assert!((rank_store.recency_boost_for("en", &alpha_tok(134)) - 0.14).abs() < 1e-6);
+    assert!((rank_store.recency_boost_for("en", &alpha_tok(133)) - 0.08).abs() < 1e-6);
+    assert!((rank_store.recency_boost_for("en", &alpha_tok(86)) - 0.08).abs() < 1e-6);
+    assert!(rank_store.is_recent_word_for("en", &alpha_tok(49)));
+    assert_eq!(rank_store.recency_boost_for("en", &alpha_tok(49)), 0.0);
+
+    for i in 150..600usize {
+        rank_store.record_recent_word(&LangId::en(), &alpha_tok(i));
+    }
+    assert!(!rank_store.is_recent_word_for("en", &alpha_tok(49)));
+    assert!(rank_store.is_recent_word_for("en", &alpha_tok(599)));
+
+    // 5. `reload_if_modified()` preserves RecentWordCache and never writes it to disk.
+    let last_tok = alpha_tok(599);
+    let existing_toml = fs::read_to_string(&rules_path).unwrap();
+    fs::write(&rules_path, format!("{existing_toml}\n# touched reload\n")).unwrap();
+    rank_store.reload_if_modified();
+    assert!(
+        rank_store.is_recent_word_for("en", &last_tok),
+        "RecentWordCache must survive reload_if_modified()"
+    );
+    let saved_rules = fs::read_to_string(&rules_path).unwrap();
+    assert!(!saved_rules.contains(&last_tok));
+    if state_path.exists() {
+        let saved_state = fs::read_to_string(&state_path).unwrap();
+        assert!(!saved_state.contains(&last_tok));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ambiguous_third_word_undo_decaying_cooldown_vs_clearly_worse_and_off_mode() {
+    let (dir, rules_path, state_path) = contraction_tmp_paths("ambig_cooldown");
+    let store =
+        RuleStore::load_or_init(rules_path.clone(), state_path.clone(), Preset::Balanced).unwrap();
+    let mut engine = SmartKeyEngine::new_bundled(store).unwrap();
+    let mut session = SmartKeySession::new();
+
+    // 1. Repeat `receny -> recent -> BS -> recency` 2x:
+    //    must NOT add `[blocklist]`, must NOT stage/graduate `[corrections]`,
+    //    and must apply `-0.25 * 0.90^k` decaying cooldown over 32 words.
+    for _ in 0..2 {
+        let mut buf = String::new();
+        let _ = session.reset(&mut engine);
+        feed_keys(&mut session, &mut engine, &mut buf, "receny ");
+        assert_eq!(buf, "recent ");
+        feed_keys(&mut session, &mut engine, &mut buf, "<BS><BS><BS>cy ");
+        assert_eq!(buf, "recency ");
+    }
+    assert!(
+        !engine.store().is_pair_blocked("receny", "recent"),
+        "ambiguous competitor must not be pair-blocked"
+    );
+    assert!(
+        !engine
+            .store()
+            .compiled()
+            .blocklist
+            .contains(&("receny".to_string(), "recent".to_string())),
+        "ambiguous competitor must not enter [blocklist]"
+    );
+    assert!(
+        engine.store().lookup_correction("receny").is_none()
+            && !engine
+                .store()
+                .state()
+                .staged_corrections
+                .contains_key("en:receny->recency"),
+        "ambiguous competitor edit must not stage or graduate receny->recency"
+    );
+
+    let p1 = engine.store().pair_cooldown_penalty_for("receny", "recent");
+    assert!(
+        (p1 - (-0.25 * 0.90)).abs() < 1e-5,
+        "expected k=1 cooldown -0.225 right after word commit, got {p1}"
+    );
+    engine.store_mut().bump_committed_word_seq();
+    let p2 = engine.store().pair_cooldown_penalty_for("receny", "recent");
+    assert!(
+        (p2 - (-0.25 * 0.90_f32.powi(2))).abs() < 1e-5,
+        "expected k=2 cooldown -0.2025, got {p2}"
+    );
+    for _ in 2..32 {
+        engine.store_mut().bump_committed_word_seq();
+    }
+    assert_eq!(
+        engine.store().pair_cooldown_penalty_for("receny", "recent"),
+        0.0,
+        "cooldown must decay back to 0.0 after 32 words"
+    );
+
+    // 2. Clearly-worse static guess (`fomr -> foam -> BS -> form`): 1x session block only, 2x permanent block.
+    session.on_mobile_auto_commit("fomr", "foam");
+    let ev1 = session.on_mobile_manual_fix(&mut engine, "fomr", "form");
+    assert!(ev1.iter().all(|e| !matches!(e, LearnEvent::BlockedPairPermanent { .. })));
+    assert!(engine.store().is_pair_blocked("fomr", "foam"));
+    assert!(!engine
+        .store()
+        .compiled()
+        .blocklist
+        .contains(&("fomr".to_string(), "foam".to_string())));
+
+    session.on_mobile_auto_commit("fomr", "foam");
+    let ev2 = session.on_mobile_manual_fix(&mut engine, "fomr", "form");
+    assert!(ev2.contains(&LearnEvent::BlockedPairPermanent {
+        typed: "fomr".to_string(),
+        rejected: "foam".to_string(),
+    }));
+    assert!(engine
+        .store()
+        .compiled()
+        .blocklist
+        .contains(&("fomr".to_string(), "foam".to_string())));
+
+    // 3. `LearningMode::Off`: RAM cooldown on ambiguous competitor + session block on clearly-worse,
+    //    with zero rule/blocklist or staged-learning writes.
+    let (off_dir, off_rules, off_state) = contraction_tmp_paths("off_mode_undo");
+    let mut off_store =
+        RuleStore::load_or_init(off_rules.clone(), off_state.clone(), Preset::Balanced).unwrap();
+    off_store.set_setting("learning.mode", "off").unwrap();
+    let rules_before = fs::read_to_string(&off_rules).unwrap();
+
+    let mut off_engine = SmartKeyEngine::new_bundled(off_store).unwrap();
+    let mut off_sess = SmartKeySession::new();
+    off_sess.on_mobile_auto_commit("receny", "recent");
+    let _ = off_sess.on_mobile_manual_fix(&mut off_engine, "receny", "recency");
+    assert!(off_engine.store().pair_cooldown_penalty_for("receny", "recent") < 0.0);
+    assert!(!off_engine.store().is_pair_blocked("receny", "recent"));
+
+    off_sess.on_mobile_auto_commit("fomr", "foam");
+    let _ = off_sess.on_mobile_manual_fix(&mut off_engine, "fomr", "form");
+    assert!(off_engine.store().is_pair_blocked("fomr", "foam"));
+    assert!(off_engine.store().compiled().blocklist.is_empty());
+    assert!(off_engine.store().compiled().corrections.is_empty());
+    assert!(off_engine.store().state().staged_corrections.is_empty());
+    assert!(off_engine.store().state().staged_context.is_empty());
+    assert!(off_engine.store().state().staged_undo_keep.is_empty());
+    assert!(off_engine.store().state().motor_matrix.is_empty());
+    assert_eq!(fs::read_to_string(&off_rules).unwrap(), rules_before);
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&off_dir);
+}
+
+#[test]
+fn t_plus_1_article_phonology_and_undo_block() {
+    let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+
+    for (input, expected) in [
+        ("a apple ", "an apple "),
+        ("an banana ", "a banana "),
+        ("an user ", "a user "),
+        ("a hour ", "an hour "),
+        ("a unique ", "a unique "),
+        ("A apple ", "An apple "),
+        ("An banana ", "A banana "),
+        ("a historic ", "a historic "),
+        ("an historic ", "an historic "),
+    ] {
+        let mut session = SmartKeySession::new();
+        let mut buf = String::new();
+        feed_keys(&mut session, &mut engine, &mut buf, input);
+        assert_eq!(buf, expected, "article phonology failed for {input:?}");
+    }
+
+    // Undoing `a apple -> an apple` blocks `(a, an)` / `(a apple, an apple)` and stops re-fire:
+    let mut undo_sess = SmartKeySession::new();
+    let mut undo_buf = String::new();
+    feed_keys(&mut undo_sess, &mut engine, &mut undo_buf, "a apple ");
+    assert_eq!(undo_buf, "an apple ");
+    feed_keys(&mut undo_sess, &mut engine, &mut undo_buf, "<BS><BS> ");
+    assert_eq!(undo_buf, "a apple ");
+    feed_keys(&mut undo_sess, &mut engine, &mut undo_buf, "a apple ");
+    assert_eq!(undo_buf, "a apple a apple ");
+}
+
+#[test]
+fn multinomial_motor_matrix_guards_and_zero_clean_prose_writes() {
+    let (dir, rules_path, state_path) = contraction_tmp_paths("motor_matrix");
+    let store =
+        RuleStore::load_or_init(rules_path.clone(), state_path.clone(), Preset::Balanced).unwrap();
+    let mut engine = SmartKeyEngine::new_bundled(store).unwrap();
+    let mut session = SmartKeySession::new();
+    let mut buf = String::new();
+
+    // 1. Clean prose typing produces zero learner_state.json writes and zero motor_matrix updates.
+    let state_exists_before = state_path.exists();
+    let state_mtime_before = fs::metadata(&state_path).and_then(|m| m.modified()).ok();
+    feed_keys(
+        &mut session,
+        &mut engine,
+        &mut buf,
+        "hello world this is clean prose ",
+    );
+    let _ = session.reset(&mut engine);
+    assert_eq!(state_path.exists(), state_exists_before);
+    assert_eq!(
+        fs::metadata(&state_path).and_then(|m| m.modified()).ok(),
+        state_mtime_before
+    );
+    assert!(engine.store().state().motor_matrix.is_empty());
+    assert_eq!(engine.store().state().motor_total_n, 0.0);
+
+    // 2. Valid lexicon origin (`!orig_in_lexicon` violated) & `-s/-d/-r/-ly` grammar suffix edits
+    //    must NEVER populate motor_matrix.
+    buf.clear();
+    feed_keys(
+        &mut session,
+        &mut engine,
+        &mut buf,
+        "form <CBS>from walk <CBS>walks bake <CBS>baked foox <CBS>fooxr quick <CBS>quickly ",
+    );
+    assert!(
+        engine.store().state().motor_matrix.is_empty(),
+        "valid-word / inflection / grammar suffix edits must not update motor_matrix: {:?}",
+        engine.store().state().motor_matrix
+    );
+
+    // 3. Non-inflection OOV manual edit updates motor_matrix and boosts runtime motor_edit_boost.
+    buf.clear();
+    feed_keys(&mut session, &mut engine, &mut buf, "adpatr <CBS>adapter ");
+    assert!(engine.store().state().motor_total_n >= 1.0);
+    assert!(engine.store().motor_edit_boost_for("adpatr", "adapter") > 0.0);
+    assert!(state_path.exists());
+
+    // 4. `LearningMode::Off` freezes motor_matrix (zero updates, zero disk writes when event_log=false).
+    engine
+        .store_mut()
+        .set_settings_batch(&[
+            ("learning.mode", "off"),
+            ("diagnostics.event_log", "false"),
+        ])
+        .unwrap();
+    let total_before_off = engine.store().state().motor_total_n;
+    let matrix_before_off = engine.store().state().motor_matrix.clone();
+    let raw_rules_before_off = fs::read_to_string(&rules_path).unwrap();
+    let raw_state_before_off = fs::read_to_string(&state_path).unwrap();
+    buf.clear();
+    feed_keys(&mut session, &mut engine, &mut buf, "fooxz <CBS>fooxw ");
+    assert_eq!(engine.store().state().motor_total_n, total_before_off);
+    assert_eq!(engine.store().state().motor_matrix, matrix_before_off);
+    assert_eq!(fs::read_to_string(&rules_path).unwrap(), raw_rules_before_off);
+    assert_eq!(fs::read_to_string(&state_path).unwrap(), raw_state_before_off);
 
     let _ = fs::remove_dir_all(&dir);
 }

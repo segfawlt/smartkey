@@ -1764,20 +1764,18 @@ fn try_ie_ye_circumflex_rescue(
     None
 }
 
-/// Strategy 6: rescues restore-class words missing a single Telex mark (`a/e/o/d` double or `w`)
-/// only when exactly one distinct dictionary-valid candidate exists (`tuans -> tuấn`, while
-/// ambiguous `nuocs -> nuốc|nước` and `nguoif -> nguồi|người` stay untouched).
-fn try_unique_single_mark_rescue(
+fn collect_single_mark_rescues(
     lower: &str,
     raw_keys: &str,
     screen_chars: usize,
     opts: LotusOptions,
     dict: &[Box<str>],
-) -> Option<TelexRescue> {
+    out: &mut Vec<TelexRescue>,
+) {
     let bytes = lower.as_bytes();
     let n = bytes.len();
     if n < 3 || !is_strict_tone_key(bytes[n - 1]) {
-        return None;
+        return;
     }
     let stem = &lower[..n - 1];
     let sb = stem.as_bytes();
@@ -1805,16 +1803,33 @@ fn try_unique_single_mark_rescue(
         }
     }
 
-    let mut found: Option<TelexRescue> = None;
     for cand in cands {
         if let Some(rescued) = try_candidate_repair(&cand, raw_keys, screen_chars, opts, dict) {
-            match &found {
-                Some(prev) if !prev.replacement.eq_ignore_ascii_case(&rescued.replacement) => {
-                    return None;
-                }
-                None => found = Some(rescued),
-                Some(_) => {}
+            out.push(rescued);
+        }
+    }
+}
+
+/// Strategy 6: rescues restore-class words missing a single Telex mark (`a/e/o/d` double or `w`)
+/// only when exactly one distinct dictionary-valid candidate exists (`tuans -> tuấn`, while
+/// ambiguous `nuocs -> nuốc|nước` and `nguoif -> nguồi|người` stay untouched in packless mode).
+fn try_unique_single_mark_rescue(
+    lower: &str,
+    raw_keys: &str,
+    screen_chars: usize,
+    opts: LotusOptions,
+    dict: &[Box<str>],
+) -> Option<TelexRescue> {
+    let mut matches = Vec::new();
+    collect_single_mark_rescues(lower, raw_keys, screen_chars, opts, dict, &mut matches);
+    let mut found: Option<TelexRescue> = None;
+    for rescued in matches {
+        match &found {
+            Some(prev) if !prev.replacement.eq_ignore_ascii_case(&rescued.replacement) => {
+                return None;
             }
+            None => found = Some(rescued),
+            Some(_) => {}
         }
     }
     found
@@ -1846,6 +1861,9 @@ fn collapse_telex_chatter(lower: &str) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
+pub const VI_MIN_RESCUE_SCORE: f32 = 0.05;
+pub const VI_RESCUE_MARGIN: f32 = 0.06;
+
 /// Attempts to rescue a broken Vietnamese Telex word (`ttieengs`, `tieeengs`, `tieengss`, `hnuxng`, `dddi`)
 /// under default Lotus options.
 pub fn rescue_telex_typo(raw_keys: &str) -> Option<TelexRescue> {
@@ -1855,7 +1873,13 @@ pub fn rescue_telex_typo(raw_keys: &str) -> Option<TelexRescue> {
 /// Attempts to rescue a broken Vietnamese Telex word under explicit `LotusOptions`.
 pub fn rescue_telex_typo_with_options(raw_keys: &str, opts: LotusOptions) -> Option<TelexRescue> {
     let dict = resolve_default_vi_syllables();
-    rescue_telex_typo_with_dict(raw_keys, opts, &dict)
+    rescue_telex_typo_ranked_with_dict(
+        raw_keys,
+        opts,
+        &dict,
+        crate::lexicon::bundled_vi_lexicon(),
+        None,
+    )
 }
 
 /// Attempts to rescue a broken Vietnamese Telex word under explicit `LotusOptions` and syllable authority.
@@ -1863,6 +1887,25 @@ pub fn rescue_telex_typo_with_dict(
     raw_keys: &str,
     opts: LotusOptions,
     dict: &[Box<str>],
+) -> Option<TelexRescue> {
+    rescue_telex_typo_ranked_with_dict(
+        raw_keys,
+        opts,
+        dict,
+        crate::lexicon::bundled_vi_lexicon(),
+        None,
+    )
+}
+
+/// Attempts to rescue a broken Vietnamese Telex word using weighted syllable frequency priors and
+/// Vietnamese compound bigrams from `vi_pack` (`TAG_SYLLABLE_FREQS` / `TAG_SYLLABLE_BIGRAMS`),
+/// falling back to legacy unambiguous Strategy 6 semantics when `vi_pack` has no syllable frequencies.
+pub fn rescue_telex_typo_ranked_with_dict(
+    raw_keys: &str,
+    opts: LotusOptions,
+    dict: &[Box<str>],
+    vi_pack: Option<&crate::lexicon::PackLexicon>,
+    prev_vi: Option<&str>,
 ) -> Option<TelexRescue> {
     if raw_keys.len() < 2 || raw_keys.len() > 16 || !raw_keys.is_ascii() {
         return None;
@@ -1882,17 +1925,42 @@ pub fn rescue_telex_typo_with_dict(
     let bytes = lower.as_bytes();
     let n = bytes.len();
 
+    let weighted_pack = vi_pack.filter(|p| !p.syllable_freqs().is_empty());
+    let mut ranked_cands: std::collections::HashMap<String, (TelexRescue, f32)> =
+        std::collections::HashMap::new();
+    let mut push_ranked = |rescued: TelexRescue, cost: f32| {
+        let key = rescued.replacement.to_lowercase();
+        match ranked_cands.get_mut(&key) {
+            Some(existing) => {
+                if cost < existing.1 {
+                    *existing = (rescued, cost);
+                }
+            }
+            None => {
+                ranked_cands.insert(key, (rescued, cost));
+            }
+        }
+    };
+
     // 1. Single-character deletion of a duplicate/triple Telex key:
-    //    - 3x -> 2x mark key (`tieeengs -> tieengs`, `dddi -> ddi`, `khooong -> khoong`)
-    //    - 2x -> 1x tone/horn key (`tieengss -> tieengs`, `vieetjj -> vieetj`, `nuwwocs -> nuwocs`)
-    //    - 2x -> 1x duplicate consonant/vowel (`ttieengs -> tieengs`, `tieenngs -> tieengs`, `khhoong -> khoong`)
     for i in 1..n {
         if bytes[i] == bytes[i - 1] {
+            if is_double_mark_key(bytes[i]) {
+                let has_left = i >= 2 && bytes[i - 2] == bytes[i];
+                let has_right = i + 1 < n && bytes[i + 1] == bytes[i];
+                if !has_left && !has_right {
+                    continue;
+                }
+            }
             let mut cand = String::with_capacity(n - 1);
             cand.push_str(&lower[..i]);
             cand.push_str(&lower[i + 1..]);
             if let Some(rescued) = try_candidate_repair(&cand, raw_keys, screen_chars, opts, dict) {
-                return Some(rescued);
+                if weighted_pack.is_some() {
+                    push_ranked(rescued, 0.10);
+                } else {
+                    return Some(rescued);
+                }
             }
         }
     }
@@ -1900,12 +1968,19 @@ pub fn rescue_telex_typo_with_dict(
     // 2. Non-adjacent duplicate tone/mark undo key (e.g. `tiesngs -> tiesng -> tiếng`, `tieengse -> tieengs -> tiếng`):
     for i in 1..n {
         let b = bytes[i];
+        if b == bytes[i - 1] {
+            continue;
+        }
         if (is_tone_or_horn_key(b) || is_double_mark_key(b)) && bytes[..i].contains(&b) {
             let mut cand = String::with_capacity(n - 1);
             cand.push_str(&lower[..i]);
             cand.push_str(&lower[i + 1..]);
             if let Some(rescued) = try_candidate_repair(&cand, raw_keys, screen_chars, opts, dict) {
-                return Some(rescued);
+                if weighted_pack.is_some() {
+                    push_ranked(rescued, 0.14);
+                } else {
+                    return Some(rescued);
+                }
             }
         }
     }
@@ -1914,12 +1989,15 @@ pub fn rescue_telex_typo_with_dict(
     let collapsed = collapse_telex_chatter(&lower);
     if collapsed != lower {
         if let Some(rescued) = try_candidate_repair(&collapsed, raw_keys, screen_chars, opts, dict) {
-            return Some(rescued);
+            if weighted_pack.is_some() {
+                push_ranked(rescued, 0.16);
+            } else {
+                return Some(rescued);
+            }
         }
     }
 
-    // 4. Adjacent transposition (e.g. `hnuxng -> nhuxng -> nhũng`, `hnuwngx -> nhuwngx -> những`,
-    //    `rtoong -> troong -> trông`, `hkoong -> khoong -> không`, `tieegns -> tieengs -> tiếng`):
+    // 4. Adjacent transposition & 4b. Split coda transposition:
     if n >= 4 {
         for i in 0..(n - 1) {
             if bytes[i] == bytes[i + 1] {
@@ -1931,16 +2009,15 @@ pub fn rescue_telex_typo_with_dict(
                 if let Some(rescued) =
                     try_candidate_repair(cand, raw_keys, screen_chars, opts, dict)
                 {
-                    return Some(rescued);
+                    if weighted_pack.is_some() {
+                        push_ranked(rescued, 0.12);
+                    } else {
+                        return Some(rescued);
+                    }
                 }
             }
         }
 
-        // 4b. Split coda transposition across a Telex tone/horn or mark key (e.g. `hoagfn -> hoanfg -> hoàng`,
-        //     `tieegsn -> tieensg -> tiếng`, `thahsn -> thanhs -> thánh`, `lihjc -> licjh -> lịch`):
-        //     when rolling a 2-key coda (`ng`, `nh`, `ch`) together with a tone/mark key, the Telex key
-        //     can land between the reversed coda consonants (`g-f-n`), which a single adjacent swap
-        //     cannot untangle (`g <-> f` gives `hoafgn`; `f <-> n` gives `hoagnf`).
         for i in 1..(n - 2) {
             let is_reversed_coda = matches!(
                 (bytes[i], bytes[i + 2]),
@@ -1958,7 +2035,11 @@ pub fn rescue_telex_typo_with_dict(
                 if let Some(rescued) =
                     try_candidate_repair(cand, raw_keys, screen_chars, opts, dict)
                 {
-                    return Some(rescued);
+                    if weighted_pack.is_some() {
+                        push_ranked(rescued, 0.12);
+                    } else {
+                        return Some(rescued);
+                    }
                 }
             }
         }
@@ -1967,29 +2048,24 @@ pub fn rescue_telex_typo_with_dict(
     let has_midword_vi_rune =
         orig_sim.needs_uinput_restore_on_break || orig_sim.is_composed_vietnamese;
 
-    // 5a. Omitted circumflex on restore-class (or `ddFreeStyle`) `ie`/`ye` + coda words
-    //     (`tienf -> tiền`, `vietj -> việt`, `nguyenx -> nguyễn`, `ddiems -> điếm`).
-    //     Runs BEFORE Strategy 5 so `tienf` is never mis-rescued to `tiẻn`.
+    // 5a. Omitted circumflex on restore-class (or `ddFreeStyle`) `ie`/`ye` + coda words:
+    let mut s5a_matched = false;
     if has_midword_vi_rune {
         if let Some(rescued) =
             try_ie_ye_circumflex_rescue(&lower, raw_keys, screen_chars, opts, dict)
         {
-            return Some(rescued);
+            s5a_matched = true;
+            if weighted_pack.is_some() {
+                push_ranked(rescued, 0.10);
+            } else {
+                return Some(rescued);
+            }
         }
     }
 
-    // 5. Final tone/mark key substitution (`duongx -> duongw -> dương`, `duongj -> duongw -> dương`):
-    //    only when Lotus itself composed runes mid-word and `mustFallbackToEnglish()` restored the
-    //    raw keys (`needs_uinput_restore_on_break`) — a strong prior that the user WAS typing
-    //    Vietnamese but hit one wrong FINAL tone/mark key. Only the last key participates, and only
-    //    when it is itself a Telex tone/mark key: substituting mid-word positions lets a phantom
-    //    tone stack onto an existing vowel (`duongx -> dufngx -> dũng` via grave-then-tilde
-    //    override) and "rescue" nonsense sequences into dict words, and rewriting plain consonants
-    //    would change the word instead of fixing a slip. The same `try_candidate_repair`
-    //    confidence guards apply (valid dict syllable + composed runes + coda/diphthong or
-    //    mark+tone). Pure English words never compose runes mid-word, so they never enter this
-    //    strategy.
-    if orig_sim.needs_uinput_restore_on_break {
+    // 5. Final tone/mark key substitution (skipped when 5a already matched `ie`/`ye` + coda
+    //    so e.g. `tienf` never competes with untoned `tiene -> tiên`):
+    if orig_sim.needs_uinput_restore_on_break && !s5a_matched {
         if let Some(&last) = bytes.last() {
             if is_telex_functional_key(last) {
                 for &sub in TELEX_FUNCTIONAL_KEYS {
@@ -2002,7 +2078,11 @@ pub fn rescue_telex_typo_with_dict(
                         if let Some(rescued) =
                             try_candidate_repair(cand_str, raw_keys, screen_chars, opts, dict)
                         {
-                            return Some(rescued);
+                            if weighted_pack.is_some() {
+                                push_ranked(rescued, 0.19);
+                            } else {
+                                return Some(rescued);
+                            }
                         }
                     }
                 }
@@ -2010,32 +2090,72 @@ pub fn rescue_telex_typo_with_dict(
         }
     }
 
-    // 6. Unambiguous single mark insertion on restore-class (or `ddFreeStyle`) words ending in a
-    //    tone key (`buocs -> bước`, `dduocj -> được`, while `nuocs -> nuốc|nước` stays untouched).
+    // 6. Missing single mark insertion on restore-class (or `ddFreeStyle`) words ending in a tone key:
     if has_midword_vi_rune {
-        if let Some(rescued) =
+        if weighted_pack.is_some() {
+            let mut s6_matches = Vec::new();
+            collect_single_mark_rescues(&lower, raw_keys, screen_chars, opts, dict, &mut s6_matches);
+            for rescued in s6_matches {
+                push_ranked(rescued, 0.18);
+            }
+        } else if let Some(rescued) =
             try_unique_single_mark_rescue(&lower, raw_keys, screen_chars, opts, dict)
         {
             return Some(rescued);
         }
     }
 
-    // 7. Dropped `n` before trailing `g` (`nhuwg -> nhưng`, `nhuwxg -> những`, `duowg -> dương`,
-    //    `hoafg -> hoàng`): require the prefix to compose Vietnamese runes mid-word (either via
-    //    `is_composed_vietnamese` or `needs_uinput_restore_on_break` for incomplete diphthong stems
-    //    like `duow` -> `dươ`) so English `-g` words (`bag`, `thing`, `config`, `frog`) never enter.
+    // 7. Dropped `n` before trailing `g`:
     if n >= 3 && bytes[n - 1] == b'g' && bytes[n - 2] != b'n' {
         let prefix = &lower[..n - 1];
         let prefix_sim = simulate_lotus_word_with_dict(prefix, opts, dict);
         if prefix_sim.is_composed_vietnamese || prefix_sim.needs_uinput_restore_on_break {
             let cand = format!("{prefix}ng");
             if let Some(rescued) = try_candidate_repair(&cand, raw_keys, screen_chars, opts, dict) {
-                return Some(rescued);
+                if weighted_pack.is_some() {
+                    push_ranked(rescued, 0.16);
+                } else {
+                    return Some(rescued);
+                }
             }
         }
     }
 
-    None
+    let pack = weighted_pack?;
+    if ranked_cands.is_empty() {
+        return None;
+    }
+
+    let prev_lower = prev_vi
+        .map(|p| p.trim().to_lowercase())
+        .filter(|p| !p.is_empty());
+    let mut scored: Vec<(f32, TelexRescue)> = ranked_cands
+        .into_iter()
+        .map(|(cand_lower, (rescue, cost))| {
+            let freq = pack.vi_syllable_freq(&cand_lower) as f32 / 255.0;
+            let bg = prev_lower
+                .as_deref()
+                .map(|p| pack.vi_bigram_score(p, &cand_lower))
+                .unwrap_or(0.0);
+            let score = 0.55 * freq + 0.45 * bg - cost;
+            (score, rescue)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    if scored.len() == 1 {
+        return Some(scored.into_iter().next()?.1);
+    }
+    let best_score = scored.first()?.0;
+    if best_score < VI_MIN_RESCUE_SCORE {
+        return None;
+    }
+    if let Some((second_score, _)) = scored.get(1) {
+        if (best_score - *second_score) < VI_RESCUE_MARGIN {
+            return None;
+        }
+    }
+    Some(scored.into_iter().next()?.1)
 }
 
 /// Removes one visible character from `raw_keys` using interactive Vietnamese Telex composition
@@ -2330,12 +2450,25 @@ mod tests {
         assert_eq!(rescue_telex_typo("dduocj").unwrap().replacement, "được");
         assert_eq!(rescue_telex_typo("cuops").unwrap().replacement, "cướp");
 
-        // Ambiguous 1-mark checked-coda words stay untouched (neither is level-tone):
+        // Weighted rescue resolves `nuocs -> nước`, `nguoif -> người`, `cuaj -> của`, `ddwojt -> đợt`
+        // while packless unweighted mode preserves legacy unambiguous Strategy 6 behavior.
+        assert_eq!(rescue_telex_typo("nuocs").unwrap().replacement, "nước");
+        assert_eq!(rescue_telex_typo("nguoif").unwrap().replacement, "người");
+        assert_eq!(rescue_telex_typo("cuaj").unwrap().replacement, "của");
+        assert_eq!(rescue_telex_typo("ddwojt").unwrap().replacement, "đợt");
+
+        let packless_dict = resolve_default_vi_syllables();
         for ambig in ["nuocs", "thuocs", "duocj", "luots", "truotj"] {
             assert_eq!(
-                rescue_telex_typo(ambig),
+                rescue_telex_typo_ranked_with_dict(
+                    ambig,
+                    LotusOptions::default(),
+                    &packless_dict,
+                    None,
+                    None
+                ),
                 None,
-                "ambiguous 1-mark word {ambig:?} must stay untouched"
+                "packless unweighted ambiguous 1-mark word {ambig:?} must stay untouched"
             );
         }
 

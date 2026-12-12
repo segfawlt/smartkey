@@ -1,14 +1,20 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::casing::{analyze_token_with_rules, project_case, TokenAnalysis};
 use crate::keyboard::{
     ascii_letter_mask, damerau_levenshtein_chars, multiset_overlap, weighted_keyboard_cost,
 };
 use crate::lexicon::{PackLexicon, ReplacementKind};
+use crate::reranker::{bundled_en_reranker, FeatureVec, MonotonicGbdt, NUM_FEATURES};
 use crate::types::{
     Aggressiveness, AppProfile, Candidate, EvalOutcome, Explanation, MatchKind, ScorerConfig,
     SpaceHabitKind,
 };
+
+pub const RARE_POOL_MIN_FREQ_D1: u8 = 48;
+pub const RARE_POOL_MIN_FREQ_D2: u8 = 58;
+pub const RARE_FUZZY_MIN_FREQ: u8 = 72;
+pub const RARE_CTX_MARGIN_T: f32 = 0.22;
 
 /// Read-only view of user-learned rules (`rules.toml` + session shields) queried during Layer 1 evaluation.
 pub trait UserRuleView {
@@ -65,6 +71,29 @@ pub trait UserRuleView {
     fn lang_personal_words(&self) -> Option<&BTreeSet<String>> {
         None
     }
+    fn is_recent_word(&self, lower_word: &str) -> bool {
+        let _ = lower_word;
+        false
+    }
+    fn recency_boost(&self, lower_word: &str) -> f32 {
+        let _ = lower_word;
+        0.0
+    }
+    fn pair_cooldown_penalty(&self, typed_lower: &str, candidate_lower: &str) -> f32 {
+        let _ = (typed_lower, candidate_lower);
+        0.0
+    }
+    fn trouble_word_count(&self, candidate_lower: &str) -> u32 {
+        let _ = candidate_lower;
+        0
+    }
+    fn trouble_words(&self) -> Option<&BTreeMap<String, u32>> {
+        None
+    }
+    fn motor_edit_boost(&self, typed_lower: &str, cand_lower: &str) -> f32 {
+        let _ = (typed_lower, cand_lower);
+        0.0
+    }
 }
 
 /// Default empty user-rule set for standalone Layer 1 evaluation and benchmarks.
@@ -76,6 +105,7 @@ impl UserRuleView for EmptyUserRules {}
 #[derive(Debug, Clone, Default)]
 pub struct EvalContext<'a> {
     pub prev_word: Option<&'a str>,
+    pub prev2_word: Option<&'a str>,
     pub boundary_punct: Option<char>,
     pub at_sentence_start: bool,
     pub suppress_sentence_cap: bool,
@@ -176,6 +206,7 @@ pub fn is_staged_rejection_pair(typed_lower: &str, rejected_lower: &str) -> bool
 /// Layer 1 PC-first scorer backed by `PackLexicon`.
 pub struct LatinScorer {
     lexicon: PackLexicon,
+    gbdt_override: Option<MonotonicGbdt>,
 }
 
 /// Backwards-compatible alias for [`LatinScorer`].
@@ -183,7 +214,26 @@ pub type EnglishScorer = LatinScorer;
 
 impl LatinScorer {
     pub fn new(lexicon: PackLexicon) -> Self {
-        Self { lexicon }
+        let gbdt_override = if !lexicon.gbdt_model().is_empty() {
+            MonotonicGbdt::from_bytes(lexicon.gbdt_model()).ok()
+        } else {
+            None
+        };
+        Self {
+            lexicon,
+            gbdt_override,
+        }
+    }
+
+    #[inline]
+    fn active_reranker(&self) -> Option<&MonotonicGbdt> {
+        if let Some(m) = self.gbdt_override.as_ref() {
+            return Some(m);
+        }
+        if self.lexicon.header().lang == "en" {
+            return bundled_en_reranker();
+        }
+        None
     }
 
     #[cfg(feature = "bundled-en")]
@@ -193,6 +243,11 @@ impl LatinScorer {
 
     pub fn lexicon(&self) -> &PackLexicon {
         &self.lexicon
+    }
+
+    pub fn with_reranker(mut self, model: MonotonicGbdt) -> Self {
+        self.gbdt_override = Some(model);
+        self
     }
 
     /// Evaluates whether a valid English word `token` committed after `prev` has a close
@@ -269,6 +324,20 @@ impl LatinScorer {
         }
     }
 
+    /// Collects Step 5 candidate `(cand_lower, FeatureVec)` pairs using the exact runtime
+    /// feature extractor (with GBDT logits omitted) for offline reranker training.
+    pub fn collect_reranker_training_candidates(
+        &self,
+        token: &str,
+        ctx: &EvalContext<'_>,
+        config: &ScorerConfig,
+        rules: &dyn UserRuleView,
+    ) -> Vec<(String, FeatureVec)> {
+        let mut features_out = Vec::new();
+        let _ = self.eval_internal_with_capture(token, ctx, config, rules, false, Some(&mut features_out));
+        features_out
+    }
+
     fn eval_internal(
         &self,
         token: &str,
@@ -276,6 +345,18 @@ impl LatinScorer {
         config: &ScorerConfig,
         rules: &dyn UserRuleView,
         collect_all: bool,
+    ) -> (EvalOutcome, Vec<Candidate>) {
+        self.eval_internal_with_capture(token, ctx, config, rules, collect_all, None)
+    }
+
+    fn eval_internal_with_capture(
+        &self,
+        token: &str,
+        ctx: &EvalContext<'_>,
+        config: &ScorerConfig,
+        rules: &dyn UserRuleView,
+        collect_all: bool,
+        capture_features: Option<&mut Vec<(String, FeatureVec)>>,
     ) -> (EvalOutcome, Vec<Candidate>) {
         if ctx.profile == AppProfile::Bypass || ctx.in_markdown_code {
             return (
@@ -386,6 +467,7 @@ impl LatinScorer {
         let cap_initial = user_title_case || sentence_cap;
         let core_lower = core.to_lowercase();
         let prev_lower = ctx.prev_word.map(|p| p.to_lowercase());
+        let prev2_lower = ctx.prev2_word.map(|p| p.to_lowercase());
 
         let format_rule_target = |target: &str| -> String {
             if target.chars().any(char::is_uppercase) {
@@ -881,9 +963,22 @@ impl LatinScorer {
         let length_damping = 1.0 / (1.0 + 0.10 * (char_len.saturating_sub(3).min(7) as f32));
         struct PooledEntry {
             cand: Candidate,
+            cand_lower: String,
             raw_edit_cost: f32,
+            damped_edit_cost: f32,
+            raw_bg: f32,
+            raw_tg: f32,
             bg_term: f32,
+            tg_term: f32,
+            trigram_boost: f32,
             rescue_bonus: f32,
+            recency_term: f32,
+            motor_term: f32,
+            trouble_term: f32,
+            cooldown_term: f32,
+            heuristic_no_ctx: f32,
+            heuristic_base: f32,
+            is_anagram: bool,
         }
         let mut pool: HashMap<String, PooledEntry> = HashMap::new();
 
@@ -914,25 +1009,43 @@ impl LatinScorer {
                 }
                 None => 0.0,
             };
+            let tg = match (prev2_lower.as_deref(), prev_lower.as_deref()) {
+                (Some(p2), Some(p1)) => {
+                    let first_word = cand_lower.split(' ').next().unwrap_or(cand_lower);
+                    self.lexicon.trigram_score(p2, p1, first_word)
+                }
+                _ => 0.0,
+            };
             let trouble = rules.trouble_word_boost(cand_lower);
-            let anagram_bonus = if cand_lower.len() == core_lower.len()
+            let recency_term = rules.recency_boost(cand_lower);
+            let cooldown_term = rules.pair_cooldown_penalty(&core_lower, cand_lower);
+            let motor_term = rules.motor_edit_boost(&core_lower, cand_lower);
+            let is_anagram = cand_lower.len() == core_lower.len()
                 && core_lower.is_ascii()
                 && cand_lower.is_ascii()
-                && multiset_overlap(&core_lower, cand_lower) >= 0.999
-            {
-                0.20
+                && multiset_overlap(&core_lower, cand_lower) >= 0.999;
+            let anagram_bonus = if is_anagram {
+                0.20 * ((freq as f32 - 50.0) / 50.0).clamp(0.0, 1.0)
             } else {
                 0.0
             };
             let freq_term = 1.25 * (freq as f32 / 255.0);
             let bg_term = 0.95 * bg;
+            let tg_term = 0.70 * tg;
             let rescue_bonus = if kind == MatchKind::SmashRescue {
                 bonus
             } else {
                 0.0
             };
-            let score = freq_term + bg_term + bonus + anagram_bonus + trouble
-                - (length_damping * edit_cost);
+            let damped_edit_cost = length_damping * edit_cost;
+            let heuristic_no_ctx = freq_term + bonus + anagram_bonus - damped_edit_cost;
+            let score = heuristic_no_ctx
+                + bg_term
+                + tg_term
+                + trouble
+                + recency_term
+                + cooldown_term
+                + motor_term;
 
             let formatted = if let Some(canon) = rules.lookup_personal_canonical(cand_lower) {
                 if canon.chars().any(char::is_uppercase) {
@@ -952,9 +1065,22 @@ impl LatinScorer {
                     bigram_boost: bg,
                     kind,
                 },
+                cand_lower: cand_lower.to_string(),
                 raw_edit_cost,
+                damped_edit_cost,
+                raw_bg: bg,
+                raw_tg: tg,
                 bg_term,
+                tg_term,
+                trigram_boost: tg,
                 rescue_bonus,
+                recency_term,
+                motor_term,
+                trouble_term: trouble,
+                cooldown_term,
+                heuristic_no_ctx,
+                heuristic_base: heuristic_no_ctx + bg_term + tg_term,
+                is_anagram,
             };
             match pool.get_mut(cand_lower) {
                 Some(existing) => {
@@ -970,19 +1096,11 @@ impl LatinScorer {
 
         // 5a. Curated human keyboard smashes (`crate-ci/typos` `95,924` pairs)
         let mut single_curated_hit = false;
+        let mut any_curated_cooldown = false;
         if let Some(targets) = self.lexicon.lookup_known_typos(&core_lower) {
             let raw_targets: Vec<&str> = targets.collect();
             single_curated_hit = raw_targets.len() == 1;
             for (rank_idx, raw_t) in raw_targets.iter().copied().enumerate() {
-                let rank_bonus = if single_curated_hit {
-                    0.50
-                } else {
-                    match rank_idx {
-                        0 => 0.52,
-                        1 => 0.50,
-                        _ => 0.10,
-                    }
-                };
                 let mapped = self.lexicon.map_dialect(raw_t, config.dialect);
                 let Some(meta) = self.lexicon.lookup_word(mapped) else {
                     continue;
@@ -994,6 +1112,21 @@ impl LatinScorer {
                 if freq == 0 {
                     continue;
                 }
+                let has_cooldown = rules.pair_cooldown_penalty(&core_lower, mapped) < 0.0;
+                if has_cooldown {
+                    any_curated_cooldown = true;
+                }
+                let rank_bonus = if has_cooldown {
+                    0.0
+                } else if single_curated_hit {
+                    0.50
+                } else {
+                    match rank_idx {
+                        0 => 0.52,
+                        1 => 0.50,
+                        _ => 0.10,
+                    }
+                };
                 push_candidate(
                     &mut pool,
                     mapped,
@@ -1009,6 +1142,7 @@ impl LatinScorer {
         // does not need expensive distance-2 DFA scanning over 160k lexicon words, provided the
         // hit itself is motor-close so a clean uninflected stem cannot be skipped.
         let skip_heavy_dfa = single_curated_hit
+            && !any_curated_cooldown
             && !collect_all
             && pool
                 .values()
@@ -1031,10 +1165,28 @@ impl LatinScorer {
                 let mapped = self.lexicon.map_dialect(&collapsed, config.dialect);
                 if let Some(meta) = self.lexicon.lookup_word(mapped) {
                     if !meta.is_offensive() && self.lexicon.is_valid_meta(meta, config.dialect) {
+                        if meta.is_cased_only()
+                            && !user_title_case
+                            && !rules.is_recent_word(mapped)
+                        {
+                            continue;
+                        }
+                        let mut freq = self.lexicon.effective_freq_meta(meta, config.dialect);
+                        if !user_title_case && self.lexicon.lookup_proper_noun(mapped).is_some() {
+                            freq = freq.min(110);
+                        }
+                        let admitted = freq >= RARE_POOL_MIN_FREQ_D1
+                            || meta.is_tech()
+                            || rules.is_recent_word(mapped)
+                            || rules.is_personal_word(mapped)
+                            || rules.trouble_word_boost(mapped) > 0.0;
+                        if !admitted {
+                            continue;
+                        }
                         push_candidate(
                             &mut pool,
                             mapped,
-                            self.lexicon.effective_freq_meta(meta, config.dialect),
+                            freq,
                             0.24,
                             MatchKind::SwitchChatter,
                             Some(0.44),
@@ -1068,16 +1220,39 @@ impl LatinScorer {
                         continue;
                     }
                     let mapped = self.lexicon.map_dialect(&w, config.dialect);
-                    let freq = if mapped == w {
-                        self.lexicon.effective_freq_meta(meta, config.dialect)
+                    let mapped_meta = if mapped == w {
+                        Some(meta)
                     } else {
-                        self.lexicon
-                            .lookup_word(mapped)
-                            .map(|m| self.lexicon.effective_freq_meta(m, config.dialect))
-                            .unwrap_or_else(|| {
-                                self.lexicon.effective_freq_meta(meta, config.dialect)
-                            })
+                        self.lexicon.lookup_word(mapped)
                     };
+                    if mapped_meta.is_some_and(|m| m.is_cased_only())
+                        && !user_title_case
+                        && !rules.is_recent_word(mapped)
+                    {
+                        continue;
+                    }
+                    let mut freq = mapped_meta
+                        .map(|m| self.lexicon.effective_freq_meta(m, config.dialect))
+                        .unwrap_or_else(|| {
+                            self.lexicon.effective_freq_meta(meta, config.dialect)
+                        });
+                    if !user_title_case && self.lexicon.lookup_proper_noun(mapped).is_some() {
+                        freq = freq.min(110);
+                    }
+                    let pool_min = if dist <= 1 {
+                        RARE_POOL_MIN_FREQ_D1
+                    } else {
+                        RARE_POOL_MIN_FREQ_D2
+                    };
+                    let is_tech = mapped_meta.is_some_and(|m| m.is_tech());
+                    let admitted = freq >= pool_min
+                        || is_tech
+                        || rules.is_recent_word(mapped)
+                        || rules.is_personal_word(mapped)
+                        || rules.trouble_word_boost(mapped) > 0.0;
+                    if !admitted {
+                        continue;
+                    }
                     if char_len <= 4 {
                         let cost = weighted_keyboard_cost(&core_lower, mapped);
                         let bg = prev_lower
@@ -1146,11 +1321,36 @@ impl LatinScorer {
                     continue;
                 }
                 let mapped = self.lexicon.map_dialect(&entry.word, config.dialect);
-                if self
-                    .lexicon
-                    .lookup_word(mapped)
+                let mapped_meta = self.lexicon.lookup_word(mapped);
+                if mapped_meta
                     .is_some_and(|m| m.is_offensive() || !self.lexicon.is_valid_meta(m, config.dialect))
                 {
+                    continue;
+                }
+                if mapped_meta.is_some_and(|m| m.is_cased_only())
+                    && !user_title_case
+                    && !rules.is_recent_word(mapped)
+                {
+                    continue;
+                }
+                let mut freq = mapped_meta
+                    .map(|m| self.lexicon.effective_freq_meta(m, config.dialect))
+                    .unwrap_or(entry.freq);
+                if !user_title_case && self.lexicon.lookup_proper_noun(mapped).is_some() {
+                    freq = freq.min(110);
+                }
+                let pool_min = if dl <= 1 {
+                    RARE_POOL_MIN_FREQ_D1
+                } else {
+                    RARE_POOL_MIN_FREQ_D2
+                };
+                let is_tech = mapped_meta.is_some_and(|m| m.is_tech());
+                let admitted = freq >= pool_min
+                    || is_tech
+                    || rules.is_recent_word(mapped)
+                    || rules.is_personal_word(mapped)
+                    || rules.trouble_word_boost(mapped) > 0.0;
+                if !admitted {
                     continue;
                 }
                 // When >=88% of letters match in a long word (`hstiautoin -> situation`), or >=85%
@@ -1167,7 +1367,7 @@ impl LatinScorer {
                 push_candidate(
                     &mut pool,
                     mapped,
-                    entry.freq,
+                    freq,
                     rescue_bonus,
                     MatchKind::SmashRescue,
                     Some(damped_scramble_cost),
@@ -1222,11 +1422,61 @@ impl LatinScorer {
                     Some(cost),
                 );
             }
+
+            // `trouble_words >= 3` smash promotion for rare long lexicon words (`antigravity` `f=54 -> 135`)
+            if core_lower.is_ascii() {
+                if let Some(trouble_map) = rules.trouble_words() {
+                    for (tw, &cnt) in trouble_map {
+                        if cnt < 3 || !tw.is_ascii() || rules.is_personal_word(tw) {
+                            continue;
+                        }
+                        let tw_len = tw.chars().count();
+                        if tw_len < 7 || tw_len.abs_diff(char_len) > 2 {
+                            continue;
+                        }
+                        let Some(meta) = self.lexicon.lookup_word(tw) else {
+                            continue;
+                        };
+                        if meta.is_offensive() || !self.lexicon.is_valid_meta(meta, config.dialect) {
+                            continue;
+                        }
+                        let dl = damerau_levenshtein_chars(&core_lower, tw);
+                        if dl > 3 {
+                            continue;
+                        }
+                        let overlap = multiset_overlap(&core_lower, tw);
+                        let min_overlap = if char_len >= 10 { 0.78 } else { 0.80 };
+                        if overlap < min_overlap {
+                            continue;
+                        }
+                        let raw_cost = weighted_keyboard_cost(&core_lower, tw);
+                        if raw_cost > 1.75 {
+                            continue;
+                        }
+                        let lex_freq = self.lexicon.effective_freq_meta(meta, config.dialect);
+                        let boosted_freq = lex_freq.max(135);
+                        let damped_cost = if overlap >= 0.85 {
+                            raw_cost.min(1.15)
+                        } else {
+                            raw_cost
+                        };
+                        push_candidate(
+                            &mut pool,
+                            tw,
+                            boosted_freq,
+                            0.30 * overlap,
+                            MatchKind::SmashRescue,
+                            Some(damped_cost),
+                        );
+                    }
+                }
+            }
         }
 
         let (t_auto, min_margin) = Self::thresholds(config.aggressiveness);
 
-        // Damp bigram overrides when a candidate has large excess motor cost vs the tightest viable match.
+        // Pass 1: Two-pass `min_raw_edit` + Motor-Excess Damping for bigram, trigram, and recency
+        // so GBDT features `[11]`–`[13]` and `[20]` receive pre-damped context values cleanly.
         let min_raw_edit = pool
             .values()
             .filter(|e| e.cand.score >= t_auto)
@@ -1234,20 +1484,207 @@ impl LatinScorer {
             .fold(f32::INFINITY, f32::min);
         if min_raw_edit.is_finite() {
             for entry in pool.values_mut() {
-                if entry.bg_term > 0.0 {
-                    let excess = entry.raw_edit_cost - min_raw_edit;
-                    if excess > 0.45 {
-                        let keep = (1.0 - (excess - 0.45) * 1.5).clamp(0.0, 1.0);
-                        let new_bg = entry.bg_term * keep;
-                        entry.cand.score -= entry.bg_term - new_bg;
-                        entry.bg_term = new_bg;
+                let excess = entry.raw_edit_cost - min_raw_edit;
+                let keep = if excess > 0.45 {
+                    (1.0 - (excess - 0.45) * 1.5).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                if keep < 1.0 {
+                    entry.cand.bigram_boost = entry.raw_bg * keep;
+                    entry.trigram_boost = entry.raw_tg * keep;
+                    entry.bg_term *= keep;
+                    entry.tg_term *= keep;
+                    entry.recency_term *= keep;
+                }
+                entry.heuristic_base = entry.heuristic_no_ctx + entry.bg_term + entry.tg_term;
+                entry.cand.score = entry.heuristic_base
+                    + entry.recency_term
+                    + entry.motor_term
+                    + entry.trouble_term
+                    + entry.cooldown_term;
+            }
+        }
+
+        // Pre-feature Stem-Dominance sanitization for English inflections (`raw_edit >= stem + 0.45`):
+        // prevents an inflated high-edit inflection from stealing `top1_heur` / `top1_ctx` in Pass 2
+        // and dragging the motor-clean stem's `heuristic_gap_vs_second` (`feat[21]`) negative.
+        if self.lexicon.header().lang == "en" {
+            let pre_stem_floor = t_auto.min(0.14);
+            let pre_stems: Vec<(String, f32, f32)> = pool
+                .iter()
+                .filter(|(k, e)| k.len() >= 3 && e.heuristic_base >= pre_stem_floor)
+                .map(|(k, e)| (k.clone(), e.raw_edit_cost, e.heuristic_base))
+                .collect();
+            if !pre_stems.is_empty() {
+                for (cand_key, entry) in pool.iter_mut() {
+                    let mut cap: Option<f32> = None;
+                    for (stem_key, stem_raw_edit, stem_heur) in &pre_stems {
+                        if is_english_inflection_of(stem_key, cand_key)
+                            && entry.raw_edit_cost >= *stem_raw_edit + 0.45
+                        {
+                            let c = *stem_heur - min_margin - 0.01;
+                            cap = Some(cap.map_or(c, |prev| prev.min(c)));
+                        }
+                    }
+                    if let Some(max_heur) = cap {
+                        entry.cand.bigram_boost = 0.0;
+                        entry.trigram_boost = 0.0;
+                        entry.bg_term = 0.0;
+                        entry.tg_term = 0.0;
+                        entry.rescue_bonus = 0.0;
+                        entry.recency_term = 0.0;
+                        entry.heuristic_base = (entry.heuristic_no_ctx).min(max_heur);
+                        entry.cand.score = entry.heuristic_base
+                            + entry.motor_term
+                            + entry.trouble_term
+                            + entry.cooldown_term;
                     }
                 }
             }
         }
 
-        // English Relational Stem-Dominance Guard: do not let a high-edit inflection (-ed/-d/-s/-es/-ies/-ied/-ing)
-        // outrank or tie-block its own motor-clean viable base stem via bigram/SmashRescue boosts.
+        // Pass 2: Extract 22 static features & apply calibrated monotonic GBDT residual reranker
+        // (skipped cleanly for non-EN packs without `TAG_GBDT_MODEL` or `--no-default-features`).
+        let reranker = if capture_features.is_some() {
+            None
+        } else {
+            self.active_reranker()
+        };
+        if !pool.is_empty() && (reranker.is_some() || capture_features.is_some()) {
+            let pool_len = pool.len();
+            let pool_size_inv = 1.0 / (pool_len.max(1) as f32);
+            let mut top1_heur = f32::NEG_INFINITY;
+            let mut top2_heur = f32::NEG_INFINITY;
+            let mut top1_heur_key = String::new();
+            let mut top1_ctx = f32::NEG_INFINITY;
+            let mut top2_ctx = f32::NEG_INFINITY;
+            let mut top1_ctx_key = String::new();
+
+            for (k, entry) in &pool {
+                let h = entry.heuristic_base;
+                if h > top1_heur {
+                    top2_heur = top1_heur;
+                    top1_heur = h;
+                    top1_heur_key = k.clone();
+                } else if h > top2_heur {
+                    top2_heur = h;
+                }
+                let ctx_sum = entry.bg_term + entry.tg_term;
+                if ctx_sum > top1_ctx {
+                    top2_ctx = top1_ctx;
+                    top1_ctx = ctx_sum;
+                    top1_ctx_key = k.clone();
+                } else if ctx_sum > top2_ctx {
+                    top2_ctx = ctx_sum;
+                }
+            }
+
+            let core_first = core_lower.chars().next();
+            let core_last = core_lower.chars().next_back();
+            let char_len_norm = (char_len as f32 / 16.0).clamp(0.0, 1.0);
+            let mut captured = capture_features;
+
+            for (k, entry) in pool.iter_mut() {
+                let cand_char_len = entry.cand_lower.chars().count();
+                let len_diff = (char_len as i32 - cand_char_len as i32) as f32;
+                let abs_len_diff = len_diff.abs();
+                let overlap = if core_lower.is_ascii() && entry.cand_lower.is_ascii() {
+                    multiset_overlap(&core_lower, &entry.cand_lower)
+                } else {
+                    0.0
+                };
+                let same_first = if entry.cand_lower.chars().next() == core_first {
+                    1.0
+                } else {
+                    0.0
+                };
+                let same_last = if entry.cand_lower.chars().next_back() == core_last {
+                    1.0
+                } else {
+                    0.0
+                };
+                let dl_dist = damerau_levenshtein_chars(&core_lower, &entry.cand_lower).min(4) as f32;
+                let other_best_ctx = if pool_len <= 1 {
+                    0.0
+                } else if k == &top1_ctx_key {
+                    top2_ctx
+                } else {
+                    top1_ctx
+                };
+                let other_best_heur = if pool_len <= 1 {
+                    0.0
+                } else if k == &top1_heur_key {
+                    top2_heur
+                } else {
+                    top1_heur
+                };
+                let motor_excess = if min_raw_edit.is_finite() {
+                    (entry.raw_edit_cost - min_raw_edit).max(0.0)
+                } else {
+                    0.0
+                };
+
+                let mut feat: FeatureVec = [0.0; NUM_FEATURES];
+                feat[0] = entry.cand.freq as f32 / 255.0;
+                feat[1] = entry.raw_edit_cost;
+                feat[2] = entry.damped_edit_cost;
+                feat[3] = length_damping;
+                feat[4] = char_len_norm;
+                feat[5] = len_diff;
+                feat[6] = abs_len_diff;
+                feat[7] = overlap;
+                feat[8] = same_first;
+                feat[9] = same_last;
+                feat[10] = dl_dist;
+                feat[11] = entry.cand.bigram_boost;
+                feat[12] = entry.trigram_boost;
+                feat[13] = (entry.bg_term + entry.tg_term) - other_best_ctx;
+                feat[14] = if entry.cand.kind == MatchKind::KnownTypoDict {
+                    1.0
+                } else {
+                    0.0
+                };
+                feat[15] = if entry.cand.kind == MatchKind::SwitchChatter {
+                    1.0
+                } else {
+                    0.0
+                };
+                feat[16] = if entry.cand.kind == MatchKind::SmashRescue {
+                    1.0
+                } else {
+                    0.0
+                };
+                feat[17] = if matches!(
+                    entry.cand.kind,
+                    MatchKind::MissedSpaceSplit | MatchKind::SpaceShift
+                ) {
+                    1.0
+                } else {
+                    0.0
+                };
+                feat[18] = if entry.is_anagram { 1.0 } else { 0.0 };
+                feat[19] = pool_size_inv;
+                feat[20] = motor_excess;
+                feat[21] = entry.heuristic_base - other_best_heur;
+
+                if let Some(out) = captured.as_deref_mut() {
+                    out.push((entry.cand_lower.clone(), feat));
+                }
+                if let Some(model) = reranker {
+                    let gbdt_logit = model.predict(&feat);
+                    entry.cand.score = entry.heuristic_base
+                        + 0.25 * gbdt_logit.clamp(-2.0, 2.0)
+                        + entry.recency_term
+                        + entry.motor_term
+                        + entry.trouble_term
+                        + entry.cooldown_term;
+                }
+            }
+        }
+
+        // Pass 3: Post-reranker English Relational Stem-Dominance Guard: do not let a high-edit inflection (-ed/-d/-s/-es/-ies/-ied/-ing)
+        // outrank or tie-block its own motor-clean viable base stem via bigram/trigram/SmashRescue/recency/GBDT boosts.
         if self.lexicon.header().lang == "en" {
             let viable_stems: Vec<(String, f32, f32)> = pool
                 .iter()
@@ -1266,9 +1703,14 @@ impl LatinScorer {
                         }
                     }
                     if let Some(max_score) = cap {
-                        entry.cand.score -= entry.bg_term + entry.rescue_bonus;
+                        entry.cand.score -= entry.bg_term
+                            + entry.tg_term
+                            + entry.rescue_bonus
+                            + entry.recency_term;
                         entry.bg_term = 0.0;
+                        entry.tg_term = 0.0;
                         entry.rescue_bonus = 0.0;
+                        entry.recency_term = 0.0;
                         if entry.cand.score > max_score {
                             entry.cand.score = max_score;
                         }
@@ -1277,8 +1719,11 @@ impl LatinScorer {
             }
         }
 
-        let mut ranked: Vec<Candidate> = pool.into_values().map(|e| e.cand).collect();
-        ranked.sort_by(|a, b| {
+        let mut ranked_entries: Vec<(Candidate, f32)> = pool
+            .into_values()
+            .map(|e| (e.cand, e.trigram_boost))
+            .collect();
+        ranked_entries.sort_by(|(a, _), (b, _)| {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -1286,30 +1731,71 @@ impl LatinScorer {
         });
 
         let mut ambiguous_high_score_tie = false;
-        if let Some(top) = ranked.first() {
-            let second_score = ranked.get(1).map(|c| c.score).unwrap_or(0.0);
+        if let Some((top, top_trigram_boost)) = ranked_entries.first() {
+            let second_score = ranked_entries.get(1).map(|(c, _)| c.score).unwrap_or(0.0);
             let margin = top.score - second_score.max(0.0);
             // Curated `KnownTypoDict` single-target fixes only need positive score, whereas fuzzy guesses require margin
             let passes_margin = margin >= min_margin
                 || (top.kind == MatchKind::KnownTypoDict && (top.score - second_score) >= 0.04);
             if top.score >= t_auto && passes_margin {
-                let outcome = EvalOutcome::Autocorrect {
-                    replacement: top.replacement.clone(),
-                    kind: top.kind,
-                    score: top.score,
-                    margin,
+                let requires_rare_unlock = matches!(
+                    top.kind,
+                    MatchKind::FuzzyLexicon | MatchKind::SwitchChatter | MatchKind::SmashRescue
+                );
+                let is_unlocked = if requires_rare_unlock {
+                    let top_lower = top
+                        .replacement
+                        .trim_matches(|c: char| !c.is_alphabetic() && c != '\'' && c != '’')
+                        .to_lowercase();
+                    let top_is_tech = self
+                        .lexicon
+                        .lookup_word(&top_lower)
+                        .is_some_and(|m| m.is_tech());
+                    let top_has_context =
+                        top.bigram_boost >= 0.35 || *top_trigram_boost >= 0.35;
+                    top.freq >= RARE_FUZZY_MIN_FREQ
+                        || top_is_tech
+                        || rules.is_recent_word(&top_lower)
+                        || rules.is_personal_word(&top_lower)
+                        || rules.trouble_word_boost(&top_lower) > 0.0
+                        || (top_has_context && margin >= RARE_CTX_MARGIN_T)
+                } else {
+                    true
                 };
-                if !collect_all {
-                    ranked.truncate(5);
+                if is_unlocked {
+                    let outcome = EvalOutcome::Autocorrect {
+                        replacement: top.replacement.clone(),
+                        kind: top.kind,
+                        score: top.score,
+                        margin,
+                    };
+                    if !collect_all {
+                        ranked_entries.truncate(5);
+                    }
+                    let ranked = ranked_entries.into_iter().map(|(c, _)| c).collect();
+                    return (outcome, ranked);
                 }
-                return (outcome, ranked);
+                if !collect_all {
+                    ranked_entries.truncate(5);
+                }
+                let ranked = ranked_entries.into_iter().map(|(c, _)| c).collect();
+                return (
+                    EvalOutcome::Unchanged {
+                        reason: MatchKind::Bypass,
+                        do_not_learn: false,
+                    },
+                    ranked,
+                );
             }
             if top.score >= t_auto && !passes_margin {
                 ambiguous_high_score_tie = true;
             }
         }
 
-        ranked.truncate(5);
+        if !collect_all {
+            ranked_entries.truncate(5);
+        }
+        let ranked = ranked_entries.into_iter().map(|(c, _)| c).collect();
         (
             EvalOutcome::Unchanged {
                 reason: MatchKind::Bypass,
@@ -1345,11 +1831,27 @@ impl LatinScorer {
             if w2.chars().count() < 2 && !is_valid_w2_single(w2) {
                 continue;
             }
-            if !is_func(w1) && !is_func(w2) {
-                continue;
-            }
-            let (Some(m1), Some(m2)) = (self.lexicon.lookup_word(w1), self.lexicon.lookup_word(w2))
-            else {
+            let mut w1_contraction: Option<&str> = None;
+            let m1 = match self.lexicon.lookup_word(w1) {
+                Some(m) => m,
+                None if config.enable_contractions => {
+                    let Some(r) = lang_rules
+                        .replacements
+                        .iter()
+                        .find(|r| r.kind == ReplacementKind::Contraction && r.typed == w1)
+                    else {
+                        continue;
+                    };
+                    w1_contraction = Some(r.fix.as_str());
+                    let w1_lookup = r.fix.to_lowercase();
+                    let Some(m) = self.lexicon.lookup_word(&w1_lookup) else {
+                        continue;
+                    };
+                    m
+                }
+                None => continue,
+            };
+            let Some(m2) = self.lexicon.lookup_word(w2) else {
                 continue;
             };
             if !self.lexicon.is_valid_meta(m1, config.dialect)
@@ -1363,13 +1865,36 @@ impl LatinScorer {
             let f1 = self.lexicon.effective_freq_meta(m1, config.dialect);
             let f2 = self.lexicon.effective_freq_meta(m2, config.dialect);
             let min_f = f1.min(f2);
-            let w1_fmt =
-                if w1 == "i" && config.auto_capitalize_i && lang_rules.capitalize_standalone_i {
-                    "I"
-                } else {
-                    w1
-                };
+            let w1_fmt: std::borrow::Cow<'_, str> = if let Some(fix) = w1_contraction {
+                std::borrow::Cow::Owned(project_case(fix, false))
+            } else if w1 == "i" && config.auto_capitalize_i && lang_rules.capitalize_standalone_i {
+                std::borrow::Cow::Borrowed("I")
+            } else {
+                std::borrow::Cow::Borrowed(w1)
+            };
             let joined = format!("{w1_fmt} {w2}");
+
+            if !is_func(w1) && !is_func(w2) {
+                let allow_non_func = w1.chars().count() >= 3
+                    && w2.chars().count() >= 3
+                    && !m1.is_tech()
+                    && !m2.is_tech()
+                    && if w1_contraction.is_some() {
+                        f1 >= 145 && f2 >= 130 && bg >= 0.65
+                    } else {
+                        f1 >= 145 && f2 >= 145 && bg >= 0.45
+                    };
+                if allow_non_func {
+                    push_candidate(
+                        &joined,
+                        min_f,
+                        0.25 * bg,
+                        MatchKind::MissedSpaceSplit,
+                        Some(0.55),
+                    );
+                }
+                continue;
+            }
 
             if bg >= 0.72 {
                 push_candidate(
@@ -1835,7 +2360,7 @@ fn generate_chatter_collapses(lower: &str) -> Vec<String> {
 
 /// Returns `true` when `cand` is a regular English inflection (`-s`, `-es`, `-ies`, `-d`, `-ed`,
 /// `-ied`, `-ing`, or doubled final consonant + `-ed`/`-ing`) of ASCII base `stem` (`len >= 3`).
-fn is_english_inflection_of(stem: &str, cand: &str) -> bool {
+pub(crate) fn is_english_inflection_of(stem: &str, cand: &str) -> bool {
     if stem.len() < 3 || cand.len() <= stem.len() || !stem.is_ascii() || !cand.is_ascii() {
         return false;
     }
@@ -1871,8 +2396,6 @@ fn is_english_inflection_of(stem: &str, cand: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use fst::MapBuilder;
 
     use super::*;
@@ -1919,17 +2442,10 @@ mod tests {
         let bytes = serialize_skdict_v3(&SkdictV3Payload {
             header: &header,
             words_fst: &wb.into_inner().unwrap(),
-            typos_fst: &[],
-            typo_pool: &[],
-            variant_rewrites: &[],
-            bigrams: &BTreeMap::new(),
-            smash_entries: &[],
             proper_nouns: &sorted_proper,
             shorthand: &sorted_short,
-            slang_set: &[],
             rules: Some(&rules),
-            syllable_dict: &[],
-            source_manifest: &[],
+            ..Default::default()
         });
         PackLexicon::from_owned_bytes(bytes).expect("valid synthetic v3 pack")
     }
@@ -2226,6 +2742,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "bundled-en")]
     #[test]
     fn space_shift_preserves_english_addi_n_and_th_e() {
         let lex = PackLexicon::from_bundled().unwrap();
@@ -2241,5 +2758,57 @@ mod tests {
             .evaluate_space_shift("th", None, "e", None, false, &cfg, &EmptyUserRules)
             .expect("th e should merge to the");
         assert_eq!(shift2.replacement, "the");
+    }
+
+    #[cfg(feature = "bundled-en")]
+    #[test]
+    fn non_function_high_bigram_splits_and_closed_compounds() {
+        let lex = PackLexicon::from_bundled().unwrap();
+        let scorer = LatinScorer::new(lex);
+        let cfg = ScorerConfig::default();
+        let ctx = EvalContext::default();
+
+        for (typed, expected) in [
+            ("rightaway", "right away"),
+            ("dontthink", "don't think"),
+            ("allgood", "all good"),
+        ] {
+            match scorer.evaluate(typed, &ctx, &cfg, &EmptyUserRules) {
+                EvalOutcome::Autocorrect {
+                    replacement,
+                    kind: MatchKind::MissedSpaceSplit,
+                    ..
+                } => assert_eq!(replacement, expected),
+                other => panic!("expected MissedSpaceSplit({expected:?}) for {typed:?}, got {other:?}"),
+            }
+        }
+
+        for closed in [
+            "something",
+            "everyone",
+            "keyboard",
+            "someone",
+            "afternoon",
+            "inside",
+        ] {
+            assert!(
+                matches!(
+                    scorer.evaluate(closed, &ctx, &cfg, &EmptyUserRules),
+                    EvalOutcome::Unchanged {
+                        reason: MatchKind::ValidWord,
+                        ..
+                    }
+                ),
+                "closed compound {closed:?} must stay unchanged"
+            );
+        }
+
+        for oov_compound in ["fastfood", "smartkey", "notebook", "github", "website"] {
+            let out = scorer.evaluate(oov_compound, &ctx, &cfg, &EmptyUserRules);
+            assert!(
+                matches!(out, EvalOutcome::Unchanged { .. }),
+                "OOV/tech compound {oov_compound:?} must stay Unchanged, got {out:?}"
+            );
+        }
     }
 }

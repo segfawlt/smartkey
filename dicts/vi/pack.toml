@@ -21,6 +21,17 @@ license = "GPL-3.0-or-later"
 variants = ["vi"]
 capture_bigrams = false
 
+[sources.leipzig_vi]
+format = "leipzig_vi_sentences"
+url = "https://downloads.wortschatz-leipzig.de/corpora/vie_wikipedia_2021_100K.tar.gz"
+cache_file = "vi/vie_wikipedia_2021_100K-sentences.txt"
+decompress = "tar_gz:-sentences.txt"
+sha256 = "c213f8b3c01da3adc195ca2616bb581384f0222147255daa71aa2aaf6bb7201f"
+license = "CC-BY-4.0"
+variants = ["vi"]
+capture_bigrams = false
+optional = true
+
 [overlays]
 shorthand = ["shorthand.tsv"]
 slang = ["slang.txt"]
@@ -30,6 +41,7 @@ rules = []
 
 [build]
 bigram_top_n = 90000
+vi_bigram_top_n = 88000
 smash_min_freq = 105
 proper_noun_freq = 160
 tech_freq = 172

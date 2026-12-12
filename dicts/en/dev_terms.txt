@@ -6,6 +6,7 @@ amd
 anime
 api
 apis
+apk
 app
 apps
 appimage
@@ -174,6 +175,7 @@ gcc
 gdb
 gdk
 gentoo
+gguf
 ghc
 ghostty
 gif
@@ -329,6 +331,7 @@ logger
 logs
 lookup
 lookups
+lora
 lotus
 lsp
 lto
@@ -496,6 +499,7 @@ qmk
 qt
 quorum
 qwerty
+rag
 raid
 ram
 rbac
@@ -522,6 +526,7 @@ repos
 repr
 req
 reqs
+reranker
 res
 reset
 resp
@@ -629,6 +634,7 @@ subcommands
 submodule
 submodules
 subnet
+subword
 sudo
 surrounding
 svg

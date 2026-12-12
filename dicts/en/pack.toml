@@ -66,6 +66,17 @@ license = "MIT"
 variants = ["en_US", "en_GB"]
 capture_bigrams = false
 
+[sources.leipzig_en_trigrams]
+format = "leipzig_en_sentences_trigrams"
+url = "https://downloads.wortschatz-leipzig.de/corpora/eng_news_2020_100K.tar.gz"
+cache_file = "en/eng_news_2020_100K-sentences.txt"
+decompress = "tar_gz:-sentences.txt"
+sha256 = "366f4f2145d33a321a35e65a3e2126566f39362702a8b4bcb1bd3a312857e288"
+license = "CC-BY-4.0"
+variants = ["en_US", "en_GB"]
+capture_bigrams = false
+optional = true
+
 [overlays]
 shorthand = ["shorthand.tsv"]
 slang = ["slang.txt"]
@@ -75,6 +86,7 @@ rules = ["rules.toml"]
 
 [build]
 bigram_top_n = 90000
+trigram_top_n = 95000
 smash_min_freq = 105
 proper_noun_freq = 160
 tech_freq = 172

@@ -114,9 +114,13 @@ fn ffi_null_and_keystroke_roundtrip_safe() {
         let restored = CStr::from_ptr(act.insert_utf8).to_str().unwrap();
         assert_eq!(restored, "chagnes");
 
-        // Mobile hooks + pair block query
+        // Mobile hooks + pair block query (R2.7):
+        // - Ambiguous common competitor (`fomr -> from -> form`) applies cooldown without pair-blocking.
+        // - Clearly-worse guess (`fomr -> foam -> form`) blocks in-session at 1x and permanently at 2x.
+        // - 1x undo-keep (`hok -> hot -> hok`) blocks `(hok, hot)` immediately.
         let fomr = CString::new("fomr").unwrap();
         let from = CString::new("from").unwrap();
+        let foam = CString::new("foam").unwrap();
         let form = CString::new("form").unwrap();
         assert!(!smartkey_engine_is_pair_blocked(
             eng,
@@ -125,11 +129,33 @@ fn ffi_null_and_keystroke_roundtrip_safe() {
         ));
         smartkey_mobile_on_auto_commit(sess, fomr.as_ptr(), from.as_ptr());
         smartkey_mobile_on_manual_fix(sess, eng, fomr.as_ptr(), form.as_ptr());
-        assert!(smartkey_engine_is_pair_blocked(
+        assert!(!smartkey_engine_is_pair_blocked(
             eng,
             fomr.as_ptr(),
             from.as_ptr()
         ));
+
+        assert!(!smartkey_engine_is_pair_blocked(
+            eng,
+            fomr.as_ptr(),
+            foam.as_ptr()
+        ));
+        for _ in 0..2 {
+            smartkey_mobile_on_auto_commit(sess, fomr.as_ptr(), foam.as_ptr());
+            smartkey_mobile_on_manual_fix(sess, eng, fomr.as_ptr(), form.as_ptr());
+            assert!(smartkey_engine_is_pair_blocked(
+                eng,
+                fomr.as_ptr(),
+                foam.as_ptr()
+            ));
+        }
+
+        let hok = CString::new("hok").unwrap();
+        let hot = CString::new("hot").unwrap();
+        assert!(!smartkey_engine_is_pair_blocked(eng, hok.as_ptr(), hot.as_ptr()));
+        smartkey_mobile_on_auto_commit(sess, hok.as_ptr(), hot.as_ptr());
+        smartkey_mobile_on_undo_keep(sess, eng, hok.as_ptr(), hot.as_ptr());
+        assert!(smartkey_engine_is_pair_blocked(eng, hok.as_ptr(), hot.as_ptr()));
 
         smartkey_session_free(sess);
         smartkey_engine_free(eng);

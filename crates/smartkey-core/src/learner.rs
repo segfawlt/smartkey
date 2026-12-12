@@ -2,9 +2,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::casing::is_expressive_stretch;
 use crate::event_log::current_epoch_ms;
-use crate::keyboard::damerau_levenshtein_chars;
+use crate::keyboard::{damerau_levenshtein_chars, weighted_keyboard_cost};
 use crate::lexicon::PackLexicon;
-use crate::scorer::{allows_personal_proper_case, is_staged_rejection_pair_for, UserRuleView};
+use crate::scorer::{
+    allows_personal_proper_case, is_staged_rejection_pair_for, UserRuleView, RARE_FUZZY_MIN_FREQ,
+};
 use crate::store::{LearnerState, RuleStore, UndoResolution};
 use crate::types::{LangId, LearningMode, SpaceHabitKind};
 
@@ -141,6 +143,47 @@ pub fn strip_affixes<'a, 'b>(orig: &'a [char], fixed: &'b [char]) -> (&'a [char]
     (&orig[pre..orig.len() - suf], &fixed[pre..fixed.len() - suf])
 }
 
+/// Extracts bounded ASCII edit spans (`<= 4` chars per side, not both empty) for the
+/// multinomial motor-bias matrix.
+pub(crate) fn extract_motor_edit_span<'a>(
+    orig_lower: &'a str,
+    fixed_lower: &'a str,
+) -> Option<(&'a str, &'a str)> {
+    if orig_lower == fixed_lower || !orig_lower.is_ascii() || !fixed_lower.is_ascii() {
+        return None;
+    }
+    let ob = orig_lower.as_bytes();
+    let fb = fixed_lower.as_bytes();
+    let min_len = ob.len().min(fb.len());
+    let mut pre = 0usize;
+    while pre < min_len && ob[pre] == fb[pre] {
+        pre += 1;
+    }
+    let mut suf = 0usize;
+    while suf < (ob.len() - pre).min(fb.len() - pre)
+        && ob[ob.len() - 1 - suf] == fb[fb.len() - 1 - suf]
+    {
+        suf += 1;
+    }
+    let orig_span = &orig_lower[pre..ob.len() - suf];
+    let fixed_span = &fixed_lower[pre..fb.len() - suf];
+    if (orig_span.is_empty() && fixed_span.is_empty())
+        || orig_span.len() > 4
+        || fixed_span.len() > 4
+    {
+        return None;
+    }
+    Some((orig_span, fixed_span))
+}
+
+fn is_grammar_suffix_edit(a: &str, b: &str) -> bool {
+    let check = |short: &str, long: &str| {
+        long.strip_prefix(short)
+            .is_some_and(|suf| matches!(suf, "s" | "d" | "r" | "ly"))
+    };
+    check(a, b) || check(b, a)
+}
+
 fn is_prose_word_token(s: &str) -> bool {
     !s.is_empty()
         && s.chars().any(|c| c.is_alphabetic())
@@ -166,14 +209,26 @@ fn reject_pair_permanently(
     typed_lower: &str,
     rejected_lower: &str,
 ) -> bool {
+    reject_pair_permanently_with_min(store, lexicon, lang, typed_lower, rejected_lower, 1)
+}
+
+fn reject_pair_permanently_with_min(
+    store: &mut RuleStore,
+    lexicon: Option<&PackLexicon>,
+    lang: &LangId,
+    typed_lower: &str,
+    rejected_lower: &str,
+    min_required: u32,
+) -> bool {
     let is_curated =
         is_staged_rejection_pair_for(lexicon, lang.as_str(), typed_lower, rejected_lower);
     let cfg = store.learning_config().clone();
-    let required = if is_curated {
-        cfg.block_threshold.max(2)
+    let base_min = if is_curated {
+        min_required.max(2)
     } else {
-        cfg.block_threshold.max(1)
+        min_required.max(1)
     };
+    let required = cfg.block_threshold.max(base_min);
     if required > 1 {
         let key = format!("{}:{}->{}", lang.as_str(), typed_lower, rejected_lower);
         store.sync_state_before_write();
@@ -187,7 +242,7 @@ fn reject_pair_permanently(
         let state = store.state_mut();
         // Evidence decay: the application that triggered this rejection is not an acceptance,
         // so subtract it. A cleared `applied_counts` (now < snapshot) keeps the evidence.
-        if is_curated {
+        if is_curated || required > 1 {
             if let Some(&snapshot) = state.staged_contraction_reject_applied_at.get(&key) {
                 let accepted = applied_now.saturating_sub(snapshot).saturating_sub(1);
                 if accepted >= CONTRACTION_REJECT_STALE_AFTER_ACCEPTS {
@@ -305,12 +360,17 @@ pub fn record_undo_keep_verbatim(
         let is_curated_pair =
             is_staged_rejection_pair_for(lexicon, lang.as_str(), &typed_lower, &rejected_lower);
         if !reject_pair_permanently(store, lexicon, lang, &typed_lower, &rejected_lower) {
+            let penalized = store.penalize_motor_edit(&typed_lower, &rejected_lower);
+            if penalized {
+                let _ = store.flush_state();
+            }
             // `1x` rejection of a curated contraction/proper-noun pair: session shield only, nothing permanent.
             // Must return BEFORE touching `staged_undo_keep`: `RuleStore::is_undo_shielded` treats any
             // persisted `staged_undo_keep` key for the word as a cross-session shield, which would
             // silence the curated rule on the very next session and defeat the `2x` requirement.
             return LearnEvent::ShieldedWordSession { word: typed_lower };
         }
+        store.penalize_motor_edit(&typed_lower, &rejected_lower);
         if is_curated_pair {
             let _ = store.flush_state();
             return LearnEvent::BlockedPairPermanent {
@@ -362,6 +422,62 @@ pub fn record_undo_keep_verbatim(
             LearnEvent::ShieldedWordSession { word: typed_lower }
         }
     })
+}
+
+fn is_ambiguous_competitor(
+    store: &RuleStore,
+    lexicon: Option<&PackLexicon>,
+    lang: &LangId,
+    raw_lower: &str,
+    rej_lower: &str,
+    fin_lower: &str,
+    case_only: bool,
+) -> bool {
+    if case_only || fin_lower.is_empty() {
+        return false;
+    }
+    if is_staged_rejection_pair_for(lexicon, lang.as_str(), raw_lower, rej_lower) {
+        return false;
+    }
+    if !fin_lower.is_ascii() && raw_lower.is_ascii() && rej_lower.is_ascii() {
+        return false;
+    }
+    let Some(lex) = lexicon else {
+        return false;
+    };
+    if !is_lexicon_known_word(lex, rej_lower) || !is_lexicon_known_word(lex, fin_lower) {
+        return false;
+    }
+    let (Some(rej_meta), Some(fin_meta)) = (lex.lookup_word(rej_lower), lex.lookup_word(fin_lower))
+    else {
+        return false;
+    };
+    let dialect = store.scorer_config().dialect;
+    let rej_freq = lex.effective_freq_meta(rej_meta, dialect);
+    let fin_freq = lex.effective_freq_meta(fin_meta, dialect);
+    if rej_freq < RARE_FUZZY_MIN_FREQ {
+        return false;
+    }
+    rej_freq >= fin_freq
+        || weighted_keyboard_cost(raw_lower, rej_lower)
+            <= weighted_keyboard_cost(raw_lower, fin_lower) + 0.15
+}
+
+fn is_unswitched_vi_telex_oov(store: &RuleStore, lower: &str) -> bool {
+    let undo_prefix = format!("en:{lower}->");
+    let has_prior_undo = store
+        .state()
+        .staged_undo_keep
+        .iter()
+        .any(|(k, &v)| v >= 1 && k.starts_with(&undo_prefix));
+    if has_prior_undo {
+        return false;
+    }
+    let opts = store.lotus_options();
+    let sim = crate::vi_telex::simulate_lotus_word_with_options(lower, opts);
+    sim.is_composed_vietnamese
+        || sim.needs_uinput_restore_on_break
+        || crate::vi_telex::rescue_telex_typo_with_options(lower, opts).is_some()
 }
 
 /// Row 1 & Row 3: Resolves an `EditingRestored` word after an autocorrect undo (`1x BackSpace`).
@@ -429,11 +545,57 @@ pub fn resolve_restored_edit(
                 final_word: final_committed.to_string(),
             },
         );
+        let stat_fix_key = RuleStore::stat_key_fix(lang.as_str(), &raw_lower);
+        let fix_rule_is_machine_learned = store
+            .view_for(lang.as_str())
+            .lookup_correction(&raw_lower)
+            .is_some_and(|t| t.to_lowercase() == rej_lower)
+            && store
+                .state()
+                .rule_stats
+                .get(&stat_fix_key)
+                .is_some_and(|s| s.origin.is_machine_learned());
+        let ctx_rule_is_machine_learned = prev_word
+            .map(|p| {
+                p.trim_matches(|c: char| !c.is_alphabetic() && c != '\'' && c != '’')
+                    .to_lowercase()
+            })
+            .filter(|p| !p.is_empty())
+            .is_some_and(|prev_lower| {
+                let stat_ctx_key = RuleStore::stat_key_ctx(&prev_lower, &raw_lower);
+                store
+                    .view_for(lang.as_str())
+                    .lookup_context_rule(&prev_lower, &raw_lower)
+                    .is_some_and(|t| t.to_lowercase() == rej_lower)
+                    && store
+                        .state()
+                        .rule_stats
+                        .get(&stat_ctx_key)
+                        .is_some_and(|s| s.origin.is_machine_learned())
+            });
+        let from_machine_learned_rule = fix_rule_is_machine_learned || ctx_rule_is_machine_learned;
+        let ambiguous_competitor = !from_machine_learned_rule
+            && is_ambiguous_competitor(
+                store,
+                lexicon,
+                lang,
+                &raw_lower,
+                &rej_lower,
+                &fin_lower,
+                case_only,
+            );
+
         let learn_cfg = store.learning_config().clone();
         if !learn_cfg.allows_fix_learning() {
-            if !fin_lower.is_empty() {
+            if ambiguous_competitor {
+                store.record_pair_cooldown(&raw_lower, &rej_lower);
+            } else if !fin_lower.is_empty() {
                 store.add_session_pair_block(&raw_lower, &rej_lower);
             }
+            return vec![LearnEvent::None];
+        }
+        if ambiguous_competitor {
+            store.record_pair_cooldown(&raw_lower, &rej_lower);
             return vec![LearnEvent::None];
         }
         let edit_ev = record_manual_edit(store, lexicon, lang, prev_word, raw_typed, final_committed);
@@ -449,10 +611,14 @@ pub fn resolve_restored_edit(
             return vec![edit_ev];
         }
         store.sync_state_before_write();
-        // Curated contraction pairs stage their rejection (`2x` -> permanent); other pairs keep the
-        // immediate `1x` block. Editing to a 3rd word (`"dont" -> "don't" -> BS -> "donut "`) is weak
-        // evidence against the contraction — it may simply have been a different intended word.
-        let pair_blocked = reject_pair_permanently(store, lexicon, lang, &raw_lower, &rej_lower);
+        store.penalize_motor_edit(&raw_lower, &rej_lower);
+        let pair_blocked = if from_machine_learned_rule {
+            store.add_permanent_block(&raw_lower, &rej_lower);
+            true
+        } else {
+            store.add_session_pair_block(&raw_lower, &rej_lower);
+            reject_pair_permanently_with_min(store, lexicon, lang, &raw_lower, &rej_lower, 2)
+        };
         let rej_in_lexicon = lexicon.is_some_and(|l| is_lexicon_known_word(l, &rej_lower));
         if !rej_in_lexicon && store.is_explicit_personal_word(lang, &rej_lower) {
             let demote_key = format!("demote:{}:{}", lang.as_str(), rej_lower);
@@ -958,6 +1124,10 @@ fn record_manual_edit_inner(
                 || is_key_bounce_extension
                 || is_stretch
                 || lex.lookup_known_typos(&fixed_lower).is_some()
+                || (effective_lang.as_str() == "en"
+                    && fixed_lower.len() >= 4
+                    && fixed_lower.is_ascii()
+                    && is_unswitched_vi_telex_oov(store, &fixed_lower))
             {
                 store.record_skipped_if_logging(
                     effective_lang.as_str(),
@@ -993,6 +1163,14 @@ fn record_manual_edit_inner(
             .trouble_words
             .entry(fixed_lower.clone())
             .or_insert(0) += 1;
+
+        if learn_cfg.allows_fix_learning()
+            && !crate::scorer::is_english_inflection_of(&orig_lower, &fixed_lower)
+            && !crate::scorer::is_english_inflection_of(&fixed_lower, &orig_lower)
+            && !is_grammar_suffix_edit(&orig_lower, &fixed_lower)
+        {
+            store.record_motor_edit(&orig_lower, &fixed_lower);
+        }
 
         // Preserve target casing only when explicitly non-ASCII (`"Đắk"`), mixed-case
         // (`"PyTorch"`, `"FastAPI"`), novel OOV (`"Hyprland"`), lexicon tech (`FLAG_TECH`),

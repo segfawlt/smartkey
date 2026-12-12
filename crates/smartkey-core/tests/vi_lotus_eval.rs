@@ -590,15 +590,15 @@ fn test_vi_lotus_english_corrections_isolated_while_vi_corrections_and_snippets_
 fn test_vi_lotus_omitted_mark_and_dropped_ng_with_undo_and_corpus_shield() {
     let (mut engine, mut session) = make_vi_engine_and_session();
 
-    // 1. Omitted `ie`/`ye` circumflex + unique 1-mark + dropped `-n` before `-g` end-to-end
-    //    across filtered restore breaks (`tienf`, `vietj`, `buocs`), `ddFreeStyle` (`dduocj`),
-    //    and plain-ASCII breaks (`nhuwg`, `nhuwxg`, `hoafg`), while ambiguous `nuocs` stays untouched:
+    // 1. Omitted `ie`/`ye` circumflex + unique 1-mark + dropped `-n` before `-g` + weighted rescue
+    //    end-to-end across filtered restore breaks (`tienf`, `vietj`, `buocs`), `ddFreeStyle`
+    //    (`dduocj`), and plain-ASCII breaks (`nhuwg`, `nhuwxg`, `hoafg`, `nuocs` -> `nước`):
     let (buf, _) = type_sequence(
         &mut session,
         &mut engine,
         "tienf vietj dduocj buocs nhuwg nhuwxg hoafg nuocs ",
     );
-    assert_eq!(buf, "tiền việt được bước nhưng những hoàng nuocs ");
+    assert_eq!(buf, "tiền việt được bước nhưng những hoàng nước ");
 
     // 2. Stepwise `2x BackSpace` undo + `Space` on `nhuwg -> nhưng` reverts and blocks pair:
     let _ = session.reset(&mut engine);
@@ -974,4 +974,373 @@ fn test_vi_lotus_backspace_on_multikey_telex_pops_to_screen_boundary() {
     }
     let (after_dc, _) = type_sequence(&mut session, &mut engine, "dc ");
     assert_eq!(after_dc, "được ");
+}
+
+#[test]
+fn test_m3_weighted_vi_rescue_tone_style_invariance_and_packless_fallback() {
+    use smartkey_core::vi_telex::{rescue_telex_typo_ranked_with_dict, LotusOptions};
+
+    let (engine, _session) = make_vi_engine_and_session();
+    let vi_pack = engine.lexicon_for("vi");
+    assert!(
+        vi_pack.is_some_and(|p| !p.syllable_freqs().is_empty()),
+        "bundled vi_lexicon.skdict must include TAG_SYLLABLE_FREQS"
+    );
+    let dict = vi_pack.unwrap().syllable_dict().to_vec();
+
+    // 1. With bundled `vi_lexicon.skdict` (TAG_SYLLABLE_FREQS + TAG_SYLLABLE_BIGRAMS),
+    //    weighted rescue resolves ambiguous mark pairs consistently under both tone styles:
+    for modern_style in [false, true] {
+        let opts = LotusOptions {
+            modern_style,
+            ..LotusOptions::default()
+        };
+        for (raw, expected) in [
+            ("nguoif", "người"),
+            ("cuaj", "của"),
+            ("nuocs", "nước"),
+            ("ddwojt", "đợt"),
+        ] {
+            let rescued = rescue_telex_typo_ranked_with_dict(raw, opts, &dict, vi_pack, None)
+                .unwrap_or_else(|| {
+                    panic!("expected {raw:?} (modern_style={modern_style}) to rescue to {expected:?}")
+                });
+            assert_eq!(
+                rescued.replacement.as_str(),
+                expected,
+                "modern_style={modern_style} mismatch for {raw:?}"
+            );
+        }
+
+        // Canonicalization ensures end-to-end weighted rescue works under both tone styles:
+        let (mut run_engine, mut run_session) = make_vi_engine_and_session();
+        run_engine.store_mut().set_lotus_options(opts);
+        let (buf, _) = type_sequence(&mut run_session, &mut run_engine, "nguoif cuaj nuocs ddwojt ");
+        assert_eq!(
+            buf,
+            "người của nước đợt ",
+            "end-to-end weighted rescue failed for modern_style={modern_style}"
+        );
+    }
+
+    // 2. Packless fallback (`vi_pack = None`) preserves legacy unambiguous Strategy 6 semantics
+    //    so multi-mark ambiguous `nuocs` returns `None`:
+    let default_opts = LotusOptions::default();
+    assert!(
+        rescue_telex_typo_ranked_with_dict("nuocs", default_opts, &dict, None, None).is_none(),
+        "packless Strategy 6 must remain unweighted/unambiguous for nuocs"
+    );
+}
+
+#[test]
+fn test_m3_vi_clause_momentum_protects_english_and_suppresses_marginal_passthrough() {
+    let (mut engine, mut session) = make_vi_engine_and_session();
+
+    // 1. Positive EN momentum (`>= 1.5`) bridges across neutral numeric token `2`:
+    let (en_buf, _) = type_sequence(&mut session, &mut engine, "the quick brown 2 of ");
+    assert_eq!(
+        en_buf, "the quick brown 2 of ",
+        "EN clause momentum >= 1.5 must preserve `of` across neutral intervening token"
+    );
+    assert!(session.clause_log_odds() >= 1.5);
+
+    // 2. Sentence end clears momentum:
+    let _ = type_sequence(&mut session, &mut engine, "done. ");
+    assert_eq!(session.clause_log_odds(), 0.0);
+
+    // 3. Strong VI clause (`<= -2.0`) suppresses marginal EN passthrough after single borrowed EN noun:
+    let (vi_buf, _) = type_sequence(&mut session, &mut engine, "tôi đang dùng server ");
+    assert_eq!(vi_buf, "tôi đang dùng server ");
+    assert!(
+        session.clause_log_odds() <= -2.0,
+        "expected VI clause momentum <= -2.0, got {}",
+        session.clause_log_odds()
+    );
+    let ctx = EvalContext {
+        prev_word: Some("server"),
+        ..EvalContext::default()
+    };
+    assert!(
+        !engine.should_passthrough_telex_with_momentum("her", &ctx, "hẻ", session.clause_log_odds()),
+        "strong VI clause momentum must suppress marginal EN passthrough for `her` (`hẻ`)"
+    );
+}
+
+#[test]
+fn test_m3_context_ring_buffer_limits_clears_and_whitespace_jump_reconcile() {
+    use smartkey_core::AppProfile;
+
+    fn type_direct(session: &mut SmartKeySession, engine: &mut SmartKeyEngine, text: &str) -> String {
+        let mut buf = String::new();
+        let mut now_ms = 1_000u64;
+        for ch in text.chars() {
+            now_ms += 30;
+            let key = KeyInput::Char(ch);
+            let out = session.process_key(engine, key, now_ms);
+            apply_key_to_buffer(&mut buf, key, &out.action);
+        }
+        buf
+    }
+
+    let mut engine = SmartKeyEngine::new_bundled(RuleStore::in_memory(Preset::Balanced)).unwrap();
+    let mut session = SmartKeySession::new();
+    session.set_lang(LangId::en());
+
+    // 1. 10-word cap + clause/sentence clears:
+    let words = [
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+        "twelve",
+    ];
+    for w in words {
+        let seq = format!("{w} ");
+        let _ = type_direct(&mut session, &mut engine, &seq);
+    }
+    assert_eq!(session.context_ring().len(), 10);
+    assert_eq!(session.context_ring().prev_pair(), (Some("eleven"), Some("twelve")));
+
+    // Non-sentence clause punctuation (`,`) clears ring to avoid cross-clause trigrams:
+    let _ = type_direct(&mut session, &mut engine, "alpha, ");
+    assert!(session.context_ring().is_empty());
+    assert_eq!(session.context_ring().prev_pair(), (None, None));
+
+    // 2. BackSpace into AfterWord pops last word cleanly:
+    let _ = type_direct(&mut session, &mut engine, "in the ");
+    assert_eq!(session.context_ring().prev_pair(), (Some("in"), Some("the")));
+    let _ = session.process_key(&mut engine, KeyInput::BackSpace, 5_000);
+    assert_eq!(session.context_ring().prev_pair(), (None, Some("in")));
+
+    // 3. Bypass clears ring and ignores input:
+    session.set_profile(AppProfile::Bypass);
+    assert!(session.context_ring().is_empty());
+    session.set_profile(AppProfile::Prose);
+
+    // 4. Cursor jump reconciliation strips incomplete trailing mid-word token (`"qui"`):
+    let _ = type_direct(&mut session, &mut engine, "hello ");
+    session.reconcile_surrounding(&mut engine, "Hello, world. the brown qui", 27, 6_000);
+    assert_eq!(session.context_ring().prev_pair(), (Some("the"), Some("brown")));
+
+    // Cursor jump after clause punctuation clears ring:
+    let _ = type_direct(&mut session, &mut engine, "next ");
+    session.reconcile_surrounding(&mut engine, "Hello, ", 7, 7_000);
+    assert!(session.context_ring().is_empty());
+}
+
+#[test]
+fn test_m3_motor_matrix_inflection_filter_cap_and_undo_penalty() {
+    use smartkey_core::learner::{record_manual_edit, resolve_restored_edit};
+
+    let engine = SmartKeyEngine::new_bundled(RuleStore::in_memory(Preset::Balanced)).unwrap();
+    let lex = engine.lexicon();
+    let mut store = RuleStore::in_memory(Preset::Balanced);
+
+    // 1. Grammar suffix (`-s`, `-d`, `-r`, `-ly`) and English inflections must NOT write to motor_matrix:
+    let _ = record_manual_edit(&mut store, lex, &LangId::en(), None, "cats", "cat");
+    let _ = record_manual_edit(&mut store, lex, &LangId::en(), None, "walked", "walk");
+    let _ = record_manual_edit(&mut store, lex, &LangId::en(), None, "quietly", "quiet");
+    let _ = record_manual_edit(&mut store, lex, &LangId::en(), None, "foox", "fooxs");
+    assert!(
+        store.state().motor_matrix.is_empty(),
+        "grammar suffix / inflection edits must not pollute motor_matrix: {:?}",
+        store.state().motor_matrix
+    );
+
+    // 2. OOV non-inflection manual edit (`teh -> the`) populates `motor_matrix` and boosts runtime score:
+    let _ = record_manual_edit(&mut store, lex, &LangId::en(), None, "teh", "the");
+    assert!(store.state().motor_total_n >= 1.0);
+    let count_before_undo = *store
+        .state()
+        .motor_matrix
+        .get("eh->he")
+        .expect("expected eh->he motor_matrix entry");
+    let boost_before_undo = store.motor_edit_boost("teh", "the");
+    assert!(
+        boost_before_undo > 0.0,
+        "expected positive motor_edit_boost for learned span, got {boost_before_undo}"
+    );
+
+    // 3. BackSpace undo (`KeptVerbatim`) penalizes the matching edit span:
+    let _ = resolve_restored_edit(
+        &mut store,
+        lex,
+        &LangId::en(),
+        None,
+        "teh",
+        "the",
+        "teh",
+    );
+    let count_after_undo = *store.state().motor_matrix.get("eh->he").unwrap();
+    let boost_after_undo = store.motor_edit_boost("teh", "the");
+    assert!(
+        count_after_undo < count_before_undo && boost_after_undo < boost_before_undo,
+        "undo must penalize motor_matrix entry (count: {count_before_undo} -> {count_after_undo}, boost: {boost_before_undo} -> {boost_after_undo})"
+    );
+
+    // 4. Entry count is strictly bounded to <= 256:
+    let mut cap_store = RuleStore::in_memory(Preset::Balanced);
+    for i in 0..320usize {
+        let c1 = (b'a' + (i % 26) as u8) as char;
+        let c2 = (b'a' + ((i / 26) % 26) as u8) as char;
+        let orig = format!("x{c1}{c2}");
+        let fixed = format!("y{c1}{c2}");
+        cap_store.record_motor_edit(&orig, &fixed);
+    }
+    assert!(
+        cap_store.state().motor_matrix.len() <= 256,
+        "motor_matrix exceeded 256-entry cap: {}",
+        cap_store.state().motor_matrix.len()
+    );
+}
+
+#[test]
+fn test_phase0_ddwwa_cross_language_oov_and_vi_personal_dict_isolation() {
+    use smartkey_core::learner::record_manual_edit;
+
+    // 1. In `en` mode, `ddwwa` x3 untouched AND `ddwwqa -> ddwwa` manual edit (2x) never stage
+    //    or graduate `ddwwa` into `en` `personal_dict`.
+    let mut engine = SmartKeyEngine::new_bundled(RuleStore::in_memory(Preset::Balanced)).unwrap();
+    let mut session = SmartKeySession::new();
+    session.set_lang(LangId::en());
+    let mut buf = String::new();
+    for _ in 0..4 {
+        for ch in "ddwwa ".chars() {
+            let out = session.process_key(&mut engine, KeyInput::Char(ch), 1_000);
+            apply_key_to_buffer(&mut buf, KeyInput::Char(ch), &out.action);
+        }
+    }
+    let _ = session.reset(&mut engine);
+    assert!(
+        !engine.store().is_personal_word("ddwwa"),
+        "unswitched Telex `ddwwa` must not graduate to en personal_dict"
+    );
+    assert!(
+        !engine
+            .store()
+            .state()
+            .untouched_unknowns
+            .contains_key("en:ddwwa"),
+        "unswitched Telex `ddwwa` must not stage in en untouched_unknowns"
+    );
+
+    // Manual edit `ddwwqa -> ddwwa` in `en` mode:
+    let vi_dict = engine
+        .lexicon_for("vi")
+        .map(|p| p.syllable_dict())
+        .unwrap_or(&[]);
+    let en_lex = engine.lexicon();
+    let mut tmp_store = RuleStore::in_memory(Preset::Balanced);
+    for _ in 0..2 {
+        let _ = record_manual_edit(
+            &mut tmp_store,
+            en_lex,
+            &LangId::en(),
+            None,
+            "ddwwqa",
+            "ddwwa",
+        );
+    }
+    assert!(
+        !tmp_store.is_personal_word("ddwwa"),
+        "manual edit ddwwqa -> ddwwa in en mode must not promote ddwwa when vi rescue/telex matches (dict_len={})",
+        vi_dict.len()
+    );
+
+    // End-to-end `ddwwqa <CBS>ddwwa ` 2x in `en` mode:
+    buf.clear();
+    for _ in 0..2 {
+        for ch in "ddwwqa ".chars() {
+            let out = session.process_key(&mut engine, KeyInput::Char(ch), 2_000);
+            apply_key_to_buffer(&mut buf, KeyInput::Char(ch), &out.action);
+        }
+        let cbs = session.process_key(&mut engine, KeyInput::CtrlBackSpace, 2_050);
+        apply_key_to_buffer(&mut buf, KeyInput::CtrlBackSpace, &cbs.action);
+        for ch in "ddwwa ".chars() {
+            let out = session.process_key(&mut engine, KeyInput::Char(ch), 2_100);
+            apply_key_to_buffer(&mut buf, KeyInput::Char(ch), &out.action);
+        }
+    }
+    let _ = session.reset(&mut engine);
+    assert!(
+        !engine.store().is_personal_word("ddwwa"),
+        "end-to-end ddwwqa -> ddwwa in en mode must not graduate ddwwa to en personal_dict"
+    );
+
+    // 2. Global `en` `personal_dict` entry `"ddwwa"` must NOT trigger raw-ASCII restoration in `vi` mode,
+    //    whereas `[lang.vi].personal_dict` entry `"ddwwa"` MUST restore `"ddwwa "`.
+    let (mut vi_engine, mut vi_session) = make_vi_engine_and_session();
+    vi_engine
+        .store_mut()
+        .add_personal_word(&LangId::en(), "ddwwa");
+    let (en_pd_vi_buf, _) = type_sequence(&mut vi_session, &mut vi_engine, "ddwwa ");
+    assert_ne!(
+        en_pd_vi_buf, "ddwwa ",
+        "global en personal_dict must not trigger raw-ASCII restoration for `ddwwa` in vi mode"
+    );
+
+    let _ = vi_session.reset(&mut vi_engine);
+    vi_engine
+        .store_mut()
+        .add_personal_word(&LangId::vi(), "ddwwa");
+    let (vi_pd_vi_buf, _) = type_sequence(&mut vi_session, &mut vi_engine, "ddwwa ");
+    assert_eq!(
+        vi_pd_vi_buf, "ddwwa ",
+        "[lang.vi].personal_dict must be honored for raw-ASCII restoration in vi mode"
+    );
+}
+
+#[test]
+fn test_m3_weighted_vi_rescue_prev_bigram_shifts_ambiguous_winner() {
+    use std::collections::BTreeMap;
+    use smartkey_core::lexicon::{
+        serialize_skdict_v3, PackHeader, PackLexicon, PackTier, SkdictV3Payload,
+    };
+    use smartkey_core::vi_telex::{rescue_telex_typo_ranked_with_dict, LotusOptions};
+
+    let mut syls = vec![
+        "của".to_string(),
+        "cạu".to_string(),
+        "nói".to_string(),
+    ];
+    syls.sort();
+    let idx_cua = syls.binary_search(&"của".to_string()).unwrap();
+    let idx_cau = syls.binary_search(&"cạu".to_string()).unwrap();
+    let idx_noi = syls.binary_search(&"nói".to_string()).unwrap();
+
+    let mut freqs = vec![0u8; syls.len()];
+    freqs[idx_cua] = 180;
+    freqs[idx_cau] = 90;
+    freqs[idx_noi] = 150;
+
+    let mut bigrams = BTreeMap::new();
+    bigrams.insert(((idx_noi as u32) << 16) | (idx_cau as u32), 240u8);
+
+    let hdr = PackHeader {
+        lang: "vi".to_string(),
+        pack_version: [0, 4, 2],
+        tier: PackTier::ImeBridge,
+        variants: vec!["vi".to_string()],
+        freq_slots: vec![0x01],
+        default_variant_idx: 0,
+        feature_flags: 0,
+    };
+    let bytes = serialize_skdict_v3(&SkdictV3Payload {
+        header: &hdr,
+        syllable_dict: &syls,
+        syllable_freqs: &freqs,
+        syllable_bigrams: &bigrams,
+        ..Default::default()
+    });
+    let vi_pack = PackLexicon::from_owned_bytes(bytes).unwrap();
+    let dict = vi_pack.syllable_dict();
+    let opts = LotusOptions::default();
+
+    // Without context, higher unigram frequency chooses `của`:
+    let no_ctx = rescue_telex_typo_ranked_with_dict("cuaj", opts, dict, Some(&vi_pack), None)
+        .expect("cuaj unigram rescue");
+    assert_eq!(no_ctx.replacement, "của");
+
+    // With strong `prev_vi` bigram (`nói` -> `cạu`), bigram weighting flips winner to `cạu`:
+    let with_ctx =
+        rescue_telex_typo_ranked_with_dict("cuaj", opts, dict, Some(&vi_pack), Some("nói"))
+            .expect("cuaj bigram rescue");
+    assert_eq!(with_ctx.replacement, "cạu");
 }
