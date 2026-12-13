@@ -2010,6 +2010,60 @@ impl SmartKeySession {
         events
     }
 
+    /// Resets session state on an explicit input-method / language switch without
+    /// rejecting or session-shielding an active undo (`EditingRestored` / `PendingSplit::RestoredEdit`),
+    /// and cancels any staged `pending_unknown` token so mid-switch edits never poison learning.
+    pub fn reset_for_lang_switch(&mut self, engine: &mut SmartKeyEngine) -> Vec<LearnEvent> {
+        engine.store.set_active_lang(self.lang.clone());
+        engine.store.set_current_app(self.app.as_deref());
+        engine.store.reload_if_modified();
+        if !engine.store.compiled().enabled || self.profile == AppProfile::Bypass {
+            self.reset_state_only();
+            return Vec::new();
+        }
+        if let Mode::EditingRestored {
+            ref raw_typed,
+            ref rejected,
+            ..
+        } = self.mode
+        {
+            engine.store.resolve_pending_undo_log(
+                raw_typed,
+                rejected,
+                UndoResolution::ClauseErased,
+            );
+        }
+        if let Some(PendingSplit::RestoredEdit {
+            raw_typed,
+            rejected,
+            ..
+        }) = self.pending_split.take()
+        {
+            engine.store.resolve_pending_undo_log(
+                &raw_typed,
+                &rejected,
+                UndoResolution::ClauseErased,
+            );
+        }
+        if let Some((_, pending_w, _)) = self.pending_unknown.take() {
+            engine.store.cancel_pending_unfixed_unknown(&pending_w);
+        }
+        let is_editing_unconfirmed = matches!(
+            self.mode,
+            Mode::EditingRestored { .. }
+                | Mode::EditingPrevious { .. }
+                | Mode::EditingPreviousPair { .. }
+        );
+        if is_editing_unconfirmed {
+            self.pending_recent_word = None;
+        } else {
+            self.flush_pending_recent_word(engine);
+        }
+        let _ = engine.store.flush_dirty_state();
+        self.reset_state_only();
+        Vec::new()
+    }
+
     fn stage_pending_recent_word(&mut self, text: &str) {
         if self.profile == AppProfile::Bypass || self.in_markdown_code {
             self.pending_recent_word = None;

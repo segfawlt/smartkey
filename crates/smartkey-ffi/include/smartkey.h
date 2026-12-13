@@ -163,6 +163,7 @@ bool smartkey_engine_apply_settings(SmartKeyEngineHandle* engine, const SmartKey
 SmartKeySessionHandle* smartkey_session_new(void);
 void smartkey_session_free(SmartKeySessionHandle* session);
 void smartkey_session_reset(SmartKeySessionHandle* session, SmartKeyEngineHandle* engine);
+void smartkey_session_reset_for_lang_switch(SmartKeySessionHandle* session, SmartKeyEngineHandle* engine);
 void smartkey_session_set_profile(SmartKeySessionHandle* session, uint8_t profile);
 void smartkey_session_set_lang(SmartKeySessionHandle* session, const char* lang_utf8);
 void smartkey_session_set_app(SmartKeySessionHandle* session, const char* app_utf8);

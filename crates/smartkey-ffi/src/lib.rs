@@ -783,6 +783,16 @@ pub unsafe extern "C" fn smartkey_session_reset(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn smartkey_session_reset_for_lang_switch(
+    session: *mut SmartKeySessionHandle,
+    engine: *mut SmartKeyEngineHandle,
+) {
+    with_session_and_engine_mut(session, engine, (), |sess, eng| {
+        let _ = sess.inner.reset_for_lang_switch(eng);
+    });
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn smartkey_session_set_profile(
     session: *mut SmartKeySessionHandle,
     profile: u8,
@@ -1689,6 +1699,93 @@ mod tests {
                 true
             )
         );
+
+        unsafe {
+            smartkey_session_free(sess);
+            smartkey_engine_free(eng);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffi_reset_for_lang_switch_clears_editing_restored_without_blocking() {
+        let dir = std::env::temp_dir().join(format!(
+            "smartkey_ffi_lang_switch_{}_{}",
+            std::process::id(),
+            smartkey_core::event_log::current_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rules = dir.join("rules.toml");
+        let state = dir.join("state.json");
+        std::fs::write(&rules, "version = 1\n[settings]\nenabled = true\n").unwrap();
+
+        let c_rules = CString::new(rules.to_str().unwrap()).unwrap();
+        let c_state = CString::new(state.to_str().unwrap()).unwrap();
+        let eng = unsafe {
+            smartkey_engine_new(c_rules.as_ptr(), c_state.as_ptr(), SMARTKEY_PRESET_BALANCED)
+        };
+        assert!(!eng.is_null());
+        let sess = smartkey_session_new();
+        assert!(!sess.is_null());
+
+        let mut act = SmartKeyAction::default();
+        for (idx, cp) in ['t' as u32, 'e' as u32, 'h' as u32, ' ' as u32]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(unsafe {
+                smartkey_session_process_key(
+                    sess,
+                    eng,
+                    SMARTKEY_KEY_CHAR,
+                    cp,
+                    100 + idx as u64 * 10,
+                    &mut act,
+                )
+            });
+        }
+        assert_eq!(act.kind, SMARTKEY_ACTION_REPLACE);
+
+        // 2x BackSpace enters EditingRestored("teh" <- "the").
+        assert!(unsafe {
+            smartkey_session_process_key(sess, eng, SMARTKEY_KEY_BACKSPACE, 0, 180, &mut act)
+        });
+        assert!(unsafe {
+            smartkey_session_process_key(sess, eng, SMARTKEY_KEY_BACKSPACE, 0, 200, &mut act)
+        });
+        assert_eq!(act.kind, SMARTKEY_ACTION_REPLACE);
+
+        unsafe { smartkey_session_reset_for_lang_switch(sess, eng) };
+
+        let mut snap = SmartKeySessionSnapshot::default();
+        assert!(unsafe { smartkey_session_debug_snapshot(sess, &mut snap) });
+        let mode = unsafe { CStr::from_ptr(snap.mode_utf8) }.to_str().unwrap();
+        assert_eq!(mode, "Idle");
+
+        let c_typed = CString::new("teh").unwrap();
+        let c_cand = CString::new("the").unwrap();
+        assert!(!unsafe {
+            smartkey_engine_is_pair_blocked(eng, c_typed.as_ptr(), c_cand.as_ptr())
+        });
+
+        // Retyping "teh " still autocorrects to "the".
+        for (idx, cp) in ['t' as u32, 'e' as u32, 'h' as u32, ' ' as u32]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(unsafe {
+                smartkey_session_process_key(
+                    sess,
+                    eng,
+                    SMARTKEY_KEY_CHAR,
+                    cp,
+                    300 + idx as u64 * 10,
+                    &mut act,
+                )
+            });
+        }
+        assert_eq!(act.kind, SMARTKEY_ACTION_REPLACE);
 
         unsafe {
             smartkey_session_free(sess);

@@ -3039,6 +3039,76 @@ fn mid_word_lang_switch_resets_composing_buffer() {
 }
 
 #[test]
+fn lang_switch_after_undo_or_pending_split_does_not_reject_or_shield() {
+    use smartkey_core::learner::record_manual_edit;
+
+    let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+    let mut session = SmartKeySession::new();
+    let mut buf = String::new();
+
+    // 1. Statistical autocorrect (`alot ` -> `a lot `) -> 2x BackSpace undo -> IM switch
+    //    must neither permanently block nor session-shield the pair.
+    feed_keys(&mut session, &mut engine, &mut buf, "alot <BS><BS>");
+    let _ = session.reset_for_lang_switch(&mut engine);
+    assert!(!engine.store().is_pair_blocked("alot", "a lot"));
+    assert!(!engine.store().view_for("en").is_undo_shielded("alot"));
+    buf.clear();
+    feed_keys(&mut session, &mut engine, &mut buf, "alot ");
+    assert_eq!(buf, "a lot ");
+
+    // 2. Machine-learned correction (graduated via 2x manual fix) -> autocorrect ->
+    //    2x BackSpace undo -> IM switch keeps the learned rule active.
+    let en = LangId::en();
+    let _ = record_manual_edit(engine.store_mut(), None, &en, None, "housa", "house");
+    let _ = record_manual_edit(engine.store_mut(), None, &en, None, "housa", "house");
+    assert_eq!(
+        engine
+            .store()
+            .compiled()
+            .corrections
+            .get("housa")
+            .map(String::as_str),
+        Some("house")
+    );
+    buf.clear();
+    feed_keys(&mut session, &mut engine, &mut buf, "housa <BS><BS>");
+    assert_eq!(buf, "housa");
+    let _ = session.reset_for_lang_switch(&mut engine);
+    assert_eq!(
+        engine
+            .store()
+            .compiled()
+            .corrections
+            .get("housa")
+            .map(String::as_str),
+        Some("house")
+    );
+    assert!(!engine.store().is_pair_blocked("housa", "house"));
+    assert!(!engine.store().view_for("en").is_undo_shielded("housa"));
+    buf.clear();
+    feed_keys(&mut session, &mut engine, &mut buf, "housa ");
+    assert_eq!(buf, "house ");
+
+    // 3. PendingSplit::RestoredEdit + IM switch must not block or shield.
+    buf.clear();
+    feed_keys(&mut session, &mut engine, &mut buf, "cantx <BS><BS><BS> ");
+    let _ = session.reset_for_lang_switch(&mut engine);
+    assert!(!engine.store().is_pair_blocked("cantx", "can't"));
+    assert!(!engine.store().view_for("en").is_undo_shielded("cantx"));
+
+    // 4. Unknown word + Space (`pending_unknown`) + immediate IM switch cancels staging
+    //    instead of incrementing `untouched_unknowns`.
+    buf.clear();
+    feed_keys(&mut session, &mut engine, &mut buf, "zqxwv ");
+    let _ = session.reset_for_lang_switch(&mut engine);
+    assert!(!engine
+        .store()
+        .state()
+        .untouched_unknowns
+        .contains_key("en:zqxwv"));
+}
+
+#[test]
 fn learning_config_modes_scopes_thresholds_and_ttl() {
     use smartkey_core::learner::{record_manual_edit, record_untouched_unknown};
     use smartkey_core::store::LearnerState;

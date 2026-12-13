@@ -21,6 +21,7 @@
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/keysym.h>
 #include <fcitx-utils/log.h>
+#include <fcitx/globalconfig.h>
 #include <fcitx/inputcontextmanager.h>
 #include <fcitx/inputmethodentry.h>
 
@@ -854,7 +855,7 @@ void SmartKeyAddon::onSwitchInputMethod(InputContext *ic) {
     if (state != nullptr) {
         state->resetSurroundingTrust();
     }
-    resetContext(ic);
+    resetContext(ic, /*forLangSwitch=*/true);
     if (shouldTrace) {
         TraceEventFields f{};
         f.ev = "im_switch";
@@ -865,7 +866,23 @@ void SmartKeyAddon::onSwitchInputMethod(InputContext *ic) {
     }
 }
 
-void SmartKeyAddon::resetContext(InputContext *ic) {
+bool SmartKeyAddon::isInputMethodSwitchKey(const Key &key) const {
+    if (instance_ == nullptr) {
+        return false;
+    }
+    const auto &gc = instance_->globalConfig();
+    auto matches = [&key](const KeyList &list) {
+        return !list.empty() && key.checkKeyList(list);
+    };
+    return matches(gc.triggerKeys()) || matches(gc.altTriggerKeys()) ||
+           matches(gc.activateKeys()) || matches(gc.deactivateKeys()) ||
+           matches(gc.enumerateForwardKeys()) ||
+           matches(gc.enumerateBackwardKeys()) ||
+           matches(gc.enumerateGroupForwardKeys()) ||
+           matches(gc.enumerateGroupBackwardKeys());
+}
+
+void SmartKeyAddon::resetContext(InputContext *ic, bool forLangSwitch) {
     if (ic == nullptr || engine_ == nullptr || !factory_.registered()) {
         return;
     }
@@ -877,7 +894,12 @@ void SmartKeyAddon::resetContext(InputContext *ic) {
         state->resetLotusTracking();
         state->resetSurroundingSync();
         if (state->session() != nullptr) {
-            smartkey_session_reset(state->session(), engine_);
+            if (forLangSwitch) {
+                smartkey_session_reset_for_lang_switch(state->session(),
+                                                       engine_);
+            } else {
+                smartkey_session_reset(state->session(), engine_);
+            }
         }
     }
 }
@@ -1553,6 +1575,18 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
             return;
         }
 
+        if (!isModKey && isInputMethodSwitchKey(keyEvent.key())) {
+            flushPendingDelayedCommit(ic, state);
+            state->markClientMutated();
+            resetContext(ic, /*forLangSwitch=*/true);
+            state->setSuppressPostKey(true);
+            if (trace) {
+                emitPreKey("im_switch_key_reset", s0,
+                           snapshotSessionCompact(state->session()), chUtf8);
+            }
+            return;
+        }
+
         if (isWaylandFrontend(contextFrontendName(ic)) && !isShortcutReset &&
             !isModKey && !state->isReplayingPacedKey()) {
             const bool isCharOrBoundary = (keyKind == SMARTKEY_KEY_CHAR);
@@ -1742,6 +1776,16 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
             : std::string{};
 
     flushPendingDelayedCommit(ic, state);
+
+    if (!isModKey && isInputMethodSwitchKey(keyEvent.key())) {
+        state->markClientMutated();
+        resetContext(ic, /*forLangSwitch=*/true);
+        if (trace) {
+            emitPreKey("im_switch_key_reset", s0,
+                       snapshotSessionCompact(state->session()), chUtf8);
+        }
+        return;
+    }
 
     if (isShortcutReset) {
         state->markClientMutated();

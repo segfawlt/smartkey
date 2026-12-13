@@ -1770,7 +1770,8 @@ private:
     void focusOutContext(InputContext *ic);
     void onInputContextReset(InputContext *ic);
     void onSwitchInputMethod(InputContext *ic);
-    void resetContext(InputContext *ic);
+    void resetContext(InputContext *ic, bool forLangSwitch = false);
+    bool isInputMethodSwitchKey(const Key &key) const;
     std::string resolveDirectKeyboardLang(InputContext *ic) const;
     bool isLotusActive(InputContext *ic) const;
     uint8_t classifyProfile(InputContext *ic, std::string_view appName,
