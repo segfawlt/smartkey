@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<component>
+    <name>org.freedesktop.IBus.SmartKey</name>
+    <description>SmartKey on-device autocorrect engine for IBus</description>
+    <exec>@IBUS_LIBEXEC_DIR@/ibus-engine-smartkey --ibus</exec>
+    <version>@PROJECT_VERSION@</version>
+    <author>segfawlt</author>
+    <license>GPL-3.0-or-later</license>
+    <homepage>https://github.com/segfawlt/smartkey</homepage>
+    <textdomain>ibus-smartkey</textdomain>
+    <observed-paths>
+        <path>/usr/share/smartkey/dicts</path>
+    </observed-paths>
+    <engines exec="@IBUS_LIBEXEC_DIR@/ibus-engine-smartkey --xml" />
+</component>

@@ -11,4 +11,6 @@
 /packaging/arch/pkg/
 /packaging/arch/*.tar.*
 .claude/
+/crates/smartkey-gui/target/
+/adapters/ibus-smartkey/build*/
 

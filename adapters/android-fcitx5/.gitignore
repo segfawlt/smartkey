@@ -1,0 +1,9 @@
+.gradle/
+build/
+app/build/
+app/.cxx/
+app/src/main/assets/usr/
+app/src/main/assets/descriptor.json
+lib/
+local.properties
+.keystore/

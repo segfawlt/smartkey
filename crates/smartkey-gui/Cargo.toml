@@ -1,0 +1,20 @@
+[package]
+name = "smartkey-gui"
+version = "0.4.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Optional desktop GUI for SmartKey autocorrect, dictionary, and learned rules"
+
+[[bin]]
+name = "smartkey-gui"
+path = "src/main.rs"
+
+[dependencies]
+smartkey-core = { path = "../smartkey-core" }
+smartkey-ui = { path = "../smartkey-ui" }
+iced = { version = "0.14.0", features = ["advanced", "smol", "svg"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

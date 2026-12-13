@@ -5,6 +5,7 @@ module: crates/smartkey-core/src/store.rs
 tags: [store, concurrency, locking, atomic-write, fcitx5]
 problem_type: design-decision
 date: 2026-11-24
+last_updated: 2026-12-11
 ---
 
 # RuleStore Sidecar Lockfile and Atomic Rename Invariants
@@ -20,6 +21,7 @@ Serialize persistent `RuleStore` mutations on a stable sibling sentinel file (`<
 - Open `<config_dir>/.smartkey.lock` with `OpenOptions::new().create(true).read(true).write(true).truncate(false)` so clippy `suspicious_open_options` stays clean and existing lock bytes stay untouched.
 - Route all mutating methods through the re-entrant `RuleStore::with_file_lock` helper guarded by `lock_depth` so nested mutators do not deadlock on themselves.
 - Keep `lock_path: None` in `RuleStore::load_readonly_or_default`, `RuleStore::in_memory`, and `RuleStore::from_toml_str` so inspect-only commands and tests never create `.smartkey.lock`.
+- Drop any temporary constructor lockfile handle (such as `_init_lock` in `RuleStore::load_or_init`) before calling `store.with_file_lock` or `flush_state()`. Because `store.lock_depth` is `0` while `_init_lock` is held, opening a second handle on `.smartkey.lock` self-deadlocks the process.
 
 ## Why This Matters
 

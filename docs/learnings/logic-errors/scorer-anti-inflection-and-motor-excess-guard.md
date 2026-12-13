@@ -41,7 +41,7 @@ In `LatinScorer::eval_internal` (`crates/smartkey-core/src/scorer.rs`), motor-fa
 
 - Relational matching only suppresses an inflection relative to its own motor-cleaner stem in `pool`, so monomorphemic `-ed`/`-ing` roots (`nothing`, `speed`) and genuine inflected typos (`is dsaibled`, `is disablef`, `disabed`, `usin`) keep their full scores.
 - Using un-clamped `raw_edit_cost` ensures long `SmashRescue` stems cannot be tie-blocked by their `-s`/`-ed` plurals or participles, while Motor-Excess Bigram Damping handles non-stem context hijacks (`"the planenr"` -> `"planner"` over `"planned"` without hurting `"over ther"` -> `"there"` or `"in ther"` -> `"their"` at `excess == 0.0`).
-- Related: [Scorer Step 5a Curated Typo Metadata Filtering and Test Isolation](./scorer-step5a-metadata-and-dialect-filtering.md).
+- Related: [Scorer Step 5a Curated Typo Metadata Filtering and Test Isolation](./scorer-step5a-metadata-and-dialect-filtering.md) and [Decomposed Monotonic GBDT and Lazy Causal-Conv Rescorer](../architecture-patterns/decomposed-monotonic-gbdt-and-lazy-causal-conv-rescorer.md).
 
 ## Prevention
 
@@ -50,4 +50,4 @@ In `LatinScorer::eval_internal` (`crates/smartkey-core/src/scorer.rs`), motor-fa
 
 ## References
 
-0
+1

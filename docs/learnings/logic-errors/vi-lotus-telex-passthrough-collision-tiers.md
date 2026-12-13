@@ -5,6 +5,7 @@ module: crates/smartkey-core/src/session.rs
 tags: [vi-lotus, telex, passthrough, collision, learner, undo]
 problem_type: logic-error
 date: 2026-11-25
+last_updated: 2026-12-11
 ---
 
 # 3-Tier `vi-lotus` Telex Passthrough Collision Prevention and Learner Guards
@@ -41,9 +42,11 @@ Typing an English double-key Telex escape twice in `fcitx5-lotus` mode (`Didd ` 
 ## Prevention
 
 - Never auto-graduate passive ASCII escapes into unconditional `telex_passthrough`; keep `telex_passthrough` gated by explicit approval or unambiguous Tier 1 phonological impossibility.
+- Keep explicit `record_telex_passthrough_repair` counters in `staged_telex_repairs` (`ptrep:`) separate from passive `staged_telex_passthrough` (`pt:`), while merging and clearing both queues in `collect_staged_entries_with_config`, `snapshot_staged_entry`, and `dismiss_staged_entry`.
+- Block raw ASCII Vietnamese Telex sequences (`lang == "vi"` when `sim.is_valid_vietnamese && sim.is_composed_vietnamese`) in `record_untouched_unknown_token` unless prior undo confirmation exists, and never reset `self.lotus_composing` inside `SmartKeySession::set_lang`.
 - Guard every `vi-lotus` passthrough learning path with `!lotus_composing` for raw-ASCII fallback and `is_known_english_or_personal_for_passthrough`, covered by the regression suite in [vi_lotus_eval.rs](file:///home/domixi/Projects/smartkey/crates/smartkey-core/tests/vi_lotus_eval.rs).
 - Related: [Safe `vi-lotus` Sentence-Start English Passthrough Boundaries](./vi-lotus-sentence-start-english-passthrough.md).
 
 ## References
 
-0
+1

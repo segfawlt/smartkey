@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name_debug">SmartKey for Fcitx5 (Debug)</string>
+    <string name="app_name_release">SmartKey for Fcitx5</string>
+    <string name="description">On-device English and multilingual autocorrect engine with deterministic learning</string>
+</resources>

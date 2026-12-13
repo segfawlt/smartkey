@@ -5,6 +5,7 @@ module: adapters/fcitx5-smartkey/CMakeLists.txt
 tags: [debian, glibc, cmake, fcitx5, portable, packaging, docker]
 problem_type: integration-issue
 date: 2026-11-27
+last_updated: 2026-12-09
 ---
 
 # Debian 12 Portable Container Build (`CARGO_TARGET_DIR`, Fcitx5 5.0.21 ABI, and `glibc` Ceiling)
@@ -33,8 +34,8 @@ Portable Linux tarballs built via `./scripts/package-portable.sh --container` (i
 ## Prevention
 
 - Never run `release.sh` without `--container` for portable builds; keep the `docker`/`podman` requirement and `--max-glibc 2.36` verification gate active.
-- Test Fcitx5 C++ changes against `debian:12` headers (`./scripts/package-portable.sh --container`) before cutting releases, and verify cross-version loading on the host via `addon_load_smoke`.
+- Test Fcitx5 C++ changes against `debian:12` headers (`./scripts/package-portable.sh --container`) before cutting releases, grep for `frontendName(` so new call sites (`replayNextPacedKey`, `onKeyEvent` in `v0.4.2`) use `contextFrontendName(ic)` instead, and verify cross-version loading on the host via `addon_load_smoke`.
 
 ## References
 
-1
+2

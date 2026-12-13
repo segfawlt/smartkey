@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=SmartKey
+Comment=Manage SmartKey autocorrect, dictionary, and learned rules
+Exec=smartkey-gui
+Icon=preferences-desktop-keyboard
+StartupWMClass=smartkey-gui
+Terminal=false
+Type=Application
+Categories=Settings;Utility;
+Keywords=autocorrect;typing;dictionary;fcitx5;smartkey;

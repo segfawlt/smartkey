@@ -43,7 +43,7 @@ Adding omitted-vowel-mark (`tienf` → `tiền`, `buocs` → `bước`, `dduocj`
 - Requiring mid-word Vietnamese composition (`has_midword_vi_rune`) guarantees that plain ASCII names and unaccented Vietnamese text never get forcibly accented.
 - Ordering 5a → 5 → 6 preserves existing `w`-substitution behavior while eliminating the `tienf -> tiẻn` hijack and preventing 2-way checked-coda guesses.
 - Re-simulating raw `{prefix}ng` lets `LotusSimEngine::refresh_last_tone_target` compute exact tone placement instead of naively appending `"ng"` after already-composed text.
-- Related: [Safe `vi-lotus` Sentence-Start English Passthrough Boundaries](./vi-lotus-sentence-start-english-passthrough.md).
+- Related: [Safe `vi-lotus` Sentence-Start English Passthrough Boundaries](./vi-lotus-sentence-start-english-passthrough.md) and [Vietnamese `ImeBridge` Weighted Rescue and Telex OOV Isolation](./vi-ime-bridge-weighted-rescue-and-telex-oov-isolation.md) (for weighted Strategy 1..7 ranking when `TAG_SYLLABLE_FREQS` is present).
 
 ## Prevention
 
