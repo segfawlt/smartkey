@@ -1800,17 +1800,123 @@ impl RuleStore {
         }
     }
 
+    #[cfg(unix)]
+    const fn unix_o_nofollow() -> i32 {
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            )
+        ))]
+        {
+            0o100000
+        }
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            ))
+        ))]
+        {
+            0o400000
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            0x0100
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
+        {
+            0
+        }
+    }
+
+    fn ensure_table_mut<'a>(item: &'a mut Item, section: &str) -> io::Result<&'a mut Table> {
+        item.as_table_mut().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("[{section}] in rules.toml is not a table"),
+            )
+        })
+    }
+
+    fn validate_table_path(doc: &DocumentMut, path: &[&str]) -> io::Result<()> {
+        let mut cur = doc.as_item();
+        for (idx, &seg) in path.iter().enumerate() {
+            let Some(tbl) = cur.as_table() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("[{}] in rules.toml is not a table", path[..idx].join(".")),
+                ));
+            };
+            let Some(next) = tbl.get(seg) else {
+                return Ok(());
+            };
+            if !next.is_table() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("[{}] in rules.toml is not a table", path[..=idx].join(".")),
+                ));
+            }
+            cur = next;
+        }
+        Ok(())
+    }
+
     fn acquire_lock_file_at(lp: &Path) -> Option<fs::File> {
         if let Some(parent) = lp.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let _ = fs::create_dir_all(parent);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(parent).ok()?;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = fs::create_dir_all(parent);
+            }
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(lp)
-            .ok()?;
+        #[cfg(unix)]
+        if let Ok(meta) = fs::symlink_metadata(lp) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return None;
+            }
+        }
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(Self::unix_o_nofollow());
+        }
+        let file = opts.open(lp).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
         file.lock().ok()?;
         Some(file)
     }
@@ -1860,14 +1966,12 @@ impl RuleStore {
             if this.parse_locked {
                 return this.flush_rules();
             }
-            this.compiled.enabled = enabled;
-            let settings = this
-                .doc
-                .entry("settings")
-                .or_insert(Item::Table(Table::new()))
-                .as_table_mut()
-                .unwrap();
+            let settings = Self::ensure_table_mut(
+                this.doc.entry("settings").or_insert(Item::Table(Table::new())),
+                "settings",
+            )?;
             settings["enabled"] = toml_edit::value(enabled);
+            this.compiled.enabled = enabled;
             this.flush_rules()
         })
     }
@@ -1897,16 +2001,14 @@ impl RuleStore {
             if this.parse_locked {
                 this.flush_rules()?;
             }
+            let plugins = Self::ensure_table_mut(
+                this.doc.entry("plugins").or_insert(Item::Table(Table::new())),
+                "plugins",
+            )?;
+            plugins[key] = toml_edit::value(enabled);
             if key == "vi_lotus" {
                 this.compiled.vi_lotus_enabled = enabled;
             }
-            let plugins = this
-                .doc
-                .entry("plugins")
-                .or_insert(Item::Table(Table::new()))
-                .as_table_mut()
-                .unwrap();
-            plugins[key] = toml_edit::value(enabled);
             this.flush_rules()?;
             Ok(true)
         })
@@ -2920,6 +3022,9 @@ impl RuleStore {
                     arr.push(word_trimmed);
                 }
             } else {
+                if Self::validate_table_path(&this.doc, &["lang", lang.as_str()]).is_err() {
+                    return;
+                }
                 let set = this
                     .compiled
                     .lang_personal_dict
@@ -2971,18 +3076,22 @@ impl RuleStore {
                     }
                     return;
                 }
+                let Ok(lang_root) = Self::ensure_table_mut(
+                    this.doc.entry("lang").or_insert(Item::Table(Table::new())),
+                    "lang",
+                ) else {
+                    return;
+                };
+                let lang_section = format!("lang.{}", lang.as_str());
+                let Ok(sub) = Self::ensure_table_mut(
+                    lang_root
+                        .entry(lang.as_str())
+                        .or_insert(Item::Table(Table::new())),
+                    &lang_section,
+                ) else {
+                    return;
+                };
                 canon_map.insert(word_lower.clone(), word_trimmed.to_string());
-                let lang_root = this
-                    .doc
-                    .entry("lang")
-                    .or_insert(Item::Table(Table::new()))
-                    .as_table_mut()
-                    .unwrap();
-                let sub = lang_root
-                    .entry(lang.as_str())
-                    .or_insert(Item::Table(Table::new()))
-                    .as_table_mut()
-                    .unwrap();
                 if !sub.contains_key("personal_dict") {
                     sub["personal_dict"] = Item::Value(Value::Array(Array::new()));
                 }
@@ -3227,16 +3336,25 @@ impl RuleStore {
     pub fn add_correction(&mut self, lang: &LangId, typed_lower: &str, fixed: &str) {
         self.with_file_lock(|this| {
             this.sync_external_edits_before_write();
+            let valid = if lang.as_str() == "en" {
+                Self::validate_table_path(&this.doc, &["corrections"])
+            } else {
+                Self::validate_table_path(&this.doc, &["lang", lang.as_str(), "corrections"])
+            };
+            if valid.is_err() {
+                return;
+            }
             let prev_target = if lang.as_str() == "en" {
                 this.compiled
                     .corrections
-                    .insert(typed_lower.to_string(), fixed.to_string())
+                    .get(typed_lower)
+                    .cloned()
             } else {
                 this.compiled
                     .lang_corrections
-                    .entry(lang.as_str().to_string())
-                    .or_default()
-                    .insert(typed_lower.to_string(), fixed.to_string())
+                    .get(lang.as_str())
+                    .and_then(|m| m.get(typed_lower))
+                    .cloned()
             };
             let superseded = prev_target.as_deref().filter(|old| *old != fixed);
 
@@ -3247,31 +3365,47 @@ impl RuleStore {
             }
 
             if lang.as_str() == "en" {
-                let tbl = this
-                    .doc
-                    .entry("corrections")
-                    .or_insert(Item::Table(Table::new()))
-                    .as_table_mut()
-                    .unwrap();
+                let Ok(tbl) = Self::ensure_table_mut(
+                    this.doc
+                        .entry("corrections")
+                        .or_insert(Item::Table(Table::new())),
+                    "corrections",
+                ) else {
+                    return;
+                };
                 tbl[typed_lower] = Item::Value(item_val);
+                this.compiled
+                    .corrections
+                    .insert(typed_lower.to_string(), fixed.to_string());
             } else {
-                let lang_root = this
-                    .doc
-                    .entry("lang")
-                    .or_insert(Item::Table(Table::new()))
-                    .as_table_mut()
-                    .unwrap();
-                let sub = lang_root
-                    .entry(lang.as_str())
-                    .or_insert(Item::Table(Table::new()))
-                    .as_table_mut()
-                    .unwrap();
-                let corr = sub
-                    .entry("corrections")
-                    .or_insert(Item::Table(Table::new()))
-                    .as_table_mut()
-                    .unwrap();
+                let Ok(lang_root) = Self::ensure_table_mut(
+                    this.doc.entry("lang").or_insert(Item::Table(Table::new())),
+                    "lang",
+                ) else {
+                    return;
+                };
+                let lang_section = format!("lang.{}", lang.as_str());
+                let Ok(sub) = Self::ensure_table_mut(
+                    lang_root
+                        .entry(lang.as_str())
+                        .or_insert(Item::Table(Table::new())),
+                    &lang_section,
+                ) else {
+                    return;
+                };
+                let corr_section = format!("lang.{}.corrections", lang.as_str());
+                let Ok(corr) = Self::ensure_table_mut(
+                    sub.entry("corrections").or_insert(Item::Table(Table::new())),
+                    &corr_section,
+                ) else {
+                    return;
+                };
                 corr[typed_lower] = Item::Value(item_val);
+                this.compiled
+                    .lang_corrections
+                    .entry(lang.as_str().to_string())
+                    .or_default()
+                    .insert(typed_lower.to_string(), fixed.to_string());
             }
             this.upsert_rule_stat_in_memory(
                 Self::stat_key_fix(lang.as_str(), typed_lower),
@@ -3294,10 +3428,14 @@ impl RuleStore {
     pub fn add_context_correction(&mut self, prev_lower: &str, typed_lower: &str, fixed: &str) {
         self.with_file_lock(|this| {
             this.sync_external_edits_before_write();
-            let prev_target = this.compiled.context_corrections.insert(
-                (prev_lower.to_string(), typed_lower.to_string()),
-                fixed.to_string(),
-            );
+            if Self::validate_table_path(&this.doc, &["context_corrections"]).is_err() {
+                return;
+            }
+            let prev_target = this
+                .compiled
+                .context_corrections
+                .get(&(prev_lower.to_string(), typed_lower.to_string()))
+                .cloned();
             let superseded = prev_target.as_deref().filter(|old| *old != fixed);
 
             let mut item_val = Value::from(fixed);
@@ -3307,13 +3445,19 @@ impl RuleStore {
             }
 
             let key = format!("{prev_lower} {typed_lower}");
-            let tbl = this
-                .doc
-                .entry("context_corrections")
-                .or_insert(Item::Table(Table::new()))
-                .as_table_mut()
-                .unwrap();
+            let Ok(tbl) = Self::ensure_table_mut(
+                this.doc
+                    .entry("context_corrections")
+                    .or_insert(Item::Table(Table::new())),
+                "context_corrections",
+            ) else {
+                return;
+            };
             tbl[&key] = Item::Value(item_val);
+            this.compiled.context_corrections.insert(
+                (prev_lower.to_string(), typed_lower.to_string()),
+                fixed.to_string(),
+            );
             this.upsert_rule_stat_in_memory(
                 Self::stat_key_ctx(prev_lower, typed_lower),
                 RuleOrigin::ManualFix2x,
@@ -3458,12 +3602,12 @@ impl RuleStore {
             }
             let stat_key = Self::stat_key_fix(lang.as_str(), &typed_lower);
             let prev_target = if lang.as_str() == "en" {
-                let tbl = this
-                    .doc
-                    .entry("corrections")
-                    .or_insert(Item::Table(Table::new()))
-                    .as_table_mut()
-                    .unwrap();
+                let tbl = Self::ensure_table_mut(
+                    this.doc
+                        .entry("corrections")
+                        .or_insert(Item::Table(Table::new())),
+                    "corrections",
+                )?;
                 let stale_keys: Vec<String> = tbl
                     .iter()
                     .filter(|(k, _)| *k != typed_lower && k.to_lowercase() == typed_lower)
@@ -3477,22 +3621,23 @@ impl RuleStore {
                     .corrections
                     .insert(typed_lower, fixed_trimmed.to_string())
             } else {
-                let lang_root = this
-                    .doc
-                    .entry("lang")
-                    .or_insert(Item::Table(Table::new()))
-                    .as_table_mut()
-                    .unwrap();
-                let sub = lang_root
-                    .entry(lang.as_str())
-                    .or_insert(Item::Table(Table::new()))
-                    .as_table_mut()
-                    .unwrap();
-                let corr = sub
-                    .entry("corrections")
-                    .or_insert(Item::Table(Table::new()))
-                    .as_table_mut()
-                    .unwrap();
+                Self::validate_table_path(&this.doc, &["lang", lang.as_str(), "corrections"])?;
+                let lang_root = Self::ensure_table_mut(
+                    this.doc.entry("lang").or_insert(Item::Table(Table::new())),
+                    "lang",
+                )?;
+                let lang_section = format!("lang.{}", lang.as_str());
+                let sub = Self::ensure_table_mut(
+                    lang_root
+                        .entry(lang.as_str())
+                        .or_insert(Item::Table(Table::new())),
+                    &lang_section,
+                )?;
+                let corr_section = format!("lang.{}.corrections", lang.as_str());
+                let corr = Self::ensure_table_mut(
+                    sub.entry("corrections").or_insert(Item::Table(Table::new())),
+                    &corr_section,
+                )?;
                 let stale_keys: Vec<String> = corr
                     .iter()
                     .filter(|(k, _)| *k != typed_lower && k.to_lowercase() == typed_lower)
@@ -3617,12 +3762,12 @@ impl RuleStore {
             }
             let key = format!("{prev_lower} {typed_lower}");
             let stat_key = Self::stat_key_ctx(&prev_lower, &typed_lower);
-            let tbl = this
-                .doc
-                .entry("context_corrections")
-                .or_insert(Item::Table(Table::new()))
-                .as_table_mut()
-                .unwrap();
+            let tbl = Self::ensure_table_mut(
+                this.doc
+                    .entry("context_corrections")
+                    .or_insert(Item::Table(Table::new())),
+                "context_corrections",
+            )?;
             let stale_keys: Vec<String> = tbl
                 .iter()
                 .filter_map(|(k, _)| {
@@ -3724,12 +3869,10 @@ impl RuleStore {
             if this.parse_locked {
                 this.flush_rules()?;
             }
-            let tbl = this
-                .doc
-                .entry("snippets")
-                .or_insert(Item::Table(Table::new()))
-                .as_table_mut()
-                .unwrap();
+            let tbl = Self::ensure_table_mut(
+                this.doc.entry("snippets").or_insert(Item::Table(Table::new())),
+                "snippets",
+            )?;
             tbl[trig] = toml_edit::value(expansion);
             let prev = this
                 .compiled
@@ -3808,6 +3951,9 @@ impl RuleStore {
                 );
                 this.flush_state()?;
                 return Ok(false);
+            }
+            if lang.as_str() != "en" {
+                Self::validate_table_path(&this.doc, &["lang", lang.as_str()])?;
             }
             this.add_personal_word_with_stage(lang, word_trimmed, "manual_cli");
             this.flush_rules()?;
@@ -4126,17 +4272,12 @@ impl RuleStore {
                 }
             }
 
-            let apps_tbl = this
-                .doc
-                .entry("app_profiles")
-                .or_insert(Item::Table(Table::new()))
-                .as_table_mut()
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "[app_profiles] in rules.toml is not a table",
-                    )
-                })?;
+            let apps_tbl = Self::ensure_table_mut(
+                this.doc
+                    .entry("app_profiles")
+                    .or_insert(Item::Table(Table::new())),
+                "app_profiles",
+            )?;
 
             for &other in &ALL_PROFILES {
                 Self::remove_app_from_doc_bucket(apps_tbl, other, &app_norm);
@@ -4606,7 +4747,7 @@ impl RuleStore {
                 this.flush_rules()?;
             }
 
-            Self::apply_toml_patch(&mut this.doc, patch);
+            Self::apply_toml_patch(&mut this.doc, patch)?;
 
             this.compiled = Self::extract_compiled(&this.doc);
             this.flush_rules()?;
@@ -4639,8 +4780,21 @@ impl RuleStore {
                 this.flush_rules()?;
             }
 
+            for patch in &patches {
+                let sec = match patch {
+                    TomlPatch::Bool(sec, ..)
+                    | TomlPatch::Int(sec, ..)
+                    | TomlPatch::Float(sec, ..)
+                    | TomlPatch::Str(sec, ..) => Some(*sec),
+                    TomlPatch::RemoveKey(..) => None,
+                };
+                if let Some(sec) = sec {
+                    Self::validate_table_path(&this.doc, &[sec])?;
+                }
+            }
+
             for patch in patches {
-                Self::apply_toml_patch(&mut this.doc, patch);
+                Self::apply_toml_patch(&mut this.doc, patch)?;
             }
 
             this.compiled = Self::extract_compiled(&this.doc);
@@ -4932,14 +5086,13 @@ impl RuleStore {
         })
     }
 
-    fn apply_toml_patch(doc: &mut DocumentMut, patch: TomlPatch) {
+    fn apply_toml_patch(doc: &mut DocumentMut, patch: TomlPatch) -> io::Result<()> {
         match patch {
             TomlPatch::Bool(sec, k, b) => {
-                let tbl = doc
-                    .entry(sec)
-                    .or_insert(Item::Table(Table::new()))
-                    .as_table_mut()
-                    .unwrap();
+                let tbl = Self::ensure_table_mut(
+                    doc.entry(sec).or_insert(Item::Table(Table::new())),
+                    sec,
+                )?;
                 if sec == "settings" && k == "fix_shift_slips" {
                     tbl.remove("fix_double_cap");
                 }
@@ -4949,27 +5102,24 @@ impl RuleStore {
                 tbl[k] = toml_edit::value(b);
             }
             TomlPatch::Int(sec, k, n) => {
-                let tbl = doc
-                    .entry(sec)
-                    .or_insert(Item::Table(Table::new()))
-                    .as_table_mut()
-                    .unwrap();
+                let tbl = Self::ensure_table_mut(
+                    doc.entry(sec).or_insert(Item::Table(Table::new())),
+                    sec,
+                )?;
                 tbl[k] = toml_edit::value(n);
             }
             TomlPatch::Float(sec, k, f) => {
-                let tbl = doc
-                    .entry(sec)
-                    .or_insert(Item::Table(Table::new()))
-                    .as_table_mut()
-                    .unwrap();
+                let tbl = Self::ensure_table_mut(
+                    doc.entry(sec).or_insert(Item::Table(Table::new())),
+                    sec,
+                )?;
                 tbl[k] = toml_edit::value(f);
             }
             TomlPatch::Str(sec, k, s) => {
-                let tbl = doc
-                    .entry(sec)
-                    .or_insert(Item::Table(Table::new()))
-                    .as_table_mut()
-                    .unwrap();
+                let tbl = Self::ensure_table_mut(
+                    doc.entry(sec).or_insert(Item::Table(Table::new())),
+                    sec,
+                )?;
                 tbl[k] = toml_edit::value(s);
             }
             TomlPatch::RemoveKey(sec, k) => {
@@ -4978,6 +5128,7 @@ impl RuleStore {
                 }
             }
         }
+        Ok(())
     }
 
     fn extract_compiled(doc: &DocumentMut) -> CompiledRules {
@@ -6504,6 +6655,154 @@ fomr = \"from\"
                 assert_eq!(state_mode, 0o600);
             }
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_table_toml_sections_do_not_panic_or_desync_in_memory_state() {
+        let dir = temp_store_dir("non_table_sections");
+        let rules_path = dir.join("rules.toml");
+        let state_path = dir.join("learner_state.json");
+        let broken_sections = concat!(
+            "settings = 123\n",
+            "plugins = \"bad\"\n",
+            "corrections = []\n",
+            "context_corrections = 42\n",
+            "snippets = false\n",
+            "lang = \"bad\"\n",
+        );
+        fs::write(&rules_path, broken_sections).unwrap();
+
+        let mut store =
+            RuleStore::load_or_init(rules_path.clone(), state_path.clone(), Preset::Balanced)
+                .unwrap();
+
+        // Error-returning mutators must return InvalidData without panicking or mutating compiled state.
+        let prev_enabled = store.compiled().enabled;
+        assert_eq!(
+            store.set_enabled(!prev_enabled).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(store.compiled().enabled, prev_enabled);
+
+        let prev_vi = store.compiled().vi_lotus_enabled;
+        assert_eq!(
+            store.set_plugin_enabled("vi_lotus", !prev_vi).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(store.compiled().vi_lotus_enabled, prev_vi);
+
+        assert_eq!(
+            store
+                .set_user_correction(&LangId::en(), "teh", "the")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(store.lookup_correction("teh").is_none());
+
+        assert_eq!(
+            store
+                .set_user_correction(&LangId("es".into()), "qeu", "que")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(!store.compiled().lang_corrections.contains_key("es"));
+
+        assert_eq!(
+            store
+                .set_user_context_correction("in", "teh", "the")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(store.compiled().context_corrections.is_empty());
+
+        assert_eq!(
+            store.set_snippet(";sig", "Best").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(store.compiled().snippets.is_empty());
+
+        assert_eq!(
+            store
+                .add_user_personal_word(&LangId("es".into()), "hola")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(!store.compiled().lang_personal_dict.contains_key("es"));
+
+        // `()`-returning mutators must pre-validate TOML tables before mutating compiled or rule_stats.
+        store.add_personal_word(&LangId("es".into()), "hola");
+        assert!(!store.compiled().lang_personal_dict.contains_key("es"));
+        assert!(!store
+            .state()
+            .rule_stats
+            .contains_key(&RuleStore::stat_key_word("es", "hola")));
+
+        store.add_correction(&LangId::en(), "teh", "the");
+        assert!(!store.compiled().corrections.contains_key("teh"));
+        assert!(!store
+            .state()
+            .rule_stats
+            .contains_key(&RuleStore::stat_key_fix("en", "teh")));
+
+        store.add_correction(&LangId("es".into()), "qeu", "que");
+        assert!(!store.compiled().lang_corrections.contains_key("es"));
+        assert!(!store
+            .state()
+            .rule_stats
+            .contains_key(&RuleStore::stat_key_fix("es", "qeu")));
+
+        store.add_context_correction("in", "teh", "the");
+        assert!(store.compiled().context_corrections.is_empty());
+        assert!(!store
+            .state()
+            .rule_stats
+            .contains_key(&RuleStore::stat_key_ctx("in", "teh")));
+
+        // `set_settings_batch` must pre-validate ALL patches before mutating `doc` or `compiled`.
+        let err = store
+            .set_settings_batch(&[("diagnostics.event_log", "false"), ("settings.enabled", "false")])
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(store.compiled().diagnostics.event_log);
+        assert_eq!(fs::read_to_string(&rules_path).unwrap(), broken_sections);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acquire_lock_file_at_sets_0600_and_refuses_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = temp_store_dir("lock_sec");
+        let lock_dir = dir.join("cfg");
+        let lock_path = lock_dir.join(".smartkey.lock");
+
+        let lock_file = RuleStore::acquire_lock_file_at(&lock_path).expect("create lock file");
+        drop(lock_file);
+        assert_eq!(
+            fs::metadata(&lock_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let decoy = dir.join("decoy.txt");
+        fs::write(&decoy, "decoy").unwrap();
+        let sym_lock = dir.join("sym.lock");
+        symlink(&decoy, &sym_lock).unwrap();
+        assert!(
+            RuleStore::acquire_lock_file_at(&sym_lock).is_none(),
+            "symlink lockfile must be refused"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

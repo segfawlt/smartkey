@@ -19,6 +19,7 @@
 #include <fcitx-utils/keysym.h>
 #include <fcitx-utils/log.h>
 #include <fcitx-utils/textformatflags.h>
+#include <fcitx-utils/utf8.h>
 #include <fcitx/candidatelist.h>
 #include <fcitx/inputcontextmanager.h>
 #include <fcitx/inputmethodentry.h>
@@ -79,6 +80,58 @@ std::string utf8PrefixChars(std::string_view s, uint32_t maxChars) {
         }
     }
     return std::string(s.substr(0, i));
+}
+
+uint32_t scalarToUtf16DeleteCount(const InputContext *ic, uint32_t scalarCount,
+                                    std::string_view skipSuffix = {}) {
+    if (scalarCount == 0 || ic == nullptr) {
+        return scalarCount;
+    }
+    const auto &st = ic->surroundingText();
+    if (!st.isValid() || st.cursor() == 0 || st.text().empty()) {
+        return scalarCount;
+    }
+    const std::string &text = st.text();
+    const uint32_t cursor = st.cursor();
+
+    std::vector<uint8_t> utf16Lens;
+    utf16Lens.reserve(std::min<size_t>(cursor, text.size()));
+    size_t pos = 0;
+    while (pos < text.size() && utf16Lens.size() < cursor) {
+        int charLen = 0;
+        const uint32_t cp = fcitx_utf8_get_char_validated(
+            text.data() + pos, static_cast<int>(text.size() - pos), &charLen);
+        if (!fcitx::utf8::isValidChar(cp) || charLen <= 0) {
+            return scalarCount;
+        }
+        utf16Lens.push_back(cp > 0xFFFF ? 2 : 1);
+        pos += static_cast<size_t>(charLen);
+    }
+
+    if (!skipSuffix.empty() && pos >= skipSuffix.size() &&
+        std::string_view(text.data(), pos).ends_with(skipSuffix)) {
+        const uint32_t skipChars = utf8CharCount(skipSuffix);
+        if (utf16Lens.size() >= skipChars) {
+            utf16Lens.resize(utf16Lens.size() - skipChars);
+        }
+    }
+
+    const size_t available = utf16Lens.size();
+    const size_t take = std::min<size_t>(scalarCount, available);
+    uint32_t utf16Total = scalarCount - static_cast<uint32_t>(take);
+    for (size_t i = 0; i < take; ++i) {
+        utf16Total += utf16Lens[available - 1 - i];
+    }
+    return utf16Total;
+}
+
+void deleteSurroundingScalarChars(InputContext *ic, uint32_t scalarCount,
+                                  std::string_view skipSuffix = {}) {
+    if (ic == nullptr || scalarCount == 0) {
+        return;
+    }
+    const uint32_t utf16Count = scalarToUtf16DeleteCount(ic, scalarCount, skipSuffix);
+    ic->deleteSurroundingText(-static_cast<int>(utf16Count), utf16Count);
 }
 
 std::filesystem::path resolveHomeDir() {
@@ -277,6 +330,7 @@ SmartKeyAndroidEngine::SmartKeyAndroidEngine(Instance *instance)
                       << ", rules=" << rulesPath << ")";
     } else {
         smartkey_engine_set_log_dir(engine_, logDir.c_str());
+        syncEnabledFromEngine();
         applyEngineOptions();
         refreshComposers();
         FCITX_INFO() << "SmartKey Android loaded (dicts=" << dictDirs
@@ -295,11 +349,20 @@ SmartKeyAndroidEngine::~SmartKeyAndroidEngine() {
     }
 }
 
+void SmartKeyAndroidEngine::syncEnabledFromEngine() {
+    if (engine_ == nullptr) {
+        return;
+    }
+    const bool engineEnabled = smartkey_engine_is_enabled(engine_);
+    if (*config_.enabled != engineEnabled) {
+        config_.enabled.setValue(engineEnabled);
+    }
+}
+
 void SmartKeyAndroidEngine::applyEngineOptions() {
     if (engine_ == nullptr) {
         return;
     }
-    smartkey_engine_set_enabled(engine_, *config_.enabled);
     uint8_t w2uMode = SMARTKEY_W2U_NON_START;
     switch (*config_.viW2U) {
     case ViW2UMode::Everywhere:
@@ -378,6 +441,7 @@ void SmartKeyAndroidEngine::reloadConfig() {
     readAsIni(config_, ConfPath);
     if (engine_ != nullptr) {
         smartkey_engine_reload_dicts(engine_);
+        syncEnabledFromEngine();
         applyEngineOptions();
         refreshComposers();
     }
@@ -388,8 +452,13 @@ void SmartKeyAndroidEngine::save() {
 }
 
 void SmartKeyAndroidEngine::setConfig(const RawConfig &config) {
+    const bool prevEnabled = *config_.enabled;
+    const bool hasExplicitEnabled = (config.get("Enabled") != nullptr);
     config_.load(config, true);
     safeSaveAsIni(config_, ConfPath);
+    if (engine_ != nullptr && hasExplicitEnabled && *config_.enabled != prevEnabled) {
+        smartkey_engine_set_enabled(engine_, *config_.enabled);
+    }
     applyEngineOptions();
 }
 
@@ -446,7 +515,8 @@ void SmartKeyAndroidEngine::syncSessionContext(InputContext *ic, SmartKeyAndroid
         *config_.doubleSpacePeriod);
     const auto it = composers_.find(effectiveLang);
     const bool usesComp = it != composers_.end() && it->second->usesPreeditComposition();
-    smartkey_session_set_mobile_vi_composing(state->session(), usesComp);
+    const bool canUsePreedit = ic->capabilityFlags().test(CapabilityFlag::Preedit);
+    smartkey_session_set_mobile_vi_composing(state->session(), usesComp && canUsePreedit);
 }
 
 void SmartKeyAndroidEngine::clearPreeditUI(InputContext *ic, SmartKeyAndroidState *state) {
@@ -497,17 +567,25 @@ void SmartKeyAndroidEngine::updatePreeditAndCandidates(InputContext *ic,
         auto candList = std::make_unique<CommonCandidateList>();
         candList->append<SmartKeyCandidateWord>(
             this, Text(state->activePreedit), state->activePreedit);
+        std::vector<std::string> seen;
+        seen.push_back(state->activePreedit);
 
+        const size_t maxChips = static_cast<size_t>(std::max(1, *config_.pageSize));
         const uint32_t maxExtra = static_cast<uint32_t>(std::max(0, *config_.pageSize - 1));
         if (maxExtra > 0) {
-            std::vector<const char *> ptrs(maxExtra, nullptr);
-            std::vector<uint32_t> lens(maxExtra, 0);
+            const uint32_t requestCount = maxExtra + 1;
+            std::vector<const char *> ptrs(requestCount, nullptr);
+            std::vector<uint32_t> lens(requestCount, 0);
             const uint32_t count = smartkey_session_suggest_candidates(
-                state->session(), engine_, maxExtra, ptrs.data(), lens.data());
-            for (uint32_t i = 0; i < count; ++i) {
+                state->session(), engine_, requestCount, ptrs.data(), lens.data());
+            for (uint32_t i = 0; i < count && seen.size() < maxChips; ++i) {
                 if (ptrs[i] != nullptr && lens[i] > 0) {
                     std::string cand(ptrs[i], lens[i]);
-                    candList->append<SmartKeyCandidateWord>(this, Text(cand), cand);
+                    if (std::find(seen.begin(), seen.end(), cand) != seen.end()) {
+                        continue;
+                    }
+                    seen.push_back(cand);
+                    candList->append<SmartKeyCandidateWord>(this, Text(cand), std::move(cand));
                 }
             }
         }
@@ -532,22 +610,33 @@ void SmartKeyAndroidEngine::onCandidateSelected(InputContext *ic, const std::str
         return;
     }
 
-    const bool hadPreedit = !state->activePreedit.empty();
+    const std::string prevPreedit = state->activePreedit;
+    const bool hadPreedit = !prevPreedit.empty();
+    const uint32_t preeditChars = utf8CharCount(prevPreedit);
+    const uint64_t nowMs = monotonicNowMs();
     SmartKeyAction action{};
     std::string commitText;
     if (smartkey_session_select_candidate(
-            state->session(), engine_, word.c_str(), true, monotonicNowMs(), &action) &&
+            state->session(), engine_, word.c_str(), true, nowMs, &action) &&
         action.kind == SMARTKEY_ACTION_REPLACE &&
         action.insert_utf8 != nullptr &&
         action.insert_byte_len > 0) {
         commitText.assign(action.insert_utf8, action.insert_byte_len);
     } else {
         commitText = word + " ";
+        SmartKeyAction unused{};
+        smartkey_session_process_key(
+            state->session(), engine_, SMARTKEY_KEY_NAV_OR_CLICK, 0, nowMs, &unused);
     }
 
     state->activePreedit.clear();
     if (!hadPreedit && action.delete_chars > 0) {
-        ic->deleteSurroundingText(-static_cast<int>(action.delete_chars), action.delete_chars);
+        deleteSurroundingScalarChars(ic, action.delete_chars);
+    } else if (hadPreedit && action.delete_chars > preeditChars) {
+        const uint32_t extraDelete = action.delete_chars - preeditChars;
+        ic->inputPanel().reset();
+        ic->updatePreedit();
+        deleteSurroundingScalarChars(ic, extraDelete, prevPreedit);
     }
     ic->commitString(commitText);
     ic->inputPanel().reset();
@@ -589,8 +678,6 @@ void SmartKeyAndroidEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &ev
     }
 
     const bool canUsePreedit = ic->capabilityFlags().test(CapabilityFlag::Preedit);
-    const auto compIt = composers_.find(state->lastLang);
-    const bool usesComp = compIt != composers_.end() && compIt->second->usesPreeditComposition();
 
     // Case A: Word is currently held in inline composing span
     if (!state->activePreedit.empty()) {
@@ -621,6 +708,7 @@ void SmartKeyAndroidEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &ev
         }
 
         const std::string prevPreedit = state->activePreedit;
+        const std::string flushBeforeKey = readSessionFlush(state->session(), engine_);
         const uint32_t preeditChars = utf8CharCount(prevPreedit);
         SmartKeyAction action{};
         if (!smartkey_session_process_key(
@@ -645,7 +733,7 @@ void SmartKeyAndroidEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &ev
                 const uint32_t extraDelete = action.delete_chars - preeditChars;
                 ic->inputPanel().reset();
                 ic->updatePreedit();
-                ic->deleteSurroundingText(-static_cast<int>(extraDelete), extraDelete);
+                deleteSurroundingScalarChars(ic, extraDelete, prevPreedit);
                 if (!insertStr.empty()) {
                     ic->commitString(insertStr);
                 }
@@ -666,9 +754,11 @@ void SmartKeyAndroidEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &ev
             }
         }
 
+        const std::string committedBase =
+            flushBeforeKey.empty() ? prevPreedit : flushBeforeKey;
         state->activePreedit.clear();
         event.filterAndAccept();
-        ic->commitString(prevPreedit + encodeUtf8(cp));
+        ic->commitString(committedBase + encodeUtf8(cp));
         ic->inputPanel().reset();
         ic->updatePreedit();
         ic->updateUserInterface(UserInterfaceComponent::InputPanel);
@@ -685,7 +775,7 @@ void SmartKeyAndroidEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &ev
     if (action.kind == SMARTKEY_ACTION_REPLACE) {
         event.filterAndAccept();
         if (action.delete_chars > 0) {
-            ic->deleteSurroundingText(-static_cast<int>(action.delete_chars), action.delete_chars);
+            deleteSurroundingScalarChars(ic, action.delete_chars);
         }
         if (action.insert_utf8 != nullptr && action.insert_byte_len > 0) {
             ic->commitString(std::string(action.insert_utf8, action.insert_byte_len));
@@ -693,7 +783,7 @@ void SmartKeyAndroidEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &ev
         return;
     }
 
-    if ((canUsePreedit || usesComp) && keyKind == SMARTKEY_KEY_CHAR && cp != '`') {
+    if (canUsePreedit && keyKind == SMARTKEY_KEY_CHAR && cp != '`') {
         std::string nextPreedit = readSessionPreedit(state->session(), engine_);
         if (!nextPreedit.empty()) {
             state->activePreedit = std::move(nextPreedit);

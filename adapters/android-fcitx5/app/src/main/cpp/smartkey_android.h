@@ -143,6 +143,7 @@ private:
     void commitPendingPreedit(InputContext *ic, SmartKeyAndroidState *state);
     void refreshComposers();
     void applyEngineOptions();
+    void syncEnabledFromEngine();
 
     Instance *instance_;
     SmartKeyAndroidConfig config_;

@@ -3,6 +3,7 @@ name = "smartkey-ffi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Panic-safe C ABI and mobile word-level FFI for SmartKey (fcitx5-lotus & HeliBoard)"
 
 [lib]

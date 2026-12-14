@@ -11,7 +11,10 @@ use fst::{Map, MapBuilder, Streamer};
 pub const NEURAL_MAGIC: [u8; 4] = *b"SKNC";
 pub const NEURAL_VERSION: u8 = 1;
 pub const EMBED_DIM: usize = 96;
-pub const MAX_CONTEXT_LEN: usize = 10;
+pub const MAX_CONTEXT_LEN: usize = 9;
+const LEGACY_MAX_CONTEXT_LEN: usize = 10;
+const MAX_SCALE_MAG: f32 = 1e3;
+const MAX_PARAM_MAG: f32 = 1e4;
 pub const AFFIX_BUCKETS: usize = 4096;
 pub const CONV_KERNEL: usize = 3;
 pub const NUM_CONV_BLOCKS: usize = 2;
@@ -529,15 +532,28 @@ fn eval_block_at(
         }
     }
     for v in &mut dw {
-        *v = v.max(0.0);
+        *v = if v.is_finite() { v.max(0.0) } else { 0.0 };
     }
 
-    let max_abs = dw.iter().fold(0.0f32, |m, &v| m.max(v));
+    let max_abs = dw
+        .iter()
+        .fold(0.0f32, |m, &v| if v.is_finite() { m.max(v) } else { m });
     let q_scale = (max_abs / 127.0).max(1e-8);
+    if !q_scale.is_finite() {
+        return [0.0; EMBED_DIM];
+    }
     let inv_q = 1.0 / q_scale;
+    if !inv_q.is_finite() {
+        return [0.0; EMBED_DIM];
+    }
     let mut q_dw = [0i8; EMBED_DIM];
     for c in 0..EMBED_DIM {
-        q_dw[c] = (dw[c] * inv_q).round().clamp(-127.0, 127.0) as i8;
+        let scaled = dw[c] * inv_q;
+        q_dw[c] = if scaled.is_finite() {
+            scaled.round().clamp(-127.0, 127.0) as i8
+        } else {
+            0
+        };
     }
 
     let mut res = [0.0f32; EMBED_DIM];
@@ -548,14 +564,22 @@ fn eval_block_at(
             .expect("96-byte pw_weights row");
         let acc = dot_i8_96(row_slice, &q_dw);
         let pw_val = block.pw_bias[o] + (acc as f32) * q_scale * block.pw_row_scales[o];
-        res[o] = residual_in[o] + pw_val;
+        let sum = residual_in[o] + pw_val;
+        res[o] = if sum.is_finite() { sum } else { 0.0 };
     }
 
     let mean_sq = res.iter().map(|&v| v * v).sum::<f32>() / (EMBED_DIM as f32);
+    if !mean_sq.is_finite() {
+        return [0.0; EMBED_DIM];
+    }
     let inv_rms = 1.0 / (mean_sq + 1e-6).sqrt();
+    if !inv_rms.is_finite() {
+        return [0.0; EMBED_DIM];
+    }
     let mut out = [0.0f32; EMBED_DIM];
     for c in 0..EMBED_DIM {
-        out[c] = res[c] * inv_rms * block.norm_gamma[c];
+        let val = res[c] * inv_rms * block.norm_gamma[c];
+        out[c] = if val.is_finite() { val } else { 0.0 };
     }
     out
 }
@@ -593,10 +617,10 @@ impl<'a> ByteCursor<'a> {
         Ok(u32::from_le_bytes(s.try_into().unwrap()))
     }
 
-    fn read_f32(&mut self, positive_only: bool, name: &str) -> Result<f32, String> {
+    fn read_f32(&mut self, positive_only: bool, max_abs: f32, name: &str) -> Result<f32, String> {
         let s = self.read_slice(4)?;
         let v = f32::from_le_bytes(s.try_into().unwrap());
-        if !v.is_finite() || (positive_only && v <= 0.0) || (!positive_only && v.is_nan()) {
+        if !v.is_finite() || (positive_only && v <= 0.0) || v.abs() > max_abs {
             return Err(format!("invalid SKNC float in {name}: {v}"));
         }
         Ok(v)
@@ -616,7 +640,13 @@ impl<'a> ByteCursor<'a> {
         Ok(out)
     }
 
-    fn read_f32_vec(&mut self, count: usize, positive_only: bool, name: &str) -> Result<Vec<f32>, String> {
+    fn read_f32_vec(
+        &mut self,
+        count: usize,
+        positive_only: bool,
+        max_abs: f32,
+        name: &str,
+    ) -> Result<Vec<f32>, String> {
         let byte_len = count
             .checked_mul(4)
             .ok_or_else(|| format!("SKNC f32 count overflow in {name}"))?;
@@ -624,7 +654,7 @@ impl<'a> ByteCursor<'a> {
         let mut out = Vec::with_capacity(count);
         for &chunk in s.as_chunks::<4>().0 {
             let v = f32::from_le_bytes(chunk);
-            if !v.is_finite() || (positive_only && v <= 0.0) {
+            if !v.is_finite() || (positive_only && v <= 0.0) || v.abs() > max_abs {
                 return Err(format!("invalid SKNC float in {name}: {v}"));
             }
             out.push(v);
@@ -636,13 +666,18 @@ impl<'a> ByteCursor<'a> {
         &mut self,
         positive_only: bool,
         non_negative: bool,
+        max_abs: f32,
         name: &str,
     ) -> Result<[f32; N], String> {
         let s = self.read_slice(N * 4)?;
         let mut out = [0.0f32; N];
         for (dst, &chunk) in out.iter_mut().zip(s.as_chunks::<4>().0.iter()) {
             let v = f32::from_le_bytes(chunk);
-            if !v.is_finite() || (positive_only && v <= 0.0) || (non_negative && v < 0.0) {
+            if !v.is_finite()
+                || (positive_only && v <= 0.0)
+                || (non_negative && v < 0.0)
+                || v.abs() > max_abs
+            {
                 return Err(format!("invalid SKNC float in {name}: {v}"));
             }
             *dst = v;
@@ -674,9 +709,9 @@ impl NeuralContextModel {
             ));
         }
         let max_ctx_len = bytes[6] as usize;
-        if max_ctx_len != MAX_CONTEXT_LEN {
+        if max_ctx_len != MAX_CONTEXT_LEN && max_ctx_len != LEGACY_MAX_CONTEXT_LEN {
             return Err(format!(
-                "unsupported SKNC max_ctx_len {max_ctx_len} (expected {MAX_CONTEXT_LEN})"
+                "unsupported SKNC max_ctx_len {max_ctx_len} (expected {MAX_CONTEXT_LEN} or {LEGACY_MAX_CONTEXT_LEN})"
             ));
         }
         let num_blocks = bytes[7] as usize;
@@ -700,9 +735,9 @@ impl NeuralContextModel {
             ));
         }
         let vocab_fst_len = cur.read_u32()? as usize;
-        let pos_scale = cur.read_f32(true, "pos_scale")?;
-        let oov_scale = cur.read_f32(true, "oov_scale")?;
-        let oov_bias = cur.read_f32(false, "oov_bias")?;
+        let pos_scale = cur.read_f32(true, MAX_SCALE_MAG, "pos_scale")?;
+        let oov_scale = cur.read_f32(true, MAX_SCALE_MAG, "oov_scale")?;
+        let oov_bias = cur.read_f32(false, MAX_PARAM_MAG, "oov_bias")?;
 
         let fst_bytes = cur.read_slice(vocab_fst_len)?.to_vec();
         let vocab_fst = Map::new(fst_bytes).map_err(|e| format!("invalid SKNC vocab FST: {e}"))?;
@@ -721,28 +756,39 @@ impl NeuralContextModel {
             .checked_mul(EMBED_DIM)
             .ok_or_else(|| "word_emb size overflow".to_string())?;
         let word_emb = cur.read_i8_vec(word_emb_len)?;
-        let word_channel_scales = cur.read_f32_array::<EMBED_DIM>(true, false, "word_channel_scales")?;
-        let word_biases = cur.read_f32_vec(vocab_size, false, "word_biases")?;
+        let word_channel_scales =
+            cur.read_f32_array::<EMBED_DIM>(true, false, MAX_SCALE_MAG, "word_channel_scales")?;
+        let word_biases = cur.read_f32_vec(vocab_size, false, MAX_PARAM_MAG, "word_biases")?;
 
         let affix_emb = cur.read_i8_vec(AFFIX_BUCKETS * EMBED_DIM)?;
-        let affix_channel_scales =
-            cur.read_f32_array::<EMBED_DIM>(true, false, "affix_channel_scales")?;
+        let affix_channel_scales = cur.read_f32_array::<EMBED_DIM>(
+            true,
+            false,
+            MAX_SCALE_MAG,
+            "affix_channel_scales",
+        )?;
 
         let oov_vec = cur.read_i8_array::<EMBED_DIM>()?;
         let pos_emb = cur.read_i8_array::<{ MAX_CONTEXT_LEN * EMBED_DIM }>()?;
+        if max_ctx_len == LEGACY_MAX_CONTEXT_LEN {
+            let _dead_pos_emb =
+                cur.read_slice((LEGACY_MAX_CONTEXT_LEN - MAX_CONTEXT_LEN) * EMBED_DIM)?;
+        }
 
         let mut blocks_vec = Vec::with_capacity(NUM_CONV_BLOCKS);
         for b in 0..NUM_CONV_BLOCKS {
             let dw_weights = cur.read_i8_array::<{ CONV_KERNEL * EMBED_DIM }>()?;
-            let dw_scale = cur.read_f32(false, "dw_scale")?;
+            let dw_scale = cur.read_f32(false, MAX_SCALE_MAG, "dw_scale")?;
             if dw_scale < 0.0 {
                 return Err(format!("negative SKNC dw_scale in block {b}: {dw_scale}"));
             }
-            let dw_bias = cur.read_f32_array::<EMBED_DIM>(false, false, "dw_bias")?;
+            let dw_bias = cur.read_f32_array::<EMBED_DIM>(false, false, MAX_PARAM_MAG, "dw_bias")?;
             let pw_weights = cur.read_i8_vec(EMBED_DIM * EMBED_DIM)?;
-            let pw_row_scales = cur.read_f32_array::<EMBED_DIM>(false, true, "pw_row_scales")?;
-            let pw_bias = cur.read_f32_array::<EMBED_DIM>(false, false, "pw_bias")?;
-            let norm_gamma = cur.read_f32_array::<EMBED_DIM>(false, false, "norm_gamma")?;
+            let pw_row_scales =
+                cur.read_f32_array::<EMBED_DIM>(false, true, MAX_SCALE_MAG, "pw_row_scales")?;
+            let pw_bias = cur.read_f32_array::<EMBED_DIM>(false, false, MAX_PARAM_MAG, "pw_bias")?;
+            let norm_gamma =
+                cur.read_f32_array::<EMBED_DIM>(false, false, MAX_PARAM_MAG, "norm_gamma")?;
             blocks_vec.push(ConvBlock {
                 dw_weights,
                 dw_scale,
@@ -796,22 +842,34 @@ impl NeuralContextModel {
         if self.affix_emb.len() != AFFIX_BUCKETS * EMBED_DIM {
             return Err("affix_emb length mismatch".to_string());
         }
-        if !self.pos_scale.is_finite() || self.pos_scale <= 0.0 {
+        if !self.pos_scale.is_finite() || self.pos_scale <= 0.0 || self.pos_scale > MAX_SCALE_MAG {
             return Err("invalid pos_scale".to_string());
         }
-        if !self.oov_scale.is_finite() || self.oov_scale <= 0.0 {
+        if !self.oov_scale.is_finite() || self.oov_scale <= 0.0 || self.oov_scale > MAX_SCALE_MAG {
             return Err("invalid oov_scale".to_string());
         }
-        if !self.oov_bias.is_finite() {
+        if !self.oov_bias.is_finite() || self.oov_bias.abs() > MAX_PARAM_MAG {
             return Err("invalid oov_bias".to_string());
         }
-        if self.word_channel_scales.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+        if self
+            .word_channel_scales
+            .iter()
+            .any(|&v| !v.is_finite() || v <= 0.0 || v > MAX_SCALE_MAG)
+        {
             return Err("invalid word_channel_scales".to_string());
         }
-        if self.word_biases.iter().any(|&v| !v.is_finite()) {
+        if self
+            .word_biases
+            .iter()
+            .any(|&v| !v.is_finite() || v.abs() > MAX_PARAM_MAG)
+        {
             return Err("invalid word_biases".to_string());
         }
-        if self.affix_channel_scales.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+        if self
+            .affix_channel_scales
+            .iter()
+            .any(|&v| !v.is_finite() || v <= 0.0 || v > MAX_SCALE_MAG)
+        {
             return Err("invalid affix_channel_scales".to_string());
         }
 
@@ -867,15 +925,30 @@ impl NeuralContextModel {
             if block.pw_weights.len() != EMBED_DIM * EMBED_DIM {
                 return Err(format!("block {b_idx} pw_weights length mismatch"));
             }
-            if !block.dw_scale.is_finite() || block.dw_scale < 0.0 {
+            if !block.dw_scale.is_finite()
+                || block.dw_scale < 0.0
+                || block.dw_scale > MAX_SCALE_MAG
+            {
                 return Err(format!("invalid dw_scale in block {b_idx}"));
             }
-            if block.dw_bias.iter().any(|&v| !v.is_finite())
-                || block.pw_row_scales.iter().any(|&v| !v.is_finite() || v < 0.0)
-                || block.pw_bias.iter().any(|&v| !v.is_finite())
-                || block.norm_gamma.iter().any(|&v| !v.is_finite())
+            if block
+                .dw_bias
+                .iter()
+                .any(|&v| !v.is_finite() || v.abs() > MAX_PARAM_MAG)
+                || block
+                    .pw_row_scales
+                    .iter()
+                    .any(|&v| !v.is_finite() || v < 0.0 || v > MAX_SCALE_MAG)
+                || block
+                    .pw_bias
+                    .iter()
+                    .any(|&v| !v.is_finite() || v.abs() > MAX_PARAM_MAG)
+                || block
+                    .norm_gamma
+                    .iter()
+                    .any(|&v| !v.is_finite() || v.abs() > MAX_PARAM_MAG)
             {
-                return Err(format!("non-finite float in block {b_idx}"));
+                return Err(format!("invalid float in block {b_idx}"));
             }
             out.extend(block.dw_weights.iter().map(|&v| v as u8));
             out.extend_from_slice(&block.dw_scale.to_le_bytes());
@@ -1017,7 +1090,12 @@ impl NeuralContextModel {
         for (dst, &oq) in oov_f32.iter_mut().zip(&self.oov_vec) {
             *dst = (oq as f32) * self.oov_scale;
         }
-        let oov_score = dot_f32_96(&h_ctx, &oov_f32) + self.oov_bias;
+        let raw_oov = dot_f32_96(&h_ctx, &oov_f32) + self.oov_bias;
+        let oov_score = if raw_oov.is_finite() {
+            raw_oov.clamp(-100.0, 100.0)
+        } else {
+            0.0
+        };
 
         let start = ctx_tokens.len().saturating_sub(MAX_CONTEXT_LEN);
         let ctx_slice = &ctx_tokens[start..];
@@ -1031,7 +1109,7 @@ impl NeuralContextModel {
         };
 
         for (k, &cand) in candidates[..count].iter().enumerate() {
-            if let Some((w1, w2_raw)) = cand.split_once(' ') {
+            let raw_score = if let Some((w1, w2_raw)) = cand.split_once(' ') {
                 let w2 = w2_raw.trim();
                 let s1 = self.score_single_encoded(&h_ctx, w1);
                 let mut shifted = [""; MAX_CONTEXT_LEN];
@@ -1041,10 +1119,15 @@ impl NeuralContextModel {
                 shifted[tail_len] = w1;
                 let h_ctx2 = self.encode_context(&shifted[..tail_len + 1]);
                 let s2 = self.score_single_encoded(&h_ctx2, w2);
-                out.scores[k] = 0.5 * (s1 + s2);
+                0.5 * (s1 + s2)
             } else {
-                out.scores[k] = self.score_single_encoded(&h_ctx, cand);
-            }
+                self.score_single_encoded(&h_ctx, cand)
+            };
+            out.scores[k] = if raw_score.is_finite() {
+                raw_score.clamp(-100.0, 100.0)
+            } else {
+                0.0
+            };
         }
 
         out
@@ -2912,9 +2995,24 @@ mod tests {
         let mut bad = bytes.clone();
         bad[20..24].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(NeuralContextModel::from_bytes(&bad).is_err());
+        // Oversized finite scale (> MAX_SCALE_MAG = 1e3)
+        let mut bad = bytes.clone();
+        bad[20..24].copy_from_slice(&1e4f32.to_le_bytes());
+        assert!(NeuralContextModel::from_bytes(&bad).is_err());
+        // Oversized finite oov_bias (abs > MAX_PARAM_MAG = 1e4)
+        let mut bad = bytes.clone();
+        bad[28..32].copy_from_slice(&(-1e5f32).to_le_bytes());
+        assert!(NeuralContextModel::from_bytes(&bad).is_err());
         // Zero oov_scale (must be > 0.0)
         let mut bad = bytes.clone();
         bad[24..28].copy_from_slice(&0.0f32.to_le_bytes());
+        assert!(NeuralContextModel::from_bytes(&bad).is_err());
+        // Bad max_ctx_len (< 9 or > 10)
+        let mut bad = bytes.clone();
+        bad[6] = 8;
+        assert!(NeuralContextModel::from_bytes(&bad).is_err());
+        let mut bad = bytes.clone();
+        bad[6] = 11;
         assert!(NeuralContextModel::from_bytes(&bad).is_err());
         // Truncated payload
         assert!(NeuralContextModel::from_bytes(&bytes[..bytes.len() - 1]).is_err());
@@ -2931,6 +3029,66 @@ mod tests {
         bad_m.vocab_fst = Map::new(bad_fst).unwrap();
         let bad_bytes = bad_m.to_bytes().unwrap();
         assert!(NeuralContextModel::from_bytes(&bad_bytes).is_err());
+    }
+
+    #[test]
+    fn sknc_legacy_ctx_len_10_compat_live_9_slots_and_nan_inf_safety() {
+        assert_eq!(MAX_CONTEXT_LEN, 9);
+        let model = build_synthetic_model(&[
+            "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "the",
+        ]);
+        let bytes = model.to_bytes().unwrap();
+        assert_eq!(bytes[6], 9);
+
+        // Verify all 9 context slots are live in the 2-block dilated conv receptive field:
+        // changing slot 0 (oldest of 9) changes `encode_context`.
+        let ctx_a = [
+            "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota",
+        ];
+        let ctx_b = [
+            "the", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota",
+        ];
+        assert_ne!(model.encode_context(&ctx_a), model.encode_context(&ctx_b));
+
+        // Construct a legacy v1 payload with `max_ctx_len = 10` and 96 trailing dead pos_emb bytes.
+        let vocab_fst_len = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+        let pos_emb_offset = HEADER_BYTES
+            + vocab_fst_len
+            + model.vocab_size * EMBED_DIM
+            + EMBED_DIM * 4
+            + model.vocab_size * 4
+            + AFFIX_BUCKETS * EMBED_DIM
+            + EMBED_DIM * 4
+            + EMBED_DIM
+            + MAX_CONTEXT_LEN * EMBED_DIM;
+        let mut legacy = Vec::with_capacity(bytes.len() + EMBED_DIM);
+        legacy.extend_from_slice(&bytes[..pos_emb_offset]);
+        legacy.extend(std::iter::repeat_n(0x7Fu8, EMBED_DIM)); // dead 10th slot
+        legacy.extend_from_slice(&bytes[pos_emb_offset..]);
+        legacy[6] = 10;
+
+        let decoded_legacy =
+            NeuralContextModel::from_bytes(&legacy).expect("legacy max_ctx_len=10 must load");
+        assert_eq!(
+            decoded_legacy.encode_context(&ctx_a),
+            model.encode_context(&ctx_a)
+        );
+        // Re-serializing writes max_ctx_len = 9.
+        assert_eq!(decoded_legacy.to_bytes().unwrap()[6], 9);
+
+        // Runtime NaN/Inf sanitization even if in-memory weights are extreme:
+        let mut extreme = model.clone();
+        extreme.oov_scale = 1e35;
+        extreme.oov_bias = 1e38;
+        extreme.word_biases[0] = f32::NAN;
+        extreme.blocks[0].dw_scale = 1e35;
+        extreme.blocks[0].pw_row_scales = [1e35; EMBED_DIM];
+        extreme.blocks[1].norm_gamma = [f32::INFINITY; EMBED_DIM];
+        let scores = extreme.score_candidates(&ctx_a, &["alpha", "beta", "alpha beta"]);
+        assert!(scores.oov_score.is_finite());
+        for &s in scores.as_slice() {
+            assert!(s.is_finite(), "expected finite score, got {s}");
+        }
     }
 
     #[test]

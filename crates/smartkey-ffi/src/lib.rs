@@ -2247,4 +2247,48 @@ mod tests {
         unsafe { smartkey_engine_free(eng) };
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn ffi_new_with_lexicon_bytes_preserves_in_memory_pack_across_reload_dicts() {
+        let dir = std::env::temp_dir().join(format!(
+            "smartkey_ffi_lexbytes_{}_{}",
+            std::process::id(),
+            smartkey_core::event_log::current_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rules = dir.join("rules.toml");
+        let state = dir.join("state.json");
+        std::fs::write(&rules, "[diagnostics]\ntrace_log = false\n").unwrap();
+
+        let en_bytes = include_bytes!("../../smartkey-core/assets/en_lexicon.skdict");
+        let c_rules = CString::new(rules.to_str().unwrap()).unwrap();
+        let c_state = CString::new(state.to_str().unwrap()).unwrap();
+        let eng = unsafe {
+            smartkey_engine_new_with_lexicon_bytes(
+                en_bytes.as_ptr(),
+                en_bytes.len(),
+                c_rules.as_ptr(),
+                c_state.as_ptr(),
+                SMARTKEY_PRESET_BALANCED,
+            )
+        };
+        assert!(!eng.is_null());
+
+        std::fs::write(&rules, "[diagnostics]\ntrace_log = true\n").unwrap();
+        assert!(unsafe { smartkey_engine_reload_dicts(eng) });
+        assert!(unsafe { smartkey_engine_is_trace_enabled(eng) });
+
+        let mut langs_buf = [0 as c_char; 64];
+        let lang_count =
+            unsafe { smartkey_engine_get_data_langs(eng, langs_buf.as_mut_ptr(), langs_buf.len()) };
+        assert_eq!(lang_count, 1);
+        let langs_str = unsafe { CStr::from_ptr(langs_buf.as_ptr()) }
+            .to_str()
+            .unwrap();
+        assert_eq!(langs_str, "en");
+
+        unsafe { smartkey_engine_free(eng) };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

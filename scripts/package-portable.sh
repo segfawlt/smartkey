@@ -73,6 +73,10 @@ if [ "${USE_CONTAINER}" -eq 1 ]; then
     "${RUNTIME}" run --rm \
         -e HOST_UID="$(id -u)" \
         -e HOST_GID="$(id -g)" \
+        -e ARCH="${ARCH}" \
+        -e GLIBC_CAP="${GLIBC_CAP}" \
+        -e PKGNAME="${PKGNAME}" \
+        -e PKGVER="${PKGVER}" \
         -v "${ROOT}:/work" \
         -w /work \
         "${CONTAINER_IMAGE}" \
@@ -87,10 +91,10 @@ if [ "${USE_CONTAINER}" -eq 1 ]; then
             fi
             export PATH="$HOME/.cargo/bin:$PATH"
             export CARGO_TARGET_DIR=/tmp/smartkey-target
-            SMARTKEY_BUILD_DIR=/tmp/smartkey-cmake ./scripts/package-portable.sh --arch "'"${ARCH}"'" --max-glibc "'"${GLIBC_CAP}"'"
+            SMARTKEY_BUILD_DIR=/tmp/smartkey-cmake ./scripts/package-portable.sh --arch "${ARCH}" --max-glibc "${GLIBC_CAP}"
             chown "${HOST_UID}:${HOST_GID}" \
-                "/work/dist/'"${PKGNAME}-${PKGVER}-${ARCH}"'.tar.zst" \
-                "/work/dist/'"${PKGNAME}-${PKGVER}-${ARCH}"'.tar.zst.sha256"
+                "/work/dist/${PKGNAME}-${PKGVER}-${ARCH}.tar.zst" \
+                "/work/dist/${PKGNAME}-${PKGVER}-${ARCH}.tar.zst.sha256"
         '
     exit 0
 fi

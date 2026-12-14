@@ -48,30 +48,42 @@ done
 
 "${SCRIPT_DIR}/fetch-fcitx5-sdk.sh"
 
-KEYSTORE_DIR="${ANDROID_ROOT}/.keystore"
-KEYSTORE_FILE="${SIGN_KEY_FILE:-${KEYSTORE_DIR}/smartkey-plugin.jks}"
-KEY_ALIAS="${SIGN_KEY_ALIAS:-smartkey}"
-KEY_PWD="${SIGN_KEY_PWD:-smartkey}"
+if [ "${BUILD_MODE}" != "debug" ]; then
+    if [ -z "${SIGN_KEY_PWD:-}" ]; then
+        echo "error: SIGN_KEY_PWD must be set for release builds (pass --debug-only for debug builds)" >&2
+        exit 1
+    fi
 
-if [ ! -f "${KEYSTORE_FILE}" ]; then
-    mkdir -p "$(dirname "${KEYSTORE_FILE}")"
-    keytool -genkeypair \
-        -keystore "${KEYSTORE_FILE}" \
-        -storepass "${KEY_PWD}" \
-        -keypass "${KEY_PWD}" \
-        -alias "${KEY_ALIAS}" \
-        -keyalg RSA \
-        -keysize 2048 \
-        -validity 10000 \
-        -dname "CN=SmartKey Plugin, O=SmartKey, C=US" \
-        >/dev/null 2>&1
+    KEYSTORE_DIR="${ANDROID_ROOT}/.keystore"
+    KEYSTORE_FILE="${SIGN_KEY_FILE:-${KEYSTORE_DIR}/smartkey-plugin.jks}"
+    KEY_ALIAS="${SIGN_KEY_ALIAS:-smartkey}"
+    KEY_PWD="${SIGN_KEY_PWD}"
+
+    if [ -n "${SIGN_KEY_FILE:-}" ] && [ ! -f "${KEYSTORE_FILE}" ]; then
+        echo "error: SIGN_KEY_FILE not found: ${KEYSTORE_FILE}" >&2
+        exit 1
+    fi
+
+    if [ ! -f "${KEYSTORE_FILE}" ]; then
+        mkdir -p "$(dirname "${KEYSTORE_FILE}")"
+        keytool -genkeypair \
+            -keystore "${KEYSTORE_FILE}" \
+            -storepass "${KEY_PWD}" \
+            -keypass "${KEY_PWD}" \
+            -alias "${KEY_ALIAS}" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=SmartKey Plugin, O=SmartKey, C=US" \
+            >/dev/null 2>&1
+    fi
+
+    export SIGN_KEY_FILE="${KEYSTORE_FILE}"
+    export SIGN_KEY_PWD="${KEY_PWD}"
+    export SIGN_KEY_ALIAS="${KEY_ALIAS}"
 fi
-
-export SIGN_KEY_FILE="${KEYSTORE_FILE}"
-export SIGN_KEY_PWD="${KEY_PWD}"
-export SIGN_KEY_ALIAS="${KEY_ALIAS}"
 export BUILD_COMMIT_HASH="${BUILD_COMMIT_HASH:-$(git -C "${REPO_ROOT}" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)}"
-export BUILD_VERSION_NAME="${BUILD_VERSION_NAME:-0.4.1}"
+export BUILD_VERSION_NAME="${BUILD_VERSION_NAME:-0.4.2}"
 
 GRADLE_TASKS=()
 case "${BUILD_MODE}" in

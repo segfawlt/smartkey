@@ -238,6 +238,33 @@ fn build_apps_sections<'a>(app: &'a App, sections: &mut Vec<Element<'a, Message>
                 ];
                 let selected = opts.iter().find(|o| o.profile == *chosen).cloned();
                 let name_owned = app_name.clone();
+                let picker: Element<'_, Message> = if locked {
+                    let current_label = selected
+                        .as_ref()
+                        .map(|o| o.label.clone())
+                        .unwrap_or_else(|| "Built-in".to_string());
+                    let locked_box = container(typo::body_13(current_label).color(p.muted))
+                        .padding([6, 10])
+                        .width(140)
+                        .style(segmented_track_fn(p))
+                        .into();
+                    maybe_locked_tooltip(
+                        p,
+                        locked_box,
+                        true,
+                        "Fix rules.toml syntax error to unlock edits",
+                    )
+                } else {
+                    pick_list(opts, selected, move |opt| Message::SetAppProfile {
+                        app: name_owned.clone(),
+                        profile: opt.profile,
+                    })
+                    .padding([6, 10])
+                    .text_size(typo::INPUT_SIZE)
+                    .width(140)
+                    .style(pick_list_style(p))
+                    .into()
+                };
 
                 let app_row = container(
                     row![
@@ -251,14 +278,7 @@ fn build_apps_sections<'a>(app: &'a App, sections: &mut Vec<Element<'a, Message>
                         ]
                         .spacing(2)
                         .width(Fill),
-                        pick_list(opts, selected, move |opt| Message::SetAppProfile {
-                            app: name_owned.clone(),
-                            profile: opt.profile,
-                        })
-                        .padding([6, 10])
-                        .text_size(typo::INPUT_SIZE)
-                        .width(140)
-                        .style(pick_list_style(p)),
+                        picker,
                     ]
                     .spacing(12)
                     .align_y(Alignment::Center),
@@ -683,4 +703,50 @@ fn render_setting_row<'a>(
     .width(Fill)
     .padding([10, 14])
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::LaunchConfig;
+    use smartkey_ui::types::Screen;
+    use std::path::PathBuf;
+
+    fn mk_settings_app(parse_locked: bool) -> App {
+        let dir = std::env::temp_dir().join(format!(
+            "smartkey_gui_settings_test_{}_{}",
+            std::process::id(),
+            if parse_locked { "locked" } else { "unlocked" }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut app, _) = App::new(LaunchConfig {
+            config_dir: PathBuf::from(&dir),
+            log_dir: dir.join("logs"),
+            scale_override: Some(1.0),
+            initial_screen: Screen::Settings,
+        });
+        app.settings_tab = SettingsTab::Apps;
+        app.snapshot.parse_locked = parse_locked;
+        app.snapshot.settings_rows = vec![
+            SettingsRow::Header("Apps you typed in recently"),
+            SettingsRow::App {
+                app: "firefox".to_string(),
+                profile: AppProfile::Browser,
+                reason: "browser",
+                chosen: None,
+            },
+        ];
+        let _ = std::fs::remove_dir_all(&dir);
+        app
+    }
+
+    #[test]
+    fn apps_settings_renders_both_locked_and_unlocked_states() {
+        let locked_app = mk_settings_app(true);
+        let _ = view(&locked_app);
+
+        let unlocked_app = mk_settings_app(false);
+        let _ = view(&unlocked_app);
+    }
 }

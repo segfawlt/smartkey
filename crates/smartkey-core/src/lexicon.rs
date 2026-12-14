@@ -949,8 +949,6 @@ impl PackLexicon {
                         syllable_dict.push(syl);
                     }
                     r.finish()?;
-                    syllable_dict.sort_unstable();
-                    syllable_dict.dedup();
                 }
                 TAG_SOURCE_MANIFEST => {
                     source_manifest = parse_source_manifest_payload(payload)?;
@@ -998,8 +996,13 @@ impl PackLexicon {
                     }
                     r.finish()?;
                 }
-                TAG_GBDT_MODEL => {
+                TAG_GBDT_MODEL if !payload.is_empty() => {
+                    crate::reranker::MonotonicGbdt::from_bytes(payload)
+                        .map_err(|_| LexiconError::CorruptSection("GBDT_MODEL"))?;
                     gbdt_model = payload.to_vec();
+                }
+                TAG_GBDT_MODEL => {
+                    gbdt_model.clear();
                 }
                 TAG_NEURAL_MODEL if !payload.is_empty() => {
                     neural_model = Some(
@@ -1043,10 +1046,48 @@ impl PackLexicon {
         typo_pool: Cow<'static, [u8]>,
         parsed: ParsedSections,
     ) -> Result<Self, LexiconError> {
+        if parsed.bigram_keys.len() != parsed.bigram_scores.len()
+            || !parsed.bigram_keys.windows(2).all(|w| w[0] < w[1])
+        {
+            return Err(LexiconError::CorruptSection("BIGRAMS"));
+        }
+        let trigram_key = |entry: &[u8; 6]| -> u64 {
+            let mut buf = [0u8; 8];
+            buf[..6].copy_from_slice(entry);
+            u64::from_le_bytes(buf) >> 6
+        };
+        if !parsed
+            .trigram_entries
+            .windows(2)
+            .all(|w| trigram_key(&w[0]) < trigram_key(&w[1]))
+        {
+            return Err(LexiconError::CorruptSection("TRIGRAMS"));
+        }
+        if !parsed.syllable_dict.windows(2).all(|w| w[0] < w[1]) {
+            return Err(LexiconError::CorruptSection("SYLLABLE_DICT"));
+        }
         if !parsed.syllable_freqs.is_empty()
             && parsed.syllable_freqs.len() != parsed.syllable_dict.len()
         {
             return Err(LexiconError::CorruptSection("SYLLABLE_FREQS"));
+        }
+        if parsed.syllable_bigram_keys.len() != parsed.syllable_bigram_scores.len()
+            || !parsed.syllable_bigram_keys.windows(2).all(|w| w[0] < w[1])
+        {
+            return Err(LexiconError::CorruptSection("SYLLABLE_BIGRAMS"));
+        }
+        if !parsed.syllable_bigram_keys.is_empty() {
+            if parsed.syllable_dict.is_empty() {
+                return Err(LexiconError::CorruptSection("SYLLABLE_BIGRAMS"));
+            }
+            let n_syls = parsed.syllable_dict.len();
+            if parsed
+                .syllable_bigram_keys
+                .iter()
+                .any(|&k| ((k >> 16) as usize) >= n_syls || ((k & 0xFFFF) as usize) >= n_syls)
+            {
+                return Err(LexiconError::CorruptSection("SYLLABLE_BIGRAMS"));
+            }
         }
 
         let words_fst = Map::new(words_cow)?;
@@ -1447,9 +1488,9 @@ impl PackLexicon {
         while let Some((k, packed)) = stream.next() {
             let offset = (packed & 0xFFFF_FFFF) as usize;
             let len = (packed >> 32) as usize;
-            let targets = self
-                .typo_pool
-                .get(offset..offset + len)
+            let targets = offset
+                .checked_add(len)
+                .and_then(|end| self.typo_pool.get(offset..end))
                 .and_then(|b| std::str::from_utf8(b).ok())
                 .unwrap_or_default()
                 .to_string();
@@ -2252,18 +2293,21 @@ dictionary=main:en_us,locale=en_US
             default_variant_idx: 0,
             feature_flags: 0,
         };
+        let dummy_gbdt = crate::reranker::MonotonicGbdt::neutral()
+            .to_bytes()
+            .unwrap();
         let bytes = serialize_skdict_v3(&SkdictV3Payload {
             header: &hdr,
             words_fst: &wb.into_inner().unwrap(),
             trigrams: &[packed_tg],
-            gbdt_model: b"GBDT_DUMMY",
+            gbdt_model: &dummy_gbdt,
             ..Default::default()
         });
         let lex = PackLexicon::from_owned_bytes(bytes).unwrap();
         assert_eq!(lex.trigram_count(), 1);
         assert!((lex.trigram_score("quick", "brown", "fox") - (42.0 / 63.0)).abs() < 1e-6);
         assert_eq!(lex.trigram_score("quick", "brown", "over"), 0.0);
-        assert_eq!(lex.gbdt_model(), b"GBDT_DUMMY");
+        assert_eq!(lex.gbdt_model(), dummy_gbdt.as_slice());
 
         // VI canonicalization + TAG_SYLLABLE_FREQS + TAG_SYLLABLE_BIGRAMS
         let mut syls = vec![
@@ -2395,5 +2439,125 @@ dictionary=main:en_us,locale=en_US
             PackLexicon::from_owned_bytes(corrupt),
             Err(LexiconError::CorruptSection("NEURAL_MODEL"))
         ));
+    }
+
+    #[test]
+    fn skdict_v3_validates_sorted_tables_gbdt_and_dump_typos_checked_add() {
+        let hdr = PackHeader {
+            lang: "vi".to_string(),
+            pack_version: [0, 4, 2],
+            tier: PackTier::ImeBridge,
+            variants: vec!["vi".to_string()],
+            freq_slots: vec![0x01],
+            default_variant_idx: 0,
+            feature_flags: 0,
+        };
+
+        // 1. Unsorted or duplicate SYLLABLE_DICT must be rejected without mutating/desyncing freqs:
+        let unsorted_syls = vec!["ba".to_string(), "an".to_string()];
+        let img = serialize_skdict_v3(&SkdictV3Payload {
+            header: &hdr,
+            syllable_dict: &unsorted_syls,
+            syllable_freqs: &[100, 200],
+            ..Default::default()
+        });
+        assert!(matches!(
+            PackLexicon::from_owned_bytes(img),
+            Err(LexiconError::CorruptSection("SYLLABLE_DICT"))
+        ));
+
+        let dup_syls = vec!["an".to_string(), "an".to_string()];
+        let img = serialize_skdict_v3(&SkdictV3Payload {
+            header: &hdr,
+            syllable_dict: &dup_syls,
+            syllable_freqs: &[100, 200],
+            ..Default::default()
+        });
+        assert!(matches!(
+            PackLexicon::from_owned_bytes(img),
+            Err(LexiconError::CorruptSection("SYLLABLE_DICT"))
+        ));
+
+        // 2. SYLLABLE_BIGRAMS referencing out-of-bounds index or empty syllable_dict must fail:
+        let mut bad_sbg = BTreeMap::new();
+        bad_sbg.insert((1u32 << 16) | 5u32, 120u8);
+        let img = serialize_skdict_v3(&SkdictV3Payload {
+            header: &hdr,
+            syllable_dict: &["an".to_string(), "ba".to_string()],
+            syllable_freqs: &[100, 200],
+            syllable_bigrams: &bad_sbg,
+            ..Default::default()
+        });
+        assert!(matches!(
+            PackLexicon::from_owned_bytes(img),
+            Err(LexiconError::CorruptSection("SYLLABLE_BIGRAMS"))
+        ));
+
+        let img_empty_syl = serialize_skdict_v3(&SkdictV3Payload {
+            header: &hdr,
+            syllable_bigrams: &bad_sbg,
+            ..Default::default()
+        });
+        assert!(matches!(
+            PackLexicon::from_owned_bytes(img_empty_syl),
+            Err(LexiconError::CorruptSection("SYLLABLE_BIGRAMS"))
+        ));
+
+        // 3. Invalid TAG_GBDT_MODEL must be rejected at load time:
+        let bad_gbdt = serialize_skdict_v3(&SkdictV3Payload {
+            header: &hdr,
+            gbdt_model: b"BAD_GBDT",
+            ..Default::default()
+        });
+        assert!(matches!(
+            PackLexicon::from_owned_bytes(bad_gbdt),
+            Err(LexiconError::CorruptSection("GBDT_MODEL"))
+        ));
+
+        // 4. Unsorted/duplicate TRIGRAMS and BIGRAMS must be rejected:
+        let tg = |a: u64, b: u64, c: u64| -> [u8; 6] {
+            ((a << 34) | (b << 20) | (c << 6) | 10u64).to_le_bytes()[0..6]
+                .try_into()
+                .unwrap()
+        };
+        let bad_tg = serialize_skdict_v3(&SkdictV3Payload {
+            header: &hdr,
+            trigrams: &[tg(1, 2, 4), tg(1, 2, 3)],
+            ..Default::default()
+        });
+        assert!(matches!(
+            PackLexicon::from_owned_bytes(bad_tg),
+            Err(LexiconError::CorruptSection("TRIGRAMS"))
+        ));
+
+        // Craft raw unsorted BIGRAMS TLV directly:
+        let mut raw_bg_payload = Vec::new();
+        raw_bg_payload.extend_from_slice(&2u32.to_le_bytes());
+        raw_bg_payload.extend_from_slice(&20u32.to_le_bytes());
+        raw_bg_payload.push(100);
+        raw_bg_payload.extend_from_slice(&10u32.to_le_bytes());
+        raw_bg_payload.push(100);
+        let mut bad_bg = serialize_skdict_v3(&SkdictV3Payload {
+            header: &hdr,
+            ..Default::default()
+        });
+        write_tlv_section(&mut bad_bg, TAG_BIGRAMS, &raw_bg_payload);
+        assert!(matches!(
+            PackLexicon::from_owned_bytes(bad_bg),
+            Err(LexiconError::CorruptSection("BIGRAMS"))
+        ));
+
+        // 5. dump_typos must not overflow/panic on crafted u64::MAX offset+len:
+        let mut tb = MapBuilder::memory();
+        tb.insert(b"badtypo", u64::MAX).unwrap();
+        let bad_typos_img = serialize_skdict_v3(&SkdictV3Payload {
+            header: &hdr,
+            typos_fst: &tb.into_inner().unwrap(),
+            typo_pool: b"ok",
+            ..Default::default()
+        });
+        let lex_bad_typo = PackLexicon::from_owned_bytes(bad_typos_img).unwrap();
+        let dumped = lex_bad_typo.dump_typos();
+        assert_eq!(dumped, vec![("badtypo".to_string(), String::new())]);
     }
 }

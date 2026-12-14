@@ -2110,8 +2110,8 @@ impl App {
                     if self.screen == Screen::Activity
                         && self.activity_layout == ActivityLayout::Split
                     {
-                        for p in 0..4 {
-                            if point_in(ev.column, ev.row, r.split_boxes[p]) {
+                        for (p, &box_rect) in r.split_boxes.iter().enumerate() {
+                            if point_in(ev.column, ev.row, box_rect) {
                                 self.focus_sidebar = false;
                                 self.activity_pane = ActivityPane::from_index(p);
                                 break;
@@ -2128,8 +2128,8 @@ impl App {
                     if self.screen == Screen::Activity
                         && self.activity_layout == ActivityLayout::Split
                     {
-                        for p in 0..4 {
-                            if point_in(ev.column, ev.row, r.split_boxes[p]) {
+                        for (p, &box_rect) in r.split_boxes.iter().enumerate() {
+                            if point_in(ev.column, ev.row, box_rect) {
                                 self.focus_sidebar = false;
                                 self.activity_pane = ActivityPane::from_index(p);
                                 break;

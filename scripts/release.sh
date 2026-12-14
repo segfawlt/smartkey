@@ -234,8 +234,15 @@ cleanup() {
                 README.md \
                 adapters/fcitx5-smartkey/CMakeLists.txt \
                 adapters/ibus-smartkey/CMakeLists.txt \
+                adapters/android-fcitx5/app/src/main/cpp/CMakeLists.txt \
+                adapters/android-fcitx5/app/src/main/fcitx5/addon/smartkey.conf \
+                adapters/android-fcitx5/gradle.properties \
+                adapters/android-fcitx5/scripts/build-apk.sh \
                 crates/smartkey-ffi/include/smartkey.h \
+                crates/smartkey-gui/Cargo.toml \
+                crates/smartkey-gui/Cargo.lock \
                 packaging/arch/PKGBUILD \
+                packaging/arch/PKGBUILD-gui \
                 packaging/arch/PKGBUILD-ibus >/dev/null 2>&1 || true
         fi
     fi
@@ -307,19 +314,26 @@ if [ "${NEW_VER}" != "${CURRENT_VER}" ]; then
     echo "Bumping version across workspace manifests to ${NEW_VER}..."
     MODIFIED_FILES=1
     sed -i "0,/^version = \".*\"/s//version = \"${NEW_VER}\"/" "${ROOT}/Cargo.toml"
+    sed -i "0,/^version = \".*\"/s//version = \"${NEW_VER}\"/" "${ROOT}/crates/smartkey-gui/Cargo.toml"
     sed -i -E "s/(fcitx5-smartkey|smartkey|smartkey-dict-en|smartkey-dict-vi)-[0-9]+\.[0-9]+\.[0-9]+-/\1-${NEW_VER}-/g" "${ROOT}/README.md"
     sed -i "s/^project(fcitx5-smartkey VERSION [^ ]* LANGUAGES CXX)/project(fcitx5-smartkey VERSION ${NEW_VER} LANGUAGES CXX)/" "${ROOT}/adapters/fcitx5-smartkey/CMakeLists.txt"
     if [ -f "${ROOT}/adapters/ibus-smartkey/CMakeLists.txt" ]; then
         sed -i "s/^project(ibus-smartkey VERSION [^ ]* LANGUAGES CXX)/project(ibus-smartkey VERSION ${NEW_VER} LANGUAGES CXX)/" "${ROOT}/adapters/ibus-smartkey/CMakeLists.txt"
     fi
+    sed -i "s/^project(fcitx5-android-plugin-smartkey VERSION [^ ]* LANGUAGES CXX)/project(fcitx5-android-plugin-smartkey VERSION ${NEW_VER} LANGUAGES CXX)/" "${ROOT}/adapters/android-fcitx5/app/src/main/cpp/CMakeLists.txt"
+    sed -i "s/^Version=.*/Version=${NEW_VER}/" "${ROOT}/adapters/android-fcitx5/app/src/main/fcitx5/addon/smartkey.conf"
+    sed -i "s/^buildVersionName=.*/buildVersionName=${NEW_VER}/" "${ROOT}/adapters/android-fcitx5/gradle.properties"
+    sed -i "s/^export BUILD_VERSION_NAME=\"\\\${BUILD_VERSION_NAME:-[^}]*}\"/export BUILD_VERSION_NAME=\"\\\${BUILD_VERSION_NAME:-${NEW_VER}}\"/" "${ROOT}/adapters/android-fcitx5/scripts/build-apk.sh"
     sed -i "s/^ \* SmartKey C\/C++ FFI Header (v[^)]*)/ * SmartKey C\/C++ FFI Header (v${NEW_VER})/" "${ROOT}/crates/smartkey-ffi/include/smartkey.h"
     sed -i -e "s/^pkgver=.*/pkgver=${NEW_VER}/" -e "s/^pkgrel=.*/pkgrel=1/" "${ROOT}/packaging/arch/PKGBUILD"
+    sed -i -e "s/^pkgver=.*/pkgver=${NEW_VER}/" -e "s/^pkgrel=.*/pkgrel=1/" "${ROOT}/packaging/arch/PKGBUILD-gui"
     if [ -f "${ROOT}/packaging/arch/PKGBUILD-ibus" ]; then
         sed -i -e "s/^pkgver=.*/pkgver=${NEW_VER}/" -e "s/^pkgrel=.*/pkgrel=1/" "${ROOT}/packaging/arch/PKGBUILD-ibus"
     fi
 
     "${SCRIPT_DIR}/check-versions.sh"
     cargo metadata --format-version 1 --manifest-path "${ROOT}/Cargo.toml" >/dev/null
+    cargo update -p smartkey-gui -p smartkey-core -p smartkey-ui --offline --manifest-path "${ROOT}/crates/smartkey-gui/Cargo.toml"
 else
     "${SCRIPT_DIR}/check-versions.sh"
 fi
@@ -334,8 +348,15 @@ if [ "${NEW_VER}" != "${CURRENT_VER}" ]; then
         Cargo.lock \
         README.md \
         adapters/fcitx5-smartkey/CMakeLists.txt \
+        adapters/android-fcitx5/app/src/main/cpp/CMakeLists.txt \
+        adapters/android-fcitx5/app/src/main/fcitx5/addon/smartkey.conf \
+        adapters/android-fcitx5/gradle.properties \
+        adapters/android-fcitx5/scripts/build-apk.sh \
         crates/smartkey-ffi/include/smartkey.h \
-        packaging/arch/PKGBUILD
+        crates/smartkey-gui/Cargo.toml \
+        crates/smartkey-gui/Cargo.lock \
+        packaging/arch/PKGBUILD \
+        packaging/arch/PKGBUILD-gui
     for optional_ibus_file in adapters/ibus-smartkey/CMakeLists.txt packaging/arch/PKGBUILD-ibus; do
         if git -C "${ROOT}" ls-files --error-unmatch "${optional_ibus_file}" >/dev/null 2>&1; then
             git -C "${ROOT}" add -- "${optional_ibus_file}"

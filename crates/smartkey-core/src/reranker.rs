@@ -13,6 +13,10 @@ pub const NUM_FEATURES_V1: usize = 22;
 pub const NUM_FEATURES: usize = 25;
 pub const MAX_TREES: usize = 32;
 pub const MAX_DEPTH: usize = 4;
+const MAX_BASE_SCORE_ABS: f32 = 100.0;
+const MAX_LEARNING_RATE: f32 = 10.0;
+const MAX_LEAF_ABS: f32 = 100.0;
+const MAX_THRESHOLD_ABS: f32 = 1e4;
 
 pub type FeatureVec = [f32; NUM_FEATURES];
 
@@ -75,10 +79,17 @@ impl MonotonicTree {
         for _ in 0..self.nodes.len() {
             let node = self.nodes[idx];
             if node.feature_idx < 0 {
-                return node.threshold_or_leaf;
+                return if node.threshold_or_leaf.is_finite() {
+                    node.threshold_or_leaf
+                } else {
+                    0.0
+                };
             }
             let f_idx = node.feature_idx as usize;
             let val = features.get(f_idx).copied().unwrap_or(0.0);
+            if !val.is_finite() || !node.threshold_or_leaf.is_finite() {
+                return 0.0;
+            }
             let next = if val <= node.threshold_or_leaf {
                 node.left_child as usize
             } else {
@@ -117,11 +128,27 @@ impl MonotonicGbdt {
 
     #[inline]
     pub fn predict(&self, features: &FeatureVec) -> f32 {
-        let mut sum = self.base_score;
+        let mut sum = if self.base_score.is_finite() {
+            self.base_score
+        } else {
+            0.0
+        };
+        let lr = if self.learning_rate.is_finite() {
+            self.learning_rate
+        } else {
+            0.0
+        };
         for tree in &self.trees {
-            sum += self.learning_rate * tree.eval(features);
+            let t = tree.eval(features);
+            if t.is_finite() {
+                sum += lr * t;
+            }
         }
-        sum
+        if sum.is_finite() {
+            sum
+        } else {
+            0.0
+        }
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
@@ -175,8 +202,13 @@ impl MonotonicGbdt {
         }
         let base_score = f32::from_le_bytes(bytes[8..12].try_into().unwrap());
         let learning_rate = f32::from_le_bytes(bytes[12..16].try_into().unwrap());
-        if !base_score.is_finite() || !learning_rate.is_finite() {
-            return Err("non-finite reranker header float".to_string());
+        if !base_score.is_finite()
+            || base_score.abs() > MAX_BASE_SCORE_ABS
+            || !learning_rate.is_finite()
+            || learning_rate < 0.0
+            || learning_rate > MAX_LEARNING_RATE
+        {
+            return Err("invalid or out-of-bounds reranker header float".to_string());
         }
 
         let mut cursor = 16usize;
@@ -209,6 +241,18 @@ impl MonotonicGbdt {
                 }
                 if feature_idx < -1 || feature_idx >= num_features as i8 {
                     return Err(format!("invalid feature_idx {feature_idx} in tree {t_idx}"));
+                }
+                if feature_idx < 0 && threshold_or_leaf.abs() > MAX_LEAF_ABS {
+                    return Err(format!(
+                        "leaf magnitude {} exceeds bound {MAX_LEAF_ABS} in tree {t_idx}",
+                        threshold_or_leaf
+                    ));
+                }
+                if feature_idx >= 0 && threshold_or_leaf.abs() > MAX_THRESHOLD_ABS {
+                    return Err(format!(
+                        "threshold magnitude {} exceeds bound {MAX_THRESHOLD_ABS} in tree {t_idx}",
+                        threshold_or_leaf
+                    ));
                 }
                 if feature_idx >= 0
                     && ((left_child as usize) >= node_count
@@ -849,5 +893,94 @@ mod tests {
             cfg!(feature = "bundled-en"),
             "bundled_en_reranker presence must match bundled-en feature flag"
         );
+    }
+
+    #[test]
+    fn test_gbdt_bounds_and_nan_feature_safety() {
+        let valid_tree = MonotonicTree {
+            nodes: vec![
+                FlatNode {
+                    feature_idx: 0,
+                    threshold_or_leaf: 0.5,
+                    left_child: 1,
+                    right_child: 2,
+                },
+                FlatNode {
+                    feature_idx: -1,
+                    threshold_or_leaf: -0.4,
+                    left_child: 0,
+                    right_child: 0,
+                },
+                FlatNode {
+                    feature_idx: -1,
+                    threshold_or_leaf: 0.8,
+                    left_child: 0,
+                    right_child: 0,
+                },
+            ],
+        };
+
+        // NaN or Inf feature must return 0.0 instead of routing to right_child (0.8).
+        let mut nan_feat = [0.0f32; NUM_FEATURES];
+        nan_feat[0] = f32::NAN;
+        assert_eq!(valid_tree.eval(&nan_feat), 0.0);
+        nan_feat[0] = f32::INFINITY;
+        assert_eq!(valid_tree.eval(&nan_feat), 0.0);
+
+        let model = MonotonicGbdt {
+            version: RERANKER_VERSION,
+            max_depth: 1,
+            num_features: NUM_FEATURES as u8,
+            base_score: 0.25,
+            learning_rate: 0.5,
+            trees: vec![valid_tree],
+        };
+        // Base score stays intact while NaN tree contribution becomes 0.0.
+        assert!((model.predict(&nan_feat) - 0.25).abs() < 1e-6);
+
+        // Out-of-bounds header and node floats must be rejected by from_bytes:
+        for (base_score, lr, thresh, leaf) in [
+            (101.0, 0.1, 0.5, 0.2),
+            (0.0, -0.1, 0.5, 0.2),
+            (0.0, 10.5, 0.5, 0.2),
+            (0.0, 0.1, 1e5, 0.2),
+            (0.0, 0.1, 0.5, 101.0),
+            (0.0, 0.1, 0.5, -101.0),
+        ] {
+            let bad = MonotonicGbdt {
+                version: RERANKER_VERSION,
+                max_depth: 1,
+                num_features: NUM_FEATURES as u8,
+                base_score,
+                learning_rate: lr,
+                trees: vec![MonotonicTree {
+                    nodes: vec![
+                        FlatNode {
+                            feature_idx: 0,
+                            threshold_or_leaf: thresh,
+                            left_child: 1,
+                            right_child: 2,
+                        },
+                        FlatNode {
+                            feature_idx: -1,
+                            threshold_or_leaf: leaf,
+                            left_child: 0,
+                            right_child: 0,
+                        },
+                        FlatNode {
+                            feature_idx: -1,
+                            threshold_or_leaf: 0.0,
+                            left_child: 0,
+                            right_child: 0,
+                        },
+                    ],
+                }],
+            };
+            let bytes = bad.to_bytes().unwrap();
+            assert!(
+                MonotonicGbdt::from_bytes(&bytes).is_err(),
+                "expected rejection for base={base_score} lr={lr} thresh={thresh} leaf={leaf}"
+            );
+        }
     }
 }

@@ -438,6 +438,9 @@ impl LatinScorer {
             if let Some(ns) = &neural_scores {
                 let s_cand = ns.scores[idx];
                 let s_typed = ns.scores[cand_len];
+                if !s_cand.is_finite() || !s_typed.is_finite() || !ns.oov_score.is_finite() {
+                    continue;
+                }
                 let neural_margin = s_cand - s_typed;
                 let neural_vs_oov = s_cand - ns.oov_score;
 
@@ -465,14 +468,18 @@ impl LatinScorer {
                     let e_typed = (s_typed - max_s).exp();
                     let e_oov = (ns.oov_score - max_s).exp();
                     let denom = e_cand + e_typed + e_oov;
-                    (e_cand / denom, e_typed / denom)
+                    if denom.is_finite() && denom > 0.0 {
+                        (e_cand / denom, e_typed / denom)
+                    } else {
+                        (0.0, 0.0)
+                    }
                 };
                 let rank = if guard3_ok {
                     bg
                 } else {
                     0.5 + neural_margin * 0.1
                 };
-                if best.as_ref().is_none_or(|b| rank > b.3) {
+                if rank.is_finite() && best.as_ref().is_none_or(|b| rank > b.3) {
                     best = Some((cand.to_string(), cand_score, typed_score, rank));
                 }
             } else {
@@ -641,6 +648,7 @@ impl LatinScorer {
         let sentence_cap =
             ctx.at_sentence_start && config.auto_capitalize_sentence && !ctx.suppress_sentence_cap;
         let cap_initial = user_title_case || sentence_cap;
+        let explicit_title_case = user_title_case && !ctx.at_sentence_start;
         let core_lower = core.to_lowercase();
         let prev_lower = ctx.prev_word.map(|p| p.to_lowercase());
         let prev2_lower = ctx.prev2_word.map(|p| p.to_lowercase());
@@ -831,7 +839,7 @@ impl LatinScorer {
             }
             let allow_personal_case_upgrade = in_personal
                 && !shift_slip_fixed
-                && (is_mixed_case_word || (user_title_case && !ctx.at_sentence_start))
+                && (is_mixed_case_word || explicit_title_case)
                 && allows_personal_proper_case(Some(&self.lexicon), &core_lower, &core)
                 && rules
                     .lookup_personal_canonical(&core_lower)
@@ -1084,7 +1092,7 @@ impl LatinScorer {
                     );
                 }
             }
-            let allow_title_case_learn = user_title_case
+            let allow_title_case_learn = explicit_title_case
                 && !shift_slip_fixed
                 && !in_personal
                 && (is_ambiguous_proper || self.lexicon.lookup_proper_noun(&core_lower).is_none())
@@ -1350,13 +1358,13 @@ impl LatinScorer {
                 if let Some(meta) = self.lexicon.lookup_word(mapped) {
                     if !meta.is_offensive() && self.lexicon.is_valid_meta(meta, config.dialect) {
                         if meta.is_cased_only()
-                            && !user_title_case
+                            && !explicit_title_case
                             && !rules.is_recent_word(mapped)
                         {
                             continue;
                         }
                         let mut freq = self.lexicon.effective_freq_meta(meta, config.dialect);
-                        if !user_title_case && self.lexicon.lookup_proper_noun(mapped).is_some() {
+                        if !explicit_title_case && self.lexicon.lookup_proper_noun(mapped).is_some() {
                             freq = freq.min(110);
                         }
                         let admitted = freq >= RARE_POOL_MIN_FREQ_D1
@@ -1410,7 +1418,7 @@ impl LatinScorer {
                         self.lexicon.lookup_word(mapped)
                     };
                     if mapped_meta.is_some_and(|m| m.is_cased_only())
-                        && !user_title_case
+                        && !explicit_title_case
                         && !rules.is_recent_word(mapped)
                     {
                         continue;
@@ -1420,7 +1428,7 @@ impl LatinScorer {
                         .unwrap_or_else(|| {
                             self.lexicon.effective_freq_meta(meta, config.dialect)
                         });
-                    if !user_title_case && self.lexicon.lookup_proper_noun(mapped).is_some() {
+                    if !explicit_title_case && self.lexicon.lookup_proper_noun(mapped).is_some() {
                         freq = freq.min(110);
                     }
                     let pool_min = if dist <= 1 {
@@ -1512,7 +1520,7 @@ impl LatinScorer {
                     continue;
                 }
                 if mapped_meta.is_some_and(|m| m.is_cased_only())
-                    && !user_title_case
+                    && !explicit_title_case
                     && !rules.is_recent_word(mapped)
                 {
                     continue;
@@ -1520,7 +1528,7 @@ impl LatinScorer {
                 let mut freq = mapped_meta
                     .map(|m| self.lexicon.effective_freq_meta(m, config.dialect))
                     .unwrap_or(entry.freq);
-                if !user_title_case && self.lexicon.lookup_proper_noun(mapped).is_some() {
+                if !explicit_title_case && self.lexicon.lookup_proper_noun(mapped).is_some() {
                     freq = freq.min(110);
                 }
                 let pool_min = if dl <= 1 {
@@ -1784,7 +1792,11 @@ impl LatinScorer {
                         }
                         let neural_scores =
                             neural_model.score_candidates(effective_ctx, &top_cands[..k_len]);
-                        let s_oov = neural_scores.oov_score;
+                        let s_oov = if neural_scores.oov_score.is_finite() {
+                            neural_scores.oov_score
+                        } else {
+                            0.0
+                        };
                         let mut adv = [0.0f32; MAX_SCORE_CANDIDATES];
                         for idx in 0..k_len {
                             let entry = &pool[top_keys[idx]];
@@ -1800,22 +1812,36 @@ impl LatinScorer {
                             } else {
                                 1.0
                             };
-                            let diff = neural_scores.scores[idx] - s_oov;
-                            adv[idx] = if diff > 0.0 { diff * keep } else { diff };
+                            let s_cand = if neural_scores.scores[idx].is_finite() {
+                                neural_scores.scores[idx]
+                            } else {
+                                0.0
+                            };
+                            let diff = s_cand - s_oov;
+                            let damped = if diff > 0.0 { diff * keep } else { diff };
+                            adv[idx] = if damped.is_finite() { damped } else { 0.0 };
                         }
                         const NEURAL_SOFTMAX_TEMP: f32 = 0.25;
                         let inv_tau = 1.0 / NEURAL_SOFTMAX_TEMP;
                         let max_a = adv[..k_len].iter().copied().fold(0.0f32, f32::max);
                         let mut sum_exp = ((0.0f32 - max_a) * inv_tau).exp();
                         for &ak in &adv[..k_len] {
-                            sum_exp += ((ak - max_a) * inv_tau).exp();
+                            let term = ((ak - max_a) * inv_tau).exp();
+                            if term.is_finite() {
+                                sum_exp += term;
+                            }
                         }
-                        let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+                        let inv_sum = if sum_exp.is_finite() && sum_exp > 0.0 {
+                            1.0 / sum_exp
+                        } else {
+                            0.0
+                        };
                         let mut probs = [0.0f32; MAX_SCORE_CANDIDATES];
                         let mut margins = [0.0f32; MAX_SCORE_CANDIDATES];
                         for idx in 0..k_len {
-                            probs[idx] = ((adv[idx] - max_a) * inv_tau).exp() * inv_sum;
-                            margins[idx] = if k_len > 1 {
+                            let p = ((adv[idx] - max_a) * inv_tau).exp() * inv_sum;
+                            probs[idx] = if p.is_finite() { p } else { 0.0 };
+                            let m = if k_len > 1 {
                                 let best_other = adv[..k_len]
                                     .iter()
                                     .enumerate()
@@ -1826,6 +1852,7 @@ impl LatinScorer {
                             } else {
                                 0.0
                             };
+                            margins[idx] = if m.is_finite() { m } else { 0.0 };
                         }
                         let mut key_copies: [String; MAX_SCORE_CANDIDATES] = Default::default();
                         for idx in 0..k_len {
@@ -1974,7 +2001,12 @@ impl LatinScorer {
                     out.push((entry.cand_lower.clone(), feat));
                 }
                 if let Some(model) = reranker {
-                    let gbdt_logit = model.predict(&feat);
+                    let raw_logit = model.predict(&feat);
+                    let gbdt_logit = if raw_logit.is_finite() {
+                        raw_logit
+                    } else {
+                        0.0
+                    };
                     entry.cand.score = entry.heuristic_base
                         + 0.25 * gbdt_logit.clamp(-2.0, 2.0)
                         + entry.recency_term
@@ -3787,6 +3819,159 @@ mod tests {
         match scorer.evaluate("recenyc", &ctx, &cfg, &EmptyUserRules) {
             EvalOutcome::Autocorrect { replacement, .. } => assert_eq!(replacement, "recency"),
             other => panic!("expected `the recenyc -> recency`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sentence_start_title_case_does_not_unmask_cased_only_or_proper_noun_cap() {
+        use crate::lexicon::{FLAG_CASED_ONLY, FLAG_SHIELD};
+
+        let meta_cased = WordMeta {
+            freq0: 210,
+            freq1: 210,
+            variant_mask: 0x03,
+            flags: FLAG_CASED_ONLY,
+            word_id: 1,
+        };
+        let meta_tech = WordMeta {
+            freq0: 190,
+            freq1: 190,
+            variant_mask: 0x03,
+            flags: FLAG_SHIELD,
+            word_id: 2,
+        };
+        let lex = synthetic_lexicon(
+            "en",
+            &[
+                ("rio", meta_cased),
+                ("the", meta_en(250, 3)),
+                ("marton", meta_en(160, 4)),
+                ("margon", meta_en(140, 5)),
+                ("hyprland", meta_tech),
+            ],
+            &[("marton", "Marton")],
+            &[],
+            LanguageRules::default(),
+        );
+        let scorer = LatinScorer::new(lex);
+        let cfg = ScorerConfig {
+            auto_capitalize_sentence: false,
+            ..ScorerConfig::default()
+        };
+        let sent_start = EvalContext {
+            at_sentence_start: true,
+            ..EvalContext::default()
+        };
+        let mid_sentence = EvalContext {
+            at_sentence_start: false,
+            ..EvalContext::default()
+        };
+
+        // 1. `"Teh "` at sentence start with `auto_capitalize_sentence == false` still projects `"The"`.
+        match scorer.evaluate("Teh", &sent_start, &cfg, &EmptyUserRules) {
+            EvalOutcome::Autocorrect { replacement, .. } => assert_eq!(replacement, "The"),
+            other => panic!("expected sentence-start Teh -> The, got {other:?}"),
+        }
+
+        // 2. `"Roi"` / `"Densi"` at sentence start must NOT unmask FLAG_CASED_ONLY `"Rio"` / `"Denis"`,
+        //    while mid-sentence TitleCase DOES unmask them.
+        assert!(
+            matches!(
+                scorer.evaluate("Roi", &sent_start, &cfg, &EmptyUserRules),
+                EvalOutcome::Unchanged { .. }
+            ),
+            "sentence-start Roi must not unmask FLAG_CASED_ONLY Rio"
+        );
+        match scorer.evaluate("Roi", &mid_sentence, &cfg, &EmptyUserRules) {
+            EvalOutcome::Autocorrect { replacement, .. } => assert_eq!(replacement, "Rio"),
+            other => panic!("expected mid-sentence Roi -> Rio, got {other:?}"),
+        }
+
+        // 3. Proper-noun freq.min(110) cap stays active at sentence start (`Maryon -> Margon`),
+        //    while mid-sentence `Maryon` unlocks full freq `160` -> `Marton`.
+        match scorer.evaluate("Maryon", &sent_start, &cfg, &EmptyUserRules) {
+            EvalOutcome::Autocorrect { replacement, .. } => assert_eq!(replacement, "Margon"),
+            other => panic!("expected sentence-start Maryon -> Margon, got {other:?}"),
+        }
+        match scorer.evaluate("Maryon", &mid_sentence, &cfg, &EmptyUserRules) {
+            EvalOutcome::Autocorrect { replacement, .. } => assert_eq!(replacement, "Marton"),
+            other => panic!("expected mid-sentence Maryon -> Marton, got {other:?}"),
+        }
+
+        // 4. `allow_title_case_learn`: FLAG_TECH word at sentence start must have `do_not_learn: true`,
+        //    whereas mid-sentence TitleCase allows learning (`do_not_learn: false`).
+        assert_eq!(
+            scorer.evaluate("Hyprland", &sent_start, &cfg, &EmptyUserRules),
+            EvalOutcome::Unchanged {
+                reason: MatchKind::ValidWord,
+                do_not_learn: true,
+            }
+        );
+        assert_eq!(
+            scorer.evaluate("Hyprland", &mid_sentence, &cfg, &EmptyUserRules),
+            EvalOutcome::Unchanged {
+                reason: MatchKind::ValidWord,
+                do_not_learn: false,
+            }
+        );
+    }
+
+    #[test]
+    fn scorer_guards_against_nan_gbdt_and_extreme_neural_scores() {
+        use crate::reranker::{FlatNode, MonotonicTree, RERANKER_VERSION};
+
+        let lex = build_synthetic_pack_with_extras(
+            &[
+                ("the", meta_en(250, 1)),
+                ("recent", meta_en(180, 2)),
+                ("recency", meta_en(120, 3)),
+            ],
+            &[],
+            &[],
+        );
+        let nan_gbdt = MonotonicGbdt {
+            version: RERANKER_VERSION,
+            max_depth: 1,
+            num_features: NUM_FEATURES as u8,
+            base_score: f32::NAN,
+            learning_rate: 1.0,
+            trees: vec![MonotonicTree {
+                nodes: vec![FlatNode {
+                    feature_idx: -1,
+                    threshold_or_leaf: f32::INFINITY,
+                    left_child: 0,
+                    right_child: 0,
+                }],
+            }],
+        };
+        let mut extreme_neural = build_controlled_neural_model(
+            &[("the", 0.0), ("recent", 1.0), ("recency", 2.0)],
+            0.0,
+        );
+        // Inject a huge bias via override is not possible directly, so use a high-magnitude bias
+        // via build_controlled_neural_model (`9999.0` -> triggers softmax exp overflow without clamping).
+        let _ = &mut extreme_neural;
+        let overflow_neural = build_controlled_neural_model(
+            &[("the", 0.0), ("recent", 100.0), ("recency", 9999.0)],
+            -9999.0,
+        );
+
+        let scorer = LatinScorer::new(lex)
+            .with_reranker(nan_gbdt)
+            .with_neural_model(overflow_neural);
+        let cfg = ScorerConfig::default();
+        let ctx = EvalContext {
+            prev_word: Some("the"),
+            recent_context: &["the"],
+            ..EvalContext::default()
+        };
+        let exp = scorer.explain("recenyc", &ctx, &cfg, &EmptyUserRules);
+        assert!(!exp.top_candidates.is_empty());
+        for cand in &exp.top_candidates {
+            assert!(cand.score.is_finite(), "non-finite cand score: {:?}", cand);
+        }
+        if let EvalOutcome::Autocorrect { score, margin, .. } = exp.outcome {
+            assert!(score.is_finite() && margin.is_finite());
         }
     }
 }

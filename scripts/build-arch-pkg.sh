@@ -17,7 +17,7 @@ TARBALL="${PKG_DIR}/${PKGBASE}-${PKGVER}.tar.gz"
 mkdir -p "${DIST_DIR}" "${PKG_DIR}"
 
 echo "Packing clean source archive from workspace files..."
-git -C "${ROOT}" ls-files --cached --others --exclude-standard \
+git -C "${ROOT}" ls-files --cached --exclude-standard \
     | grep -vE '^(dist/|data/sources/|adapters/[^/]+/build|crates/smartkey-gui/target/)' \
     | while IFS= read -r relpath; do
         [ -e "${ROOT}/${relpath}" ] && printf '%s\n' "${relpath}"

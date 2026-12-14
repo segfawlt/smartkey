@@ -89,7 +89,7 @@ void verifyEngineLangAndXmlFormatting() {
     assert(extractEngineLang("").empty());
 
     const std::string xml =
-        formatEnginesXml({"en", "vi", "es", "en", "fr"}, "0.4.1");
+        formatEnginesXml({"en", "vi", "es", "en", "fr"}, SMARTKEY_VERSION);
     assert(xml.find("<name>smartkey:en</name>") != std::string::npos);
     assert(xml.find("<name>smartkey:es</name>") != std::string::npos);
     assert(xml.find("<name>smartkey:fr</name>") != std::string::npos);
@@ -97,6 +97,10 @@ void verifyEngineLangAndXmlFormatting() {
     assert(xml.find("<language>vi</language>") == std::string::npos);
     assert(xml.find("<longname>English (SmartKey)</longname>") !=
            std::string::npos);
+    assert(xml.find("<setup>smartkey setup</setup>") != std::string::npos);
+    assert(xml.find("<setup>smartkey tui</setup>") == std::string::npos);
+    assert(xml.find("<version>" + std::string(SMARTKEY_VERSION) +
+                    "</version>") != std::string::npos);
 }
 
 void verifyClientNormalizationAndContentTypes() {
@@ -124,12 +128,12 @@ void verifyClientNormalizationAndContentTypes() {
     assert(
         isBypassContentType(IBUS_INPUT_PURPOSE_DIGITS, IBUS_INPUT_HINT_NONE));
     assert(isBypassContentType(IBUS_INPUT_PURPOSE_PHONE, IBUS_INPUT_HINT_NONE));
-#ifdef IBUS_INPUT_PURPOSE_TERMINAL
     assert(isBypassContentType(IBUS_INPUT_PURPOSE_TERMINAL,
                                IBUS_INPUT_HINT_NONE));
-#endif
     assert(isBypassContentType(IBUS_INPUT_PURPOSE_FREE_FORM,
                                IBUS_INPUT_HINT_NO_SPELLCHECK));
+    assert(isBypassContentType(IBUS_INPUT_PURPOSE_FREE_FORM,
+                               IBUS_INPUT_HINT_PRIVATE));
 }
 
 void verifyKeyDecoding() {
@@ -162,6 +166,36 @@ void verifyKeyDecoding() {
     assert(sc.enabled);
     assert(sc.matches(IBUS_KEY_s, IBUS_CONTROL_MASK | IBUS_MOD1_MASK));
     assert(!sc.matches(IBUS_KEY_s, IBUS_CONTROL_MASK));
+
+    // Non-ASCII UCS-4 keyvals (`đ` U+0111 / `Đ` U+0110, `€` U+20AC) must use
+    // Unicode case folding (`g_unichar_tolower`) without UB.
+    const uint32_t kvLowerDStroke = ibus_unicode_to_keyval(0x0111); // `đ`
+    const uint32_t kvUpperDStroke = ibus_unicode_to_keyval(0x0110); // `Đ`
+    const uint32_t kvEuro = ibus_unicode_to_keyval(0x20AC);         // `€`
+    assert(kvLowerDStroke != 0 && kvUpperDStroke != 0 && kvEuro != 0);
+
+    const ToggleShortcut scLowerDStroke{true, kvLowerDStroke,
+                                        IBUS_CONTROL_MASK};
+    assert(scLowerDStroke.matches(kvLowerDStroke, IBUS_CONTROL_MASK));
+    assert(scLowerDStroke.matches(kvUpperDStroke, IBUS_CONTROL_MASK));
+    assert(scLowerDStroke.matches(0x01000110, IBUS_CONTROL_MASK));
+    assert(!scLowerDStroke.matches(IBUS_KEY_d, IBUS_CONTROL_MASK));
+    assert(!scLowerDStroke.matches(kvEuro, IBUS_CONTROL_MASK));
+
+    const ToggleShortcut scUpperDStroke{true, kvUpperDStroke,
+                                        IBUS_CONTROL_MASK};
+    assert(scUpperDStroke.matches(kvLowerDStroke, IBUS_CONTROL_MASK));
+    assert(scUpperDStroke.matches(kvUpperDStroke, IBUS_CONTROL_MASK));
+
+    const ToggleShortcut scEuro{true, kvEuro, IBUS_CONTROL_MASK};
+    assert(scEuro.matches(kvEuro, IBUS_CONTROL_MASK));
+    assert(scEuro.matches(0x010020AC, IBUS_CONTROL_MASK));
+    assert(!scEuro.matches(kvLowerDStroke, IBUS_CONTROL_MASK));
+    assert(!scEuro.matches(IBUS_KEY_e, IBUS_CONTROL_MASK));
+
+    const ToggleShortcut scFn{true, IBUS_KEY_F1, IBUS_CONTROL_MASK};
+    assert(scFn.matches(IBUS_KEY_F1, IBUS_CONTROL_MASK));
+    assert(!scFn.matches(IBUS_KEY_F2, IBUS_CONTROL_MASK));
 }
 
 void verifyUtf8AndDroppedDeleteGuards() {
@@ -230,6 +264,8 @@ void verifyXmlSubprocessReadOnly(const std::string &engineBin,
 
     assert(out.find("<name>smartkey:en</name>") != std::string::npos);
     assert(out.find("smartkey:vi") == std::string::npos);
+    assert(out.find("<setup>smartkey setup</setup>") != std::string::npos);
+    assert(out.find("<setup>smartkey tui</setup>") == std::string::npos);
     assert(!std::filesystem::exists(tmpCfg / "smartkey" / "rules.toml"));
 
     // Parse full component wrapper with libibus XML parser.
@@ -241,12 +277,15 @@ void verifyXmlSubprocessReadOnly(const std::string &engineBin,
           << "<name>org.freedesktop.IBus.SmartKey</name>\n"
           << "<description>SmartKey</description>\n"
           << "<exec>" << engineBin << " --ibus</exec>\n"
-          << "<version>0.4.1</version>\n"
+          << "<version>" << SMARTKEY_VERSION << "</version>\n"
           << out
           << "</component>\n";
     }
     IBusComponent *comp = ibus_component_new_from_file(compXmlPath.c_str());
     assert(comp != nullptr);
+    const char *compVersion = ibus_component_get_version(comp);
+    assert(compVersion != nullptr &&
+           std::string_view(compVersion) == SMARTKEY_VERSION);
     GList *engines = ibus_component_get_engines(comp);
     assert(engines != nullptr);
     bool foundEn = false;
@@ -256,6 +295,9 @@ void verifyXmlSubprocessReadOnly(const std::string &engineBin,
         const char *name = ibus_engine_desc_get_name(desc);
         if (name != nullptr && std::string_view(name) == "smartkey:en") {
             foundEn = true;
+            const char *setupCmd = ibus_engine_desc_get_setup(desc);
+            assert(setupCmd != nullptr &&
+                   std::string_view(setupCmd) == "smartkey setup");
         }
         if (name != nullptr && std::string_view(name) == "smartkey:vi") {
             foundVi = true;
@@ -434,14 +476,19 @@ void verifyEndToEndDbusTypingUndoAndBypass(const std::string &assetsDir) {
     pumpMainContext();
     assert(log.events.empty());
 
-#ifdef IBUS_INPUT_PURPOSE_TERMINAL
     klass->set_content_type(eng, IBUS_INPUT_PURPOSE_TERMINAL,
                             IBUS_INPUT_HINT_NONE);
     log.events.clear();
     typeWord(eng, klass, "teh ");
     pumpMainContext();
     assert(log.events.empty());
-#endif
+
+    klass->set_content_type(eng, IBUS_INPUT_PURPOSE_FREE_FORM,
+                            IBUS_INPUT_HINT_PRIVATE);
+    log.events.clear();
+    typeWord(eng, klass, "teh ");
+    pumpMainContext();
+    assert(log.events.empty());
 
     // Restore free-form prose and confirm autocorrect works before Reload test.
     klass->set_content_type(eng, IBUS_INPUT_PURPOSE_FREE_FORM,
@@ -512,6 +559,125 @@ void verifyEndToEndDbusTypingUndoAndBypass(const std::string &assetsDir) {
     std::filesystem::remove_all(tmpRoot, ec);
 }
 
+void verifyProductionDbusLifecycle(const std::string &assetsDir) {
+    const auto tmpRoot = makeTempDir("dbus-prod-lifecycle");
+    const auto cfgDir = tmpRoot / "cfg";
+    const auto dataDir = tmpRoot / "data";
+    const auto stateDir = tmpRoot / "state";
+    const auto dictDir = tmpRoot / "dicts";
+    std::filesystem::create_directories(cfgDir);
+    std::filesystem::create_directories(dataDir);
+    std::filesystem::create_directories(stateDir);
+    std::filesystem::create_directories(dictDir);
+    std::filesystem::copy_file(assetsDir + "/en_lexicon.skdict",
+                               dictDir / "en.skdict");
+
+    g_setenv("XDG_CONFIG_HOME", cfgDir.c_str(), TRUE);
+    g_setenv("XDG_DATA_HOME", dataDir.c_str(), TRUE);
+    g_setenv("XDG_STATE_HOME", stateDir.c_str(), TRUE);
+    g_setenv("SMARTKEY_DICT_DIR", dictDir.c_str(), TRUE);
+
+    ibus_init();
+
+    auto &rt = SmartKeyIBusRuntime::instance();
+    assert(rt.init(true));
+
+    for (int i = 0; i < 100 && (rt.dbusConn == nullptr || rt.dbusRegId == 0);
+         ++i) {
+        pumpMainContext(5, 2000);
+    }
+    assert(rt.dbusConn != nullptr);
+    assert(rt.dbusRegId != 0);
+    assert(rt.introspectionData != nullptr);
+
+    GError *err = nullptr;
+    GDBusConnection *conn =
+        g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+    assert(conn != nullptr && err == nullptr);
+    const gchar *uniqueName = g_dbus_connection_get_unique_name(conn);
+    assert(uniqueName != nullptr);
+
+    struct CallState {
+        bool done = false;
+        bool ok = false;
+        bool failed = false;
+    };
+
+    CallState reloadState{};
+    g_dbus_connection_call(
+        conn, "org.smartkey.IBus1", "/org/smartkey/IBus1",
+        "org.smartkey.IBus1", "Reload", nullptr, G_VARIANT_TYPE("(b)"),
+        G_DBUS_CALL_FLAGS_NONE, 2000, nullptr,
+        [](GObject *source, GAsyncResult *res, gpointer ud) {
+            auto *st = static_cast<CallState *>(ud);
+            GError *callErr = nullptr;
+            GVariant *ret = g_dbus_connection_call_finish(
+                G_DBUS_CONNECTION(source), res, &callErr);
+            if (ret != nullptr) {
+                gboolean val = FALSE;
+                g_variant_get(ret, "(b)", &val);
+                st->ok = (val == TRUE);
+                g_variant_unref(ret);
+            } else {
+                st->failed = true;
+            }
+            if (callErr != nullptr) {
+                g_clear_error(&callErr);
+            }
+            st->done = true;
+        },
+        &reloadState);
+
+    for (int i = 0; i < 100 && !reloadState.done; ++i) {
+        pumpMainContext(5, 2000);
+    }
+    assert(reloadState.done && reloadState.ok && !reloadState.failed);
+
+    rt.shutdown();
+    assert(rt.dbusConn == nullptr);
+    assert(rt.dbusRegId == 0);
+    assert(rt.dbusNameId == 0);
+    assert(rt.introspectionData == nullptr);
+    assert(rt.engine == nullptr);
+    pumpMainContext(15, 2000);
+
+    // Calling `/org/smartkey/IBus1` on our own connection must now fail because
+    // `shutdown()` unregistered the object before freeing `introspectionData`.
+    CallState postShutdownState{};
+    g_dbus_connection_call(
+        conn, uniqueName, "/org/smartkey/IBus1", "org.smartkey.IBus1",
+        "Reload", nullptr, G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NONE, 2000,
+        nullptr,
+        [](GObject *source, GAsyncResult *res, gpointer ud) {
+            auto *st = static_cast<CallState *>(ud);
+            GError *callErr = nullptr;
+            GVariant *ret = g_dbus_connection_call_finish(
+                G_DBUS_CONNECTION(source), res, &callErr);
+            if (ret != nullptr) {
+                st->ok = true;
+                g_variant_unref(ret);
+            } else {
+                st->failed = true;
+            }
+            if (callErr != nullptr) {
+                g_clear_error(&callErr);
+            }
+            st->done = true;
+        },
+        &postShutdownState);
+
+    for (int i = 0; i < 100 && !postShutdownState.done; ++i) {
+        pumpMainContext(5, 2000);
+    }
+    assert(postShutdownState.done && !postShutdownState.ok &&
+           postShutdownState.failed);
+
+    g_object_unref(conn);
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmpRoot, ec);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -525,6 +691,7 @@ int main(int argc, char **argv) {
     verifyUtf8AndDroppedDeleteGuards();
     verifyXmlSubprocessReadOnly(engineBin, assetsDir);
     verifyEndToEndDbusTypingUndoAndBypass(assetsDir);
+    verifyProductionDbusLifecycle(assetsDir);
 
     std::cout << "engine_smoke: all checks passed\n";
     return 0;

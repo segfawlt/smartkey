@@ -65,6 +65,87 @@ impl Default for DiagnosticsConfig {
     }
 }
 
+#[cfg(unix)]
+const fn unix_o_nofollow() -> i32 {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+#[cfg(unix)]
+fn ensure_uid_temp_home(base_tmp: &Path, uid: u32) -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let candidate = base_tmp.join(format!("smartkey-uid-{uid}"));
+    match fs::symlink_metadata(&candidate) {
+        Ok(meta) => {
+            if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != uid {
+                return None;
+            }
+            return Some(candidate);
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    match builder.create(&candidate) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(_) => return None,
+    }
+    let meta = fs::symlink_metadata(&candidate).ok()?;
+    if meta.is_dir() && !meta.file_type().is_symlink() && meta.uid() == uid {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
 /// Resolves the user's home directory without C bindings: checks `$HOME` first, then on Unix
 /// matches the effective UID of `/proc/self` against `/etc/passwd` so processes started with an
 /// unset `$HOME` never diverge on `cwd`-relative `.smartkey` paths.
@@ -118,7 +199,7 @@ pub fn resolve_home_dir() -> Option<PathBuf> {
                     }
                 }
             }
-            return Some(std::env::temp_dir().join(format!("smartkey-uid-{uid}")));
+            return ensure_uid_temp_home(&std::env::temp_dir(), uid);
         }
     }
     None
@@ -337,6 +418,16 @@ impl EventLog {
         }
 
         let date = date_string(ts_ms);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            if builder.create(&dir).is_err() {
+                return;
+            }
+        }
+        #[cfg(not(unix))]
         if fs::create_dir_all(&dir).is_err() {
             return;
         }
@@ -356,18 +447,24 @@ impl EventLog {
         };
 
         let path = dir.join(format!("events-{date}.jsonl"));
+        #[cfg(unix)]
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return;
+            }
+        }
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(unix_o_nofollow());
         }
         if let Ok(mut file) = opts.open(&path) {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
             }
             let _ = writeln!(file, "{line}");
         }
@@ -704,7 +801,76 @@ mod tests {
             .expect("expected jsonl file");
         let mode = fs::metadata(&log_file).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn event_log_refuses_symlink_target_and_hardens_uid_temp_home() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        let base = std::env::temp_dir().join(format!(
+            "smartkey_evlog_sec_{}_{}",
+            std::process::id(),
+            current_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let uid = fs::metadata("/proc/self")
+            .map(|m| m.uid())
+            .unwrap_or_else(|_| fs::metadata(&base).unwrap().uid());
+
+        // 1. Normal temp home creation sets 0o700 and verifies ownership.
+        let home_dir = ensure_uid_temp_home(&base, uid).expect("should create uid temp home");
+        assert_eq!(
+            fs::symlink_metadata(&home_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        // Foreign UID mismatch must return None.
+        assert_eq!(ensure_uid_temp_home(&base, uid.saturating_add(1)), None);
+
+        // 2. Pre-created symlink or regular file at smartkey-uid-{uid} must be rejected.
+        let sym_base = base.join("sym_case");
+        fs::create_dir_all(&sym_base).unwrap();
+        let target_dir = base.join("attacker_dir");
+        fs::create_dir_all(&target_dir).unwrap();
+        symlink(&target_dir, sym_base.join(format!("smartkey-uid-{uid}"))).unwrap();
+        assert_eq!(ensure_uid_temp_home(&sym_base, uid), None);
+
+        let file_base = base.join("file_case");
+        fs::create_dir_all(&file_base).unwrap();
+        fs::write(file_base.join(format!("smartkey-uid-{uid}")), b"x").unwrap();
+        assert_eq!(ensure_uid_temp_home(&file_base, uid), None);
+
+        // 3. EventLog::record_at refuses to write through a symlinked events-YYYY-MM-DD.jsonl.
+        let log_dir = base.join("logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        let decoy = base.join("decoy.txt");
+        fs::write(&decoy, "untouched\n").unwrap();
+        let ts_ms = 1_700_000_000_000u64;
+        let date = date_string(ts_ms);
+        symlink(&decoy, log_dir.join(format!("events-{date}.jsonl"))).unwrap();
+
+        let mut log = EventLog::new();
+        log.set_dir(Some(log_dir));
+        let cfg = DiagnosticsConfig::default();
+        log.record_at(
+            &cfg,
+            "en",
+            &DiagnosticEvent::AutocorrectApplied {
+                typed: "teh".to_string(),
+                applied: "the".to_string(),
+                kind: crate::types::MatchKind::KnownTypoDict,
+                total_count: 1,
+            },
+            ts_ms,
+        );
+        assert_eq!(fs::read_to_string(&decoy).unwrap(), "untouched\n");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

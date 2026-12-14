@@ -3,6 +3,7 @@ name = "smartkey-tsf"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Windows Text Services Framework (TSF) IME adapter for SmartKey"
 
 [lib]

@@ -3,6 +3,7 @@ name = "smartkey-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Shared UI-agnostic manager backend, domain types, and store operations for SmartKey TUI and GUI"
 
 [features]

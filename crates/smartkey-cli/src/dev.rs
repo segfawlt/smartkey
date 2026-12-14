@@ -544,6 +544,63 @@ fn generate_qwerty_perturbations(word: &str, seed: &mut u64) -> Vec<String> {
             out.push(s);
         }
     }
+    // 6. Long-word (n >= 8) d=2 insertion+slip and double-insertion motor slips
+    //    so `abs_len_diff = 1..=2` on long words is not starved of positive examples.
+    if n >= 8 {
+        // Adjacent-key insertion + nearby substitution (`len = n + 1`, `d = 2`)
+        let ins_pos = 2 + ((next_u64() as usize) % (n - 3));
+        let mut b = Vec::with_capacity(n + 1);
+        b.extend_from_slice(&bytes[..ins_pos]);
+        let extra = ADJ
+            .iter()
+            .find(|(k, _)| *k == bytes[ins_pos - 1])
+            .map(|(_, sub)| *sub)
+            .unwrap_or(bytes[ins_pos - 1]);
+        b.push(extra);
+        b.extend_from_slice(&bytes[ins_pos..]);
+        let sub_pos = (ins_pos + 2).min(b.len() - 1);
+        if let Some((_, sub)) = ADJ.iter().find(|(k, _)| *k == b[sub_pos]) {
+            b[sub_pos] = *sub;
+        }
+        if let Ok(s) = String::from_utf8(b) {
+            out.push(s);
+        }
+
+        // Double insertion / chatter+slip (`len = n + 2`, `d = 2`)
+        let p1 = 2 + ((next_u64() as usize) % (n - 4));
+        let mut b2 = Vec::with_capacity(n + 2);
+        b2.extend_from_slice(&bytes[..=p1]);
+        b2.push(bytes[p1]);
+        b2.extend_from_slice(&bytes[p1 + 1..]);
+        let p2 = (p1 + 3).min(b2.len() - 1);
+        let ins2 = ADJ
+            .iter()
+            .find(|(k, _)| *k == b2[p2])
+            .map(|(_, sub)| *sub)
+            .unwrap_or(b2[p2]);
+        b2.insert(p2, ins2);
+        if let Ok(s) = String::from_utf8(b2) {
+            out.push(s);
+        }
+    }
+    // 7. Long-word (n >= 10) d=3 high-overlap scramble (`SmashRescue` regime: >=85% bag overlap)
+    if n >= 10 {
+        let mut b = bytes.to_vec();
+        let s1 = 1 + ((next_u64() as usize) % (n - 4));
+        if b[s1] != b[s1 + 1] {
+            b.swap(s1, s1 + 1);
+        }
+        let s2 = (s1 + 3).min(n - 2);
+        if b[s2] != b[s2 + 1] {
+            b.swap(s2, s2 + 1);
+        }
+        let ins_pos = (s1 + 2).min(b.len() - 1);
+        let ins_ch = b[ins_pos];
+        b.insert(ins_pos, ins_ch);
+        if let Ok(s) = String::from_utf8(b) {
+            out.push(s);
+        }
+    }
 
     out
 }
@@ -772,6 +829,121 @@ fn clean_leipzig_clause_token(raw: &str) -> (Option<String>, bool) {
     (Some(norm), clause_break)
 }
 
+fn resolve_train_reranker_logs_dir(
+    explicit_logs_dir: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    match explicit_logs_dir {
+        Some(dir) => {
+            if !dir.exists() {
+                return Err(format!("--logs-dir path does not exist: {}", dir.display()));
+            }
+            Ok(Some(dir.to_path_buf()))
+        }
+        None => Ok(None),
+    }
+}
+
+struct HoldoutFilter {
+    pairs: HashSet<(String, String)>,
+    typed_tokens: HashSet<String>,
+}
+
+impl HoldoutFilter {
+    fn from_corpus_files(must_fix_path: &Path, must_not_path: &Path) -> Result<Self, String> {
+        let must_fix_raw = fs::read_to_string(must_fix_path)
+            .map_err(|e| format!("failed to read {}: {e}", must_fix_path.display()))?;
+        let must_not_raw = fs::read_to_string(must_not_path)
+            .map_err(|e| format!("failed to read {}: {e}", must_not_path.display()))?;
+        Ok(Self::from_corpus_str(&must_fix_raw, &must_not_raw))
+    }
+
+    fn from_corpus_str(must_fix_raw: &str, must_not_raw: &str) -> Self {
+        let mut pairs: HashSet<(String, String)> = HashSet::new();
+        let mut typed_tokens: HashSet<String> = HashSet::new();
+
+        for line in must_fix_raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            if cols.len() < 4 {
+                continue;
+            }
+            let typed_lower = cols[1].trim().to_ascii_lowercase();
+            let expected_lower = cols[3].trim().to_ascii_lowercase();
+            pairs.insert((typed_lower.clone(), expected_lower.clone()));
+            let unquoted_typed = typed_lower.trim_matches('\'').to_string();
+            let unquoted_expected = expected_lower.trim_matches('\'').to_string();
+            if !unquoted_typed.is_empty() && !unquoted_expected.is_empty() {
+                pairs.insert((unquoted_typed, unquoted_expected));
+            }
+        }
+
+        for line in must_not_raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            typed_tokens.insert(lower.clone());
+            let unquoted = lower.trim_matches('\'').to_string();
+            if !unquoted.is_empty() {
+                typed_tokens.insert(unquoted);
+            }
+        }
+
+        // `replay-eval` regression tokens & pairs (strictly held out from training).
+        const REPLAY_HOLDOUT_PAIRS: &[(&str, &str)] = &[
+            ("receny", "recent"),
+            ("receny", "recency"),
+            ("recenyc", "recency"),
+            ("pinnig", "pining"),
+            ("antigravtiy", "antigravity"),
+            ("antigraviy", "antigravity"),
+            ("antigravti", "antigravity"),
+            ("antigravty", "antigravity"),
+            ("rightaway", "right away"),
+            ("dontthink", "don't think"),
+            ("allgood", "all good"),
+            ("dsaible", "disable"),
+            ("obvserve", "observe"),
+            ("compiel", "compile"),
+            ("reuqire", "require"),
+            ("fomr", "form"),
+            ("improvment", "improvement"),
+            ("houes", "house"),
+            ("theyre", "they're"),
+            ("yeasr", "years"),
+            ("baner", "banner"),
+        ];
+        for &(typed, target) in REPLAY_HOLDOUT_PAIRS {
+            pairs.insert((typed.to_string(), target.to_string()));
+            typed_tokens.insert(typed.to_string());
+        }
+        for &tok in &["intration", "pinnig", "deisn"] {
+            typed_tokens.insert(tok.to_string());
+        }
+
+        Self {
+            pairs,
+            typed_tokens,
+        }
+    }
+
+    fn is_excluded_typed(&self, typed: &str) -> bool {
+        let lower = typed.to_ascii_lowercase();
+        self.typed_tokens.contains(&lower)
+    }
+
+    fn is_excluded(&self, typed: &str, target: &str) -> bool {
+        let typed_lower = typed.to_ascii_lowercase();
+        let target_lower = target.to_ascii_lowercase();
+        self.typed_tokens.contains(&typed_lower)
+            || self.pairs.contains(&(typed_lower, target_lower))
+    }
+}
+
 fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
     let root = workspace_root();
     let mut explicit_logs_dir: Option<PathBuf> = None;
@@ -820,140 +992,16 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
     let config = ScorerConfig::default();
     let must_fix_path = corpus_dir.join("must_fix.tsv");
     let must_not_path = corpus_dir.join("must_not_touch.txt");
-    let must_fix_raw = fs::read_to_string(&must_fix_path)
-        .map_err(|e| format!("failed to read {}: {e}", must_fix_path.display()))?;
-    let must_not_raw = fs::read_to_string(&must_not_path)
-        .map_err(|e| format!("failed to read {}: {e}", must_not_path.display()))?;
+    // Loaded strictly as a holdout exclusion filter (and post-training verification), NEVER into `samples`.
+    let holdout = HoldoutFilter::from_corpus_files(&must_fix_path, &must_not_path)?;
 
     let mut samples: Vec<(FeatureVec, bool)> = Vec::with_capacity(24_576);
 
-    // 1. Golden corpus: must_fix & must_not_touch + anti-inflection & rare-word syntactic anchors
-    let mut corpus_rows = 0usize;
-    for line in must_fix_raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let cols: Vec<&str> = trimmed.split('\t').collect();
-        if cols.len() < 4 {
-            continue;
-        }
-        let prev_col = cols[0].trim();
-        let typed = cols[1].trim();
-        let punct_col = cols[2].trim();
-        let expected_lower = cols[3].trim().to_lowercase();
-        let prev_word = if prev_col == "-" || prev_col == "^" {
-            None
-        } else {
-            Some(prev_col)
-        };
-        let prev_slice = prev_word.map(|p| [p]);
-        let ctx = EvalContext {
-            prev_word,
-            boundary_punct: if punct_col == "-" {
-                None
-            } else {
-                punct_col.chars().next()
-            },
-            at_sentence_start: prev_col == "^",
-            recent_context: prev_slice.as_ref().map_or(&[][..], |s| &s[..]),
-            ..EvalContext::default()
-        };
-        let mut cands =
-            scorer.collect_reranker_training_candidates(typed, &ctx, &config, &EmptyUserRules);
-        if cands.iter().any(|(c, _)| c == &expected_lower) {
-            corpus_rows += 1;
-            // Sort competing negatives by heuristic score gap (`feat[21]`) descending, keeping top-1
-            // hard competitor alongside the positive so class balance stays calibrated for `w_fp = 4.0`.
-            cands.sort_by(|a, b| b.1[21].total_cmp(&a.1[21]));
-            for _ in 0..24 {
-                let mut neg_kept = 0usize;
-                for (cand, feat) in &cands {
-                    if cand == &expected_lower {
-                        samples.push((*feat, true));
-                    } else if neg_kept < 1 {
-                        samples.push((*feat, false));
-                        neg_kept += 1;
-                    }
-                }
-            }
-        }
+    // 1. Optional event log examples (ONLY when --logs-dir is explicitly provided):
+    let logs_dir = resolve_train_reranker_logs_dir(explicit_logs_dir.as_deref())?;
+    if logs_dir.is_none() {
+        println!("train-reranker: --logs-dir omitted; training without local logs");
     }
-
-    for line in must_not_raw.lines() {
-        let word = line.trim();
-        if word.is_empty() || word.starts_with('#') {
-            continue;
-        }
-        let cands = scorer.collect_reranker_training_candidates(
-            word,
-            &EvalContext::default(),
-            &config,
-            &EmptyUserRules,
-        );
-        for _ in 0..4 {
-            for (_, feat) in &cands {
-                samples.push((*feat, false));
-            }
-        }
-    }
-
-    // Explicit hard-negative stem/rare-word & syntactic disambiguation anchors:
-    let explicit_anchors: &[(&[&str], &str, Option<&str>)] = &[
-        (&[], "intration", None),
-        (&[], "receny", None),
-        (&["the"], "recenyc", Some("recency")),
-        (&["due", "to", "the"], "recenyc", Some("recency")),
-        (&["measuring", "the"], "recenyc", Some("recency")),
-        (&["with", "high"], "recenyc", Some("recency")),
-        (&["in"], "receny", Some("recent")),
-        (&["in", "the"], "receny", Some("recent")),
-        (&["is"], "dsaible", Some("disable")),
-        (&["be"], "dsaible", Some("disable")),
-        (&["is"], "obvserve", Some("observe")),
-        (&["is"], "compiel", Some("compile")),
-        (&["is"], "reuqire", Some("require")),
-    ];
-    for &(ctx_toks, typed, expected_opt) in explicit_anchors {
-        let prev_word = ctx_toks.last().copied();
-        let prev2_word = (ctx_toks.len() >= 2).then(|| ctx_toks[ctx_toks.len() - 2]);
-        let ctx = EvalContext {
-            prev_word,
-            prev2_word,
-            recent_context: ctx_toks,
-            ..EvalContext::default()
-        };
-        let cands =
-            scorer.collect_reranker_training_candidates(typed, &ctx, &config, &EmptyUserRules);
-        for _ in 0..24 {
-            for (cand, feat) in &cands {
-                let is_pos = expected_opt.is_some_and(|exp| cand == exp);
-                samples.push((*feat, is_pos));
-            }
-        }
-    }
-
-    // 2. Event log examples (gracefully skipped when absent unless --logs-dir was passed explicitly):
-    let logs_dir = match explicit_logs_dir {
-        Some(ref dir) => {
-            if !dir.exists() {
-                return Err(format!("--logs-dir path does not exist: {}", dir.display()));
-            }
-            Some(dir.clone())
-        }
-        None => {
-            let def = default_state_log_dir();
-            if def.exists() {
-                Some(def)
-            } else {
-                println!(
-                    "train-reranker: event logs dir {} not present; training without local logs",
-                    def.display()
-                );
-                None
-            }
-        }
-    };
     let mut log_rows = 0usize;
     if let Some(ref dir) = logs_dir {
         let records = EventLog::read_records_in_range(dir, None, None)
@@ -969,6 +1017,9 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
             {
                 let t_l = typed.to_lowercase();
                 let r_l = rejected.to_lowercase();
+                if holdout.is_excluded(&t_l, &r_l) {
+                    continue;
+                }
                 undone_pairs.insert((t_l.clone(), r_l.clone()));
                 let cands = scorer.collect_reranker_training_candidates(
                     typed,
@@ -994,7 +1045,9 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
                 DiagnosticEvent::AutocorrectApplied { typed, applied, .. } => {
                     let t_l = typed.to_lowercase();
                     let a_l = applied.to_lowercase();
-                    if undone_pairs.contains(&(t_l, a_l.clone())) {
+                    if undone_pairs.contains(&(t_l.clone(), a_l.clone()))
+                        || holdout.is_excluded(&t_l, &a_l)
+                    {
                         continue;
                     }
                     let cands = scorer.collect_reranker_training_candidates(
@@ -1012,6 +1065,9 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
                 }
                 DiagnosticEvent::ManualBackspaceFix { orig, fixed, .. } => {
                     let f_l = fixed.to_lowercase();
+                    if holdout.is_excluded(orig, &f_l) {
+                        continue;
+                    }
                     if scorer.lexicon().lookup_word(&f_l).is_some() {
                         let cands = scorer.collect_reranker_training_candidates(
                             orig,
@@ -1035,6 +1091,9 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
                     candidate,
                     ..
                 } => {
+                    if holdout.is_excluded(word, candidate) {
+                        continue;
+                    }
                     let prev_slice = (!prev.is_empty()).then_some([prev.as_str()]);
                     let ctx = EvalContext {
                         prev_word: (!prev.is_empty()).then_some(prev.as_str()),
@@ -1062,11 +1121,16 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
         }
     }
 
-    // 3. Synthetic motor perturbations over Leipzig 10-word clause contexts (including rare & confusable words)
+    // 2. Clean Leipzig clause contexts + `smash_entries` (strictly separated from held-out eval corpora):
     let mut contexts: Vec<(String, Vec<String>, u8)> = Vec::new();
+    let mut valid_word_anchors: Vec<(String, Vec<String>)> = Vec::new();
+    let mut split_pairs: Vec<(String, String, Vec<String>)> = Vec::new();
+    let mut seen_splits: HashSet<String> = HashSet::new();
     let mut per_word_counts: HashMap<String, usize> = HashMap::new();
+    let mut valid_anchor_counts: HashMap<String, usize> = HashMap::new();
     let mut general_count = 0usize;
-    let mut rare_conf_count = 0usize;
+    let mut rare_count = 0usize;
+    let mut focus_count = 0usize;
     let confusable_focus: HashSet<&str> = [
         "recency",
         "recent",
@@ -1113,7 +1177,7 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
                 for raw_tok in text.split_whitespace() {
                     let (maybe_tok, clause_break) = clean_leipzig_clause_token(raw_tok);
                     if let Some(tok) = maybe_tok {
-                        if !clause.is_empty() && (3..=12).contains(&tok.len()) {
+                        if !clause.is_empty() && (3..=16).contains(&tok.len()) {
                             if let Some(m) = scorer.lexicon().lookup_word(&tok) {
                                 if !m.is_offensive()
                                     && !m.is_cased_only()
@@ -1124,21 +1188,70 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
                                     let is_focus = confusable_focus.contains(tok.as_str());
                                     let is_rare_anchor = (58..75).contains(&eff_freq);
                                     if eff_freq >= 58 {
+                                        if !holdout.is_excluded_typed(&tok)
+                                            && valid_word_anchors.len() < 1_500
+                                        {
+                                            let vseen = valid_anchor_counts
+                                                .entry(tok.clone())
+                                                .or_insert(0);
+                                            if *vseen < 2 {
+                                                *vseen += 1;
+                                                let start = clause.len().saturating_sub(9);
+                                                valid_word_anchors.push((
+                                                    tok.clone(),
+                                                    clause[start..].to_vec(),
+                                                ));
+                                            }
+                                        }
+                                        if split_pairs.len() < 300
+                                            && eff_freq >= 145
+                                            && !m.is_tech()
+                                            && tok.len() >= 3
+                                        {
+                                            if let Some(prev_tok) = clause.last() {
+                                                if prev_tok.len() >= 3 && !holdout.is_excluded_typed(prev_tok) {
+                                                    if let Some(pm) = scorer.lexicon().lookup_word(prev_tok) {
+                                                        let pf = scorer.lexicon().effective_freq_meta(pm, Dialect::EnUs);
+                                                        if pf >= 145 && !pm.is_tech() && scorer.lexicon().bigram_score(prev_tok, &tok) >= 0.45 {
+                                                            let merged = format!("{prev_tok}{tok}");
+                                                            let target_pair = format!("{prev_tok} {tok}");
+                                                            if !scorer.lexicon().contains_valid(&merged, Dialect::EnUs)
+                                                                && !holdout.is_excluded(&merged, &target_pair)
+                                                                && seen_splits.insert(merged.clone())
+                                                            {
+                                                                let start = clause.len().saturating_sub(10).min(clause.len().saturating_sub(1));
+                                                                split_pairs.push((
+                                                                    merged,
+                                                                    target_pair,
+                                                                    clause[start..clause.len() - 1].to_vec(),
+                                                                ));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                         let seen = per_word_counts.entry(tok.clone()).or_insert(0);
-                                        let take_rare = (is_rare_anchor || is_focus)
-                                            && rare_conf_count < 600
-                                            && *seen < 4;
-                                        let take_general = eff_freq >= 75
-                                            && general_count < 2_200
+                                        let take_focus =
+                                            is_focus && focus_count < 400 && *seen < 6;
+                                        let take_rare = !is_focus
+                                            && is_rare_anchor
+                                            && rare_count < 600
+                                            && *seen < 3;
+                                        let take_general = !is_focus
+                                            && eff_freq >= 75
+                                            && general_count < 2_500
                                             && *seen < 2;
-                                        if take_rare || take_general {
+                                        if take_focus || take_rare || take_general {
                                             *seen += 1;
-                                            if take_rare {
-                                                rare_conf_count += 1;
+                                            if take_focus {
+                                                focus_count += 1;
+                                            } else if take_rare {
+                                                rare_count += 1;
                                             } else {
                                                 general_count += 1;
                                             }
-                                            let start = clause.len().saturating_sub(10);
+                                            let start = clause.len().saturating_sub(9);
                                             contexts.push((
                                                 tok.clone(),
                                                 clause[start..].to_vec(),
@@ -1156,11 +1269,11 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
                     } else {
                         clause.clear();
                     }
-                    if general_count >= 2_200 && rare_conf_count >= 600 {
+                    if general_count >= 2_500 && rare_count >= 600 && focus_count >= 400 {
                         break;
                     }
                 }
-                if general_count >= 2_200 && rare_conf_count >= 600 {
+                if general_count >= 2_500 && rare_count >= 600 && focus_count >= 400 {
                     break;
                 }
             }
@@ -1168,10 +1281,10 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
     }
     // Supplement with high-frequency smash_entries for longer words (`len >= 7`) even offline:
     for entry in scorer.lexicon().smash_entries().iter().step_by(3) {
-        if contexts.len() >= 3_400 {
+        if contexts.len() >= 3_800 {
             break;
         }
-        if entry.freq < 95 || entry.word.len() > 12 {
+        if entry.freq < 95 || entry.word.len() > 16 {
             continue;
         }
         let w = entry.word.as_ref();
@@ -1184,6 +1297,75 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
 
     let mut seed: u64 = 0x51A7_C0DE_2026_0004;
     let mut synth_rows = 0usize;
+    let mut valid_neg_rows = 0usize;
+
+    // 2a. Valid-word & expressive-stretch negative anchors (excluding holdout tokens):
+    for (word, recent) in &valid_word_anchors {
+        let recent_refs: Vec<&str> = recent.iter().map(String::as_str).collect();
+        let prev1 = recent_refs.last().copied();
+        let prev2 = (recent_refs.len() >= 2).then(|| recent_refs[recent_refs.len() - 2]);
+        let ctx = EvalContext {
+            prev_word: prev1,
+            prev2_word: prev2,
+            recent_context: &recent_refs,
+            ..EvalContext::default()
+        };
+        let cands =
+            scorer.collect_reranker_training_candidates(word, &ctx, &config, &EmptyUserRules);
+        for (_, feat) in &cands {
+            samples.push((*feat, false));
+            valid_neg_rows += 1;
+        }
+        // Synthetic expressive trailing stretches (`so -> soooo`, `yes -> yessss`) for `w_fp = 4.0` calibration
+        // without touching `must_not_touch.txt`:
+        if valid_neg_rows < 400 && (2..=5).contains(&word.len()) {
+            if let Some(last_ch) = word.chars().last() {
+                if last_ch.is_ascii_lowercase() {
+                    let mut stretched = word.clone();
+                    for _ in 0..3 {
+                        stretched.push(last_ch);
+                    }
+                    if !scorer.lexicon().contains_valid(&stretched, Dialect::EnUs)
+                        && !holdout.is_excluded_typed(&stretched)
+                    {
+                        let scands = scorer.collect_reranker_training_candidates(
+                            &stretched,
+                            &EvalContext::default(),
+                            &config,
+                            &EmptyUserRules,
+                        );
+                        for (_, feat) in &scands {
+                            samples.push((*feat, false));
+                            valid_neg_rows += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2b. Synthetic missed-space splits from clean Leipzig bigrams:
+    for (merged, target_pair, recent) in &split_pairs {
+        let recent_refs: Vec<&str> = recent.iter().map(String::as_str).collect();
+        let prev1 = recent_refs.last().copied();
+        let prev2 = (recent_refs.len() >= 2).then(|| recent_refs[recent_refs.len() - 2]);
+        let ctx = EvalContext {
+            prev_word: prev1,
+            prev2_word: prev2,
+            recent_context: &recent_refs,
+            ..EvalContext::default()
+        };
+        let cands =
+            scorer.collect_reranker_training_candidates(merged, &ctx, &config, &EmptyUserRules);
+        if cands.iter().any(|(c, _)| c == target_pair) {
+            for (cand, feat) in &cands {
+                samples.push((*feat, cand == target_pair));
+            }
+            synth_rows += 1;
+        }
+    }
+
+    // 2c. Positive & hard-negative QWERTY perturbations + cold rare-word abstention negatives:
     for (target, recent, eff_freq) in &contexts {
         let recent_refs: Vec<&str> = recent.iter().map(String::as_str).collect();
         let prev1 = recent_refs.last().copied();
@@ -1195,7 +1377,9 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
             ..EvalContext::default()
         };
         for typo in generate_qwerty_perturbations(target, &mut seed) {
-            if scorer.lexicon().contains_valid(&typo, Dialect::EnUs) {
+            if scorer.lexicon().contains_valid(&typo, Dialect::EnUs)
+                || holdout.is_excluded(&typo, target)
+            {
                 continue;
             }
             let mut cands =
@@ -1205,6 +1389,8 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
                 let mut neg_kept = 0usize;
                 for (cand, feat) in &cands {
                     if cand == target {
+                        let no_competitor = feat[19] >= 0.99;
+                        let clear_gap = no_competitor || feat[21] >= 0.25;
                         let has_ctx_unlock = (feat[23] >= 0.55 && feat[24] >= 0.60 && feat[22] >= 0.25)
                             || feat[11] >= 0.35
                             || feat[12] >= 0.35;
@@ -1213,13 +1399,31 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
                                 for _ in 0..8 {
                                     samples.push((*feat, true));
                                 }
+                            } else if feat[1] <= 0.65 && clear_gap {
+                                // Motor-close d=1 candidate: keep logit >= 0 so RecentWordCache
+                                // (`+0.14`) can unlock it; cold un-unlocked commits remain gated by
+                                // `scorer.rs` (`RARE_FUZZY_MIN_FREQ`).
+                                samples.push((*feat, true));
+                            } else if feat[1] > 0.65 || !clear_gap {
+                                samples.push((*feat, false));
                             }
                         } else {
-                            let unctx_tie = feat[21] < 0.05
-                                && feat[11] <= 0.01
-                                && feat[12] <= 0.01
-                                && feat[22] < 0.15;
-                            samples.push((*feat, !unctx_tie));
+                            let has_tie_breaker = feat[11] >= 0.15
+                                || feat[12] >= 0.15
+                                || (feat[23] >= 0.55 && feat[24] >= 0.60 && feat[22] >= 0.25);
+                            let unctx_tie = !no_competitor && feat[21] < 0.05 && !has_tie_breaker;
+                            if unctx_tie {
+                                let reps = if feat[14] >= 0.5 { 2 } else { 1 };
+                                for _ in 0..reps {
+                                    samples.push((*feat, false));
+                                }
+                            } else if (target.len() <= 4 && feat[1] >= 0.85 && !has_tie_breaker)
+                                || (*eff_freq < 100 && feat[1] > 0.75 && !has_tie_breaker)
+                            {
+                                samples.push((*feat, false));
+                            } else {
+                                samples.push((*feat, true));
+                            }
                         }
                     } else if neg_kept < 1 {
                         samples.push((*feat, false));
@@ -1227,6 +1431,111 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
                     }
                 }
                 synth_rows += 1;
+            }
+
+            // Cold (zero-context) evaluation:
+            // - Rare words (`eff_freq < 72`) with high edit cost or ambiguous competitor teach cold
+            //   abstention, while clean d=1 motor typos stay positive so `RecentWordCache` can unlock them.
+            // - Non-rare words (`eff_freq >= 72`): clean motor typos (`raw_edit <= 0.65`) teach
+            //   context-free rescue, while high-edit (`raw_edit > 0.75`) mid/low-freq (`freq < 100`)
+            //   guesses or short (`len <= 4`, `raw_edit >= 0.85`) guesses without context and
+            //   uncontextualized ties teach abstention.
+            if !recent_refs.is_empty() {
+                if *eff_freq < 72 {
+                    let cold_cands = scorer.collect_reranker_training_candidates(
+                        &typo,
+                        &EvalContext::default(),
+                        &config,
+                        &EmptyUserRules,
+                    );
+                    for (cand, feat) in &cold_cands {
+                        if cand == target {
+                            let clear_gap = feat[19] >= 0.99 || feat[21] >= 0.25;
+                            if feat[1] <= 0.65 && clear_gap {
+                                samples.push((*feat, true));
+                            } else if feat[1] > 0.65 || !clear_gap {
+                                samples.push((*feat, false));
+                            }
+                        }
+                    }
+                } else {
+                    let cold_cands = scorer.collect_reranker_training_candidates(
+                        &typo,
+                        &EvalContext::default(),
+                        &config,
+                        &EmptyUserRules,
+                    );
+                    for (cand, feat) in &cold_cands {
+                        let no_competitor = feat[19] >= 0.99;
+                        let clear_gap = no_competitor || feat[21] >= 0.15;
+                        if cand == target {
+                            if clear_gap && feat[1] <= 0.65 {
+                                samples.push((*feat, true));
+                            } else if !no_competitor && feat[21] < 0.05 {
+                                let reps = if feat[14] >= 0.5 { 2 } else { 1 };
+                                for _ in 0..reps {
+                                    samples.push((*feat, false));
+                                }
+                            } else if (feat[1] > 0.75 && *eff_freq < 100)
+                                || (target.len() <= 4 && feat[1] >= 0.85)
+                            {
+                                for _ in 0..2 {
+                                    samples.push((*feat, false));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2d. Multi-target curated `KnownTypoDict` ties in non-supporting Leipzig contexts:
+    // teaches the reranker not to amplify weak/negative-OOV neural fluctuations into false tie-breaks.
+    if !contexts.is_empty() {
+        let mut tie_sampled = 0usize;
+        for (idx, (typo, targets)) in scorer.lexicon().dump_typos().into_iter().enumerate() {
+            if tie_sampled >= 500 {
+                break;
+            }
+            if !targets.contains('\n')
+                || scorer.lexicon().contains_valid(&typo, Dialect::EnUs)
+                || holdout.is_excluded_typed(&typo)
+                || targets
+                    .split('\n')
+                    .any(|t| !t.is_empty() && holdout.is_excluded(&typo, t))
+            {
+                continue;
+            }
+            // Pick an unrelated Leipzig clause context to exercise realistic background neural noise.
+            let ctx_entry = &contexts[(idx * 37) % contexts.len()];
+            let recent_refs: Vec<&str> = ctx_entry.1.iter().map(String::as_str).collect();
+            let prev1 = recent_refs.last().copied();
+            let prev2 = (recent_refs.len() >= 2).then(|| recent_refs[recent_refs.len() - 2]);
+            let ctx = EvalContext {
+                prev_word: prev1,
+                prev2_word: prev2,
+                recent_context: &recent_refs,
+                ..EvalContext::default()
+            };
+            let cands =
+                scorer.collect_reranker_training_candidates(&typo, &ctx, &config, &EmptyUserRules);
+            if cands.len() >= 2 {
+                let mut pushed = false;
+                for (_, feat) in &cands {
+                    let has_tie_breaker = feat[11] >= 0.15
+                        || feat[12] >= 0.15
+                        || (feat[23] >= 0.55 && feat[24] >= 0.60 && feat[22] >= 0.25);
+                    if feat[21].abs() < 0.05 && !has_tie_breaker {
+                        for _ in 0..2 {
+                            samples.push((*feat, false));
+                        }
+                        pushed = true;
+                    }
+                }
+                if pushed {
+                    tie_sampled += 1;
+                }
             }
         }
     }
@@ -1247,7 +1556,7 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
     fs::write(&out_path, &bytes).map_err(|e| e.to_string())?;
 
     println!(
-        "Trained {} (v{}, feats={}, {} B, trees={}, samples={} [pos={}, neg={}], corpus={}, logs={}, synth={}, rare_ctx={}, loss: {:.4} -> {:.4}) in {:.2}s",
+        "Trained {} (v{}, feats={}, {} B, trees={}, samples={} [pos={}, neg={}], logs={}, synth={}, valid_neg={}, rare_ctx={}, loss: {:.4} -> {:.4}) in {:.2}s",
         out_path.display(),
         model.version,
         model.num_features,
@@ -1256,10 +1565,10 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
         metrics.samples,
         metrics.positives,
         metrics.negatives,
-        corpus_rows,
         log_rows,
         synth_rows,
-        rare_conf_count,
+        valid_neg_rows,
+        rare_count + focus_count,
         metrics.initial_loss,
         metrics.final_loss,
         t0.elapsed().as_secs_f64(),
@@ -1286,8 +1595,32 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
         match out {
             EvalOutcome::Autocorrect { replacement, .. } if replacement == "disable" => {}
             other => {
+                let expl = verified_scorer.explain("dsaible", &ctx, &aggr_cfg, &EmptyUserRules);
+                let cands = verified_scorer.collect_reranker_training_candidates(
+                    "dsaible",
+                    &ctx,
+                    &aggr_cfg,
+                    &EmptyUserRules,
+                );
+                let feat_str = cands
+                    .iter()
+                    .find(|(c, _)| c == "disable")
+                    .map(|(_, f)| {
+                        let logit = verified_scorer
+                            .lexicon()
+                            .gbdt_model()
+                            .first()
+                            .map(|_| 0.0f32);
+                        let _ = logit;
+                        format!(
+                            "freq={:.3} raw_edit={:.3} dl={:.1} gap={:.3} n_margin={:.3} n_prob={:.3} n_oov={:.3}",
+                            f[0], f[1], f[10], f[21], f[22], f[23], f[24]
+                        )
+                    })
+                    .unwrap_or_default();
                 return Err(format!(
-                    "post-reranker stem-dominance failed under {aggr:?}: got {other:?}, expected Autocorrect(\"disable\")"
+                    "post-reranker stem-dominance failed under {aggr:?}: got {other:?}, expected Autocorrect(\"disable\") | {feat_str} | top={:?}",
+                    expl.top_candidates
                 ));
             }
         }
@@ -1399,13 +1732,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     eval_with_scorer(&scorer, &lang, without_count2w, &must_fix_path, &must_not_path)
 }
 
-fn load_vi_pack(root: &Path) -> Result<PackLexicon, String> {
-    #[cfg(feature = "bundled-vi")]
-    {
-        if let Ok(lex) = PackLexicon::from_bundled_vi() {
-            return Ok(lex);
-        }
-    }
+fn load_vi_pack_from_disk(root: &Path) -> Result<PackLexicon, String> {
     let skdict_path = root.join("crates/smartkey-core/assets/vi_lexicon.skdict");
     let bytes = fs::read(&skdict_path).map_err(|e| {
         format!(
@@ -1414,6 +1741,20 @@ fn load_vi_pack(root: &Path) -> Result<PackLexicon, String> {
         )
     })?;
     PackLexicon::from_owned_bytes(bytes).map_err(|e| e.to_string())
+}
+
+fn load_vi_pack(root: &Path) -> Result<PackLexicon, String> {
+    let skdict_path = root.join("crates/smartkey-core/assets/vi_lexicon.skdict");
+    if skdict_path.is_file() {
+        return load_vi_pack_from_disk(root);
+    }
+    #[cfg(feature = "bundled-vi")]
+    {
+        if let Ok(lex) = PackLexicon::from_bundled_vi() {
+            return Ok(lex);
+        }
+    }
+    load_vi_pack_from_disk(root)
 }
 
 fn feed_session_text(
@@ -2031,5 +2372,107 @@ fn main() {
     if let Err(e) = res {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn train_reranker_logs_dir_defaults_to_none() {
+        assert_eq!(resolve_train_reranker_logs_dir(None), Ok(None));
+
+        let missing = Path::new("/tmp/smartkey-nonexistent-logs-dir-check-12345");
+        assert!(resolve_train_reranker_logs_dir(Some(missing)).is_err());
+
+        let existing = env::temp_dir();
+        assert_eq!(
+            resolve_train_reranker_logs_dir(Some(&existing)),
+            Ok(Some(existing))
+        );
+    }
+
+    #[test]
+    fn holdout_filter_excludes_eval_and_replay_pairs() {
+        let must_fix = "-\tchagnes\t-\tchanges\nover\tther\t-\tthere\n-\t'chagnes'\t-\t'changes'\n";
+        let must_not = "sudo\ngit\nAPIs\n";
+        let filter = HoldoutFilter::from_corpus_str(must_fix, must_not);
+
+        assert!(filter.is_excluded("chagnes", "changes"));
+        assert!(filter.is_excluded("CHAGNES", "CHANGES"));
+        assert!(filter.is_excluded("ther", "there"));
+        assert!(filter.is_excluded("'chagnes'", "'changes'"));
+        assert!(filter.is_excluded_typed("sudo"));
+        assert!(filter.is_excluded_typed("apis"));
+        assert!(filter.is_excluded("apis", "apps"));
+        assert!(filter.is_excluded("recenyc", "recency"));
+        assert!(filter.is_excluded("dsaible", "disable"));
+        assert!(filter.is_excluded_typed("intration"));
+        assert!(filter.is_excluded_typed("pinnig"));
+
+        // Non-holdout pairs remain trainable.
+        assert!(!filter.is_excluded("changs", "changes"));
+        assert!(!filter.is_excluded("disabel", "disable"));
+        assert!(!filter.is_excluded_typed("example"));
+    }
+
+    #[test]
+    fn load_vi_pack_prefers_disk_over_bundled() {
+        let temp_root = env::temp_dir().join(format!(
+            "smartkey-dev-vi-pack-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_root);
+        let pack_dir = temp_root.join("pack_src");
+        let assets_dir = temp_root.join("crates/smartkey-core/assets");
+        fs::create_dir_all(&pack_dir).expect("create temp pack dir");
+        fs::create_dir_all(&assets_dir).expect("create temp assets dir");
+
+        fs::write(
+            pack_dir.join("pack.toml"),
+            r#"[pack]
+code = "vi"
+name = "Vietnamese"
+version = "0.2.0"
+format_version = 3
+tier = "ime_bridge"
+maintainer = "test"
+description = "test"
+license = "GPL-3.0-or-later"
+
+[variants.vi]
+freq_slot = 0
+default = true
+
+[overlays]
+shorthand = []
+slang = ["slang.txt"]
+proper_nouns = []
+dev_terms = []
+rules = []
+"#,
+        )
+        .expect("write pack.toml");
+        fs::write(pack_dir.join("slang.txt"), "uniquediskmarkerword\n").expect("write slang.txt");
+
+        let built = build_pack_from_dir(
+            &pack_dir,
+            &PackBuildOptions {
+                strict_gpl_licenses: true,
+                ..PackBuildOptions::default()
+            },
+        )
+        .expect("build synthetic vi pack");
+        fs::write(assets_dir.join("vi_lexicon.skdict"), &built.bytes)
+            .expect("write temp vi_lexicon.skdict");
+
+        let loaded = load_vi_pack(&temp_root).expect("load_vi_pack should load disk pack");
+        assert!(
+            loaded.is_slang_word("uniquediskmarkerword"),
+            "expected disk vi_lexicon.skdict to take precedence over bundled vi pack"
+        );
+
+        let _ = fs::remove_dir_all(&temp_root);
     }
 }

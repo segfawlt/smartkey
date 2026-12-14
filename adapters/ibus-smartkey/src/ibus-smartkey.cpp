@@ -880,6 +880,10 @@ void registerReloadObjectOnConn(GDBusConnection *conn,
 void onBusAcquired(GDBusConnection *conn, const gchar *name, gpointer userData) {
     (void)name;
     auto *rt = static_cast<SmartKeyIBusRuntime *>(userData);
+    if (rt != nullptr && conn != nullptr) {
+        g_clear_object(&rt->dbusConn);
+        rt->dbusConn = G_DBUS_CONNECTION(g_object_ref(conn));
+    }
     registerReloadObjectOnConn(conn, rt);
 }
 

@@ -3,6 +3,7 @@ name = "smartkey-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Pure-Rust on-device PC autocorrect and deterministic backspace-learning engine"
 
 [features]

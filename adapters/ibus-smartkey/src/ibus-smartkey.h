@@ -189,7 +189,9 @@ inline std::string formatEnginesXml(const std::vector<std::string> &langs,
         out.append("        <description>").append(xmlEscape(desc)).append("</description>\n");
         out.append("        <symbol>").append(xmlEscape(symbol)).append("</symbol>\n");
         out.append("        <icon>input-keyboard</icon>\n");
-        out.append("        <setup>smartkey tui</setup>\n");
+        out.append("        <setup>")
+            .append(xmlEscape("smartkey setup"))
+            .append("</setup>\n");
         if (!version.empty()) {
             out.append("        <version>").append(xmlEscape(version)).append("</version>\n");
         }
@@ -254,9 +256,7 @@ inline bool isBypassContentType(uint32_t purpose, uint32_t hints) {
     case IBUS_INPUT_PURPOSE_NUMBER:
     case IBUS_INPUT_PURPOSE_DIGITS:
     case IBUS_INPUT_PURPOSE_PHONE:
-#ifdef IBUS_INPUT_PURPOSE_TERMINAL
     case IBUS_INPUT_PURPOSE_TERMINAL:
-#endif
         return true;
     default:
         break;
@@ -265,11 +265,9 @@ inline bool isBypassContentType(uint32_t purpose, uint32_t hints) {
     if ((hints & IBUS_INPUT_HINT_NO_SPELLCHECK) != 0) {
         return true;
     }
-#ifdef IBUS_INPUT_HINT_PRIVATE
     if ((hints & IBUS_INPUT_HINT_PRIVATE) != 0) {
         return true;
     }
-#endif
     return false;
 }
 
@@ -791,12 +789,15 @@ struct ToggleShortcut {
         if (kv == keyval) {
             return true;
         }
+        const gunichar uKv = ibus_keyval_to_unicode(kv);
+        const gunichar uTarget = ibus_keyval_to_unicode(keyval);
+        if (uKv == 0 || uTarget == 0) {
+            return false;
+        }
         const uint32_t lowerKv =
-            ibus_unicode_to_keyval(static_cast<gunichar>(
-                std::tolower(static_cast<int>(ibus_keyval_to_unicode(kv)))));
+            ibus_unicode_to_keyval(g_unichar_tolower(uKv));
         const uint32_t lowerTarget =
-            ibus_unicode_to_keyval(static_cast<gunichar>(
-                std::tolower(static_cast<int>(ibus_keyval_to_unicode(keyval)))));
+            ibus_unicode_to_keyval(g_unichar_tolower(uTarget));
         return lowerKv != 0 && lowerKv == lowerTarget;
     }
 };

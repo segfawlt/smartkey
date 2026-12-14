@@ -142,7 +142,9 @@ pub enum TokenAnalysis {
         trailing_quotes: String,
         /// True if `core` already had a physical Shift/CapsLock slip corrected relative to input.
         shift_slip_fixed: bool,
-        /// True if input started with intentional TitleCase (`Apple`, `Chagnes`).
+        /// True if input started with surface TitleCase (`Apple`, `Chagnes`), including sentence-start
+        /// capitalization (`"Teh "`). Callers gating proper-noun unmasking must additionally check
+        /// `!at_sentence_start` (`explicit_title_case`).
         user_title_case: bool,
     },
 }

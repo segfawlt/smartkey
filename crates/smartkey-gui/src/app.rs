@@ -366,8 +366,23 @@ fn save_persisted_zoom_offset(offset: f32) {
 }
 
 fn is_valid_lang_code(raw: &str) -> bool {
-    let norm = raw.trim().to_ascii_lowercase();
-    matches!(norm.as_str(), "en" | "vi" | "es" | "fr")
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return false;
+    }
+    let mut parts = trimmed.split(['-', '_']);
+    let Some(primary) = parts.next() else {
+        return false;
+    };
+    if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    for sub in parts {
+        if !(2..=8).contains(&sub.len()) || !sub.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return false;
+        }
+    }
+    true
 }
 
 fn prefill_form_from_dict_row(section: DictSection, cols: &[String]) -> Form {
@@ -1311,6 +1326,10 @@ impl App {
             }
             Message::SetAppProfile { app, profile } => {
                 self.activity_app_picker = None;
+                if self.snapshot.parse_locked {
+                    self.set_toast("Fix rules.toml syntax error to unlock edits", true);
+                    return Task::none();
+                }
                 let label = profile.map_or("Built-in".to_string(), |p| format!("{p:?}"));
                 self.mutate(
                     ChangeKind::Changed,
@@ -1983,7 +2002,7 @@ impl App {
             let raw_lang = self.dict_form.value(i);
             if !is_valid_lang_code(raw_lang) {
                 let err = format!(
-                    "Unsupported language \"{raw_lang}\" — use en, vi, es, or fr"
+                    "Invalid language code \"{raw_lang}\" — use an ISO code like en, vi, de, or zh-Hans"
                 );
                 self.dict_form_error = Some(err.clone());
                 self.set_toast(err, true);
@@ -3023,5 +3042,82 @@ mod tests {
         // Move selection across Dictionary & Activity too
         let _ = app.update(Message::MoveSelection(1));
         assert_eq!(app.review_selected, Some(1));
+    }
+
+    #[test]
+    fn is_valid_lang_code_accepts_iso_tags_and_rejects_invalid() {
+        for valid in [
+            "en", "vi", "es", "fr", "de", "pt", "ja", "fil", "yue", "zh-Hans", "pt-BR",
+            "en_US", "es-419", "sr-Latn-RS", " De ",
+        ] {
+            assert!(is_valid_lang_code(valid), "expected valid: {valid:?}");
+        }
+        for invalid in [
+            "", "   ", "a", "engish", "english", "12", "e1", "en-", "-en", "en--us",
+            "en__us", "en us", "../en", "en/vi", "en:word", "en-1", "é",
+        ] {
+            assert!(!is_valid_lang_code(invalid), "expected invalid: {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn dict_form_accepts_extended_iso_lang_codes() {
+        let dir = temp_test_dir("dict_iso_langs");
+        let log_dir = dir.join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(dir.join("rules.toml"), "[settings]\nenabled = true\n").unwrap();
+
+        let mut app = mk_test_app(Vec::new());
+        app.config_dir = dir.clone();
+        app.log_dir = log_dir;
+        app.screen = Screen::Dictionary;
+        app.refresh();
+
+        for (word, lang) in [("danke", "de"), ("obrigado", "pt"), ("pinyin", "zh-Hans")] {
+            let _ = app.update(Message::DictToggleAddForm);
+            let _ = app.update(Message::DictFormFieldChanged(0, word.into()));
+            let _ = app.update(Message::DictFormFieldChanged(1, lang.into()));
+            let _ = app.update(Message::DictFormSubmit);
+            assert!(
+                !app.dict_add_open,
+                "expected {lang:?} to succeed, got error: {:?}",
+                app.dict_form_error
+            );
+        }
+        assert_eq!(app.dict_view.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_app_profile_blocked_when_parse_locked() {
+        let dir = temp_test_dir("app_profile_locked");
+        let log_dir = dir.join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let raw_broken = "[settings\nenabled = true\n";
+        std::fs::write(dir.join("rules.toml"), raw_broken).unwrap();
+
+        let (mut app, _) = App::new(LaunchConfig {
+            config_dir: dir.clone(),
+            log_dir,
+            scale_override: Some(1.0),
+            initial_screen: Screen::Settings,
+        });
+        assert!(app.snapshot.parse_locked);
+
+        let _ = app.update(Message::SetAppProfile {
+            app: "firefox".into(),
+            profile: Some(AppProfile::Bypass),
+        });
+        assert!(app.history.is_empty());
+        assert!(app.undo_stack.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("rules.toml")).unwrap(),
+            raw_broken
+        );
+        assert!(app
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.error && t.text.contains("syntax error")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

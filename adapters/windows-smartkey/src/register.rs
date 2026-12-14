@@ -1,10 +1,12 @@
 use std::ffi::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows::core::{implement, GUID, HRESULT, Interface, PCWSTR};
 use windows::Win32::Foundation::{
-    CLASS_E_CLASSNOTAVAILABLE, E_NOINTERFACE, HINSTANCE, HMODULE, S_FALSE, S_OK, WIN32_ERROR,
+    CLASS_E_CLASSNOTAVAILABLE, E_FAIL, E_NOINTERFACE, E_UNEXPECTED, FALSE, HINSTANCE, HMODULE,
+    S_FALSE, S_OK, WIN32_ERROR,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, IClassFactory, IClassFactory_Impl,
@@ -375,24 +377,30 @@ impl IClassFactory_Impl for SmartKeyClassFactory_Impl {
         riid: *const GUID,
         ppvobject: *mut *mut c_void,
     ) -> windows_core::Result<()> {
-        if ppvobject.is_null() || riid.is_null() {
-            return Err(E_NOINTERFACE.into());
-        }
-        unsafe { *ppvobject = std::ptr::null_mut() };
-        if !punkouter.is_null() {
-            return Err(windows::Win32::Foundation::CLASS_E_NOAGGREGATION.into());
-        }
-        let service: windows_core::IUnknown = SmartKeyTextService::new().into();
-        unsafe { service.query(riid, ppvobject).ok() }
+        catch_unwind(AssertUnwindSafe(|| -> windows_core::Result<()> {
+            if ppvobject.is_null() || riid.is_null() {
+                return Err(E_NOINTERFACE.into());
+            }
+            unsafe { *ppvobject = std::ptr::null_mut() };
+            if !punkouter.is_null() {
+                return Err(windows::Win32::Foundation::CLASS_E_NOAGGREGATION.into());
+            }
+            let service: windows_core::IUnknown = SmartKeyTextService::new().into();
+            unsafe { service.query(riid, ppvobject).ok() }
+        }))
+        .unwrap_or_else(|_| Err(E_UNEXPECTED.into()))
     }
 
     fn LockServer(&self, flock: windows_core::BOOL) -> windows_core::Result<()> {
-        if flock.as_bool() {
-            increment_dll_ref();
-        } else {
-            decrement_dll_ref();
-        }
-        Ok(())
+        catch_unwind(AssertUnwindSafe(|| -> windows_core::Result<()> {
+            if flock.as_bool() {
+                increment_dll_ref();
+            } else {
+                decrement_dll_ref();
+            }
+            Ok(())
+        }))
+        .unwrap_or_else(|_| Err(E_UNEXPECTED.into()))
     }
 }
 
@@ -405,15 +413,18 @@ pub unsafe extern "system" fn DllMain(
     reason: u32,
     _reserved: *mut c_void,
 ) -> i32 {
-    match reason {
-        DLL_PROCESS_ATTACH => {
-            DLL_MODULE.store(hinst.0 as usize, Ordering::SeqCst);
-            let _ = DisableThreadLibraryCalls(HMODULE(hinst.0));
+    catch_unwind(AssertUnwindSafe(|| -> i32 {
+        match reason {
+            DLL_PROCESS_ATTACH => {
+                DLL_MODULE.store(hinst.0 as usize, Ordering::SeqCst);
+                let _ = DisableThreadLibraryCalls(HMODULE(hinst.0));
+            }
+            DLL_PROCESS_DETACH => {}
+            _ => {}
         }
-        DLL_PROCESS_DETACH => {}
-        _ => {}
-    }
-    1
+        1
+    }))
+    .unwrap_or(FALSE.0)
 }
 
 /// # Safety
@@ -425,15 +436,18 @@ pub unsafe extern "system" fn DllGetClassObject(
     riid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    if ppv.is_null() || rclsid.is_null() || riid.is_null() {
-        return E_NOINTERFACE;
-    }
-    *ppv = std::ptr::null_mut();
-    if *rclsid != CLSID_SMARTKEY_TEXT_SERVICE {
-        return CLASS_E_CLASSNOTAVAILABLE;
-    }
-    let factory: windows_core::IUnknown = SmartKeyClassFactory.into();
-    factory.query(riid, ppv)
+    catch_unwind(AssertUnwindSafe(|| -> HRESULT {
+        if ppv.is_null() || rclsid.is_null() || riid.is_null() {
+            return E_NOINTERFACE;
+        }
+        *ppv = std::ptr::null_mut();
+        if *rclsid != CLSID_SMARTKEY_TEXT_SERVICE {
+            return CLASS_E_CLASSNOTAVAILABLE;
+        }
+        let factory: windows_core::IUnknown = SmartKeyClassFactory.into();
+        factory.query(riid, ppv)
+    }))
+    .unwrap_or(E_FAIL)
 }
 
 /// # Safety
@@ -441,11 +455,14 @@ pub unsafe extern "system" fn DllGetClassObject(
 /// Invoked by COM to query DLL unload eligibility via atomic `DLL_REF_COUNT`.
 #[no_mangle]
 pub unsafe extern "system" fn DllCanUnloadNow() -> HRESULT {
-    if DLL_REF_COUNT.load(Ordering::SeqCst) == 0 {
-        S_OK
-    } else {
-        S_FALSE
-    }
+    catch_unwind(AssertUnwindSafe(|| -> HRESULT {
+        if DLL_REF_COUNT.load(Ordering::SeqCst) == 0 {
+            S_OK
+        } else {
+            S_FALSE
+        }
+    }))
+    .unwrap_or(S_FALSE)
 }
 
 /// # Safety
@@ -453,16 +470,19 @@ pub unsafe extern "system" fn DllCanUnloadNow() -> HRESULT {
 /// Invoked by `regsvr32` or the SmartKey CLI with valid COM DLL module state.
 #[no_mangle]
 pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
-    let Ok(dll_path) = current_dll_path() else {
-        return SELFREG_E_CLASS;
-    };
-    if register_server(&dll_path, false).is_ok() {
-        return S_OK;
-    }
-    if register_server(&dll_path, true).is_ok() {
-        return S_OK;
-    }
-    SELFREG_E_CLASS
+    catch_unwind(AssertUnwindSafe(|| -> HRESULT {
+        let Ok(dll_path) = current_dll_path() else {
+            return SELFREG_E_CLASS;
+        };
+        if register_server(&dll_path, false).is_ok() {
+            return S_OK;
+        }
+        if register_server(&dll_path, true).is_ok() {
+            return S_OK;
+        }
+        SELFREG_E_CLASS
+    }))
+    .unwrap_or(E_FAIL)
 }
 
 /// # Safety
@@ -470,6 +490,64 @@ pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
 /// Invoked by `regsvr32 /u` or the SmartKey CLI with valid COM DLL module state.
 #[no_mangle]
 pub unsafe extern "system" fn DllUnregisterServer() -> HRESULT {
-    let _ = unregister_server(false);
-    S_OK
+    catch_unwind(AssertUnwindSafe(|| -> HRESULT {
+        let _ = unregister_server(false);
+        S_OK
+    }))
+    .unwrap_or(E_FAIL)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::CLASS_E_NOAGGREGATION;
+
+    #[test]
+    fn dll_get_class_object_rejects_null_and_unknown_clsid() {
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let hr_null = unsafe { DllGetClassObject(std::ptr::null(), std::ptr::null(), &mut out) };
+        assert_eq!(hr_null, E_NOINTERFACE);
+
+        let unknown = GUID::zeroed();
+        let hr_unknown = unsafe {
+            DllGetClassObject(&unknown, &IClassFactory::IID, &mut out)
+        };
+        assert_eq!(hr_unknown, CLASS_E_CLASSNOTAVAILABLE);
+        assert!(out.is_null());
+    }
+
+    #[test]
+    fn class_factory_creates_service_and_guards_null_or_aggregation() {
+        let mut factory_ptr: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            DllGetClassObject(
+                &CLSID_SMARTKEY_TEXT_SERVICE,
+                &IClassFactory::IID,
+                &mut factory_ptr,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        assert!(!factory_ptr.is_null());
+        let factory: IClassFactory = unsafe { IClassFactory::from_raw(factory_ptr) };
+
+        let err_null = unsafe {
+            (windows_core::Interface::vtable(&factory).CreateInstance)(
+                windows_core::Interface::as_raw(&factory),
+                std::ptr::null_mut(),
+                &windows_core::IUnknown::IID,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(err_null, E_NOINTERFACE);
+
+        let outer: windows_core::IUnknown = SmartKeyClassFactory.into();
+        let err_agg = unsafe { factory.CreateInstance::<_, windows_core::IUnknown>(&outer) };
+        assert_eq!(err_agg.unwrap_err().code(), CLASS_E_NOAGGREGATION);
+
+        let _svc: windows_core::IUnknown = unsafe {
+            factory
+                .CreateInstance(None)
+                .expect("CreateInstance should succeed")
+        };
+    }
 }

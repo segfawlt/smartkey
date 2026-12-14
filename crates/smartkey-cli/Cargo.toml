@@ -3,6 +3,7 @@ name = "smartkey-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 default-run = "smartkey"
 description = "Control CLI (`smartkey` / `smartkeyctl`) and maintainer corpus tools (`smartkey-dev`) for SmartKey"
 

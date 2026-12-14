@@ -383,8 +383,9 @@ fn six_row_matrix_and_guards_behave_exact_to_spec() {
         assert!(!engine.store().compiled().personal_dict.contains("alot"));
 
         // Typing `alot ` a 2nd time stays `alot ` without needing another Backspace, and graduates `alot` to `personal_dict`!
-        let evs = feed_keys(&mut session, &mut engine, &mut buf, "alot <ENTER>");
+        let mut evs = feed_keys(&mut session, &mut engine, &mut buf, "alot <ENTER>");
         assert_eq!(buf, "alot \n");
+        evs.extend(session.reset(&mut engine));
         assert!(evs.contains(&LearnEvent::GraduatedPersonalWord {
             lang: "en".to_string(),
             word: "alot".to_string(),
@@ -1173,6 +1174,7 @@ fn test_canonical_casing_learning_and_typo_repair() {
         &mut buf,
         "PyTorch, PyTorch, PyTorch.<ENTER>",
     );
+    let _ = session.reset(&mut engine);
     assert_eq!(
         engine
             .store()
@@ -1189,8 +1191,9 @@ fn test_canonical_casing_learning_and_typo_repair() {
         &mut session,
         &mut engine,
         &mut buf,
-        "Hyprland, Hyprland; Hyprland.<ENTER>",
+        "use Hyprland, Hyprland; Hyprland.<ENTER>",
     );
+    let _ = session.reset(&mut engine);
     assert_eq!(
         engine
             .store()
@@ -1209,6 +1212,7 @@ fn test_canonical_casing_learning_and_typo_repair() {
         &mut buf,
         "OpenClaww<BS> OpenClaw `code` OpenClaw <ENTER>",
     );
+    let _ = session.reset(&mut engine);
     assert_eq!(
         engine
             .store()
@@ -1295,6 +1299,7 @@ fn test_untouched_unknowns_cleanup_on_manual_fix_backspace_and_demotion() {
         &mut buf,
         "quxkorp quxkorp quxkorp <ENTER>",
     );
+    let _ = session.reset(&mut engine);
     assert!(engine.store().compiled().personal_dict.contains("quxkorp"));
     feed_keys(
         &mut session,
@@ -1985,6 +1990,7 @@ fn uppercase_to_lowercase_manual_edit_logs_shields_and_downgrades_personal_case(
             &mut b,
             "Domixi, Domixi, Domixi.<ENTER>",
         );
+        let _ = s.reset(&mut engine);
         assert_eq!(
             engine
                 .store()
@@ -2154,6 +2160,7 @@ fn sentence_start_untouched_oov_followed_by_lowercase_graduates_lowercase_and_sk
         &mut b,
         "Zyxkorp. we use zyxkorp and zyxkorp.<ENTER>",
     );
+    let _ = s.reset(&mut engine);
     assert_eq!(
         engine
             .store()
@@ -2193,6 +2200,7 @@ fn english_mode_skips_untouched_raw_telex_words_but_keeps_3char_brands() {
         .contains_key("en:chawcs"));
 
     feed_keys(&mut s, &mut engine, &mut b, "dux and dux and dux.<ENTER>");
+    let _ = s.reset(&mut engine);
     assert!(
         engine.store().is_personal_word("dux"),
         "3-char brand tokens must remain eligible for English personal_dict graduation"
@@ -3667,4 +3675,182 @@ fn test_m3_session_path_b_closed_allowlist_ignores_open_class_words() {
     assert_eq!(declined, vec![("form", "from")]);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "bundled-en")]
+#[test]
+fn one_word_backspace_confirmation_window_survives_enter_backtick_and_mobile_untouched() {
+    // 1. `Enter`: immediate `BackSpace` cancels both `pending_recent_word` and `pending_unknown`,
+    //    while advancing to a subsequent token flushes them.
+    {
+        let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+        let mut session = SmartKeySession::new();
+        let mut buf = String::new();
+
+        feed_keys(&mut session, &mut engine, &mut buf, "zxqenter<ENTER>");
+        assert!(!engine.store().is_recent_word_for("en", "zxqenter"));
+        assert!(!engine
+            .store()
+            .state()
+            .untouched_unknowns
+            .contains_key("en:zxqenter"));
+
+        feed_keys(&mut session, &mut engine, &mut buf, "<BS>");
+        let _ = session.reset(&mut engine);
+        assert!(
+            !engine.store().is_recent_word_for("en", "zxqenter"),
+            "BackSpace right after Enter must cancel pending_recent_word"
+        );
+        assert!(
+            !engine
+                .store()
+                .state()
+                .untouched_unknowns
+                .contains_key("en:zxqenter"),
+            "BackSpace right after Enter must cancel pending_unknown"
+        );
+
+        // Advancing with a subsequent token after Enter flushes the staged word.
+        feed_keys(&mut session, &mut engine, &mut buf, "zxqenter<ENTER>ok ");
+        assert!(engine.store().is_recent_word_for("en", "zxqenter"));
+        assert_eq!(
+            engine
+                .store()
+                .state()
+                .untouched_unknowns
+                .get("en:zxqenter")
+                .copied(),
+            Some(1)
+        );
+    }
+
+    // 2. Backtick `` ` ``: immediate `BackSpace` cancels both `pending_recent_word` and `pending_unknown`,
+    //    while typing inside backticks flushes the pre-backtick word without staging inline code.
+    {
+        let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+        let mut session = SmartKeySession::new();
+        let mut buf = String::new();
+
+        feed_keys(&mut session, &mut engine, &mut buf, "zxqvar`");
+        assert!(!engine.store().is_recent_word_for("en", "zxqvar"));
+        assert!(!engine
+            .store()
+            .state()
+            .untouched_unknowns
+            .contains_key("en:zxqvar"));
+
+        feed_keys(&mut session, &mut engine, &mut buf, "<BS>");
+        let _ = session.reset(&mut engine);
+        assert!(
+            !engine.store().is_recent_word_for("en", "zxqvar"),
+            "BackSpace right after backtick must cancel pending_recent_word"
+        );
+        assert!(
+            !engine
+                .store()
+                .state()
+                .untouched_unknowns
+                .contains_key("en:zxqvar"),
+            "BackSpace right after backtick must cancel pending_unknown"
+        );
+
+        let mut s2 = SmartKeySession::new();
+        let mut b2 = String::new();
+        feed_keys(&mut s2, &mut engine, &mut b2, "zxqvar`inline` next ");
+        assert!(engine.store().is_recent_word_for("en", "zxqvar"));
+        assert!(!engine.store().is_recent_word_for("en", "inline"));
+        assert_eq!(
+            engine
+                .store()
+                .state()
+                .untouched_unknowns
+                .get("en:zxqvar")
+                .copied(),
+            Some(1)
+        );
+        assert!(!engine
+            .store()
+            .state()
+            .untouched_unknowns
+            .contains_key("en:inline"));
+    }
+
+    // 3. `on_mobile_untouched_commit`: defers 1 word so immediate `BackSpace` cancels staging,
+    //    while committing the next word flushes the prior word and returns its `LearnEvent`.
+    {
+        let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+        let mut session = SmartKeySession::new();
+
+        assert_eq!(
+            session.on_mobile_untouched_commit(&mut engine, "moblword"),
+            LearnEvent::None
+        );
+        assert!(!engine.store().is_recent_word_for("en", "moblword"));
+        assert!(!engine
+            .store()
+            .state()
+            .untouched_unknowns
+            .contains_key("en:moblword"));
+
+        // Immediate BackSpace cancels both `pending_recent_word` and `pending_unknown`.
+        let _ = session.process_key(&mut engine, KeyInput::BackSpace, 100);
+        let _ = session.reset(&mut engine);
+        assert!(!engine.store().is_recent_word_for("en", "moblword"));
+        assert!(!engine
+            .store()
+            .state()
+            .untouched_unknowns
+            .contains_key("en:moblword"));
+
+        // Advancing 3 times + final flush graduates `moblword` cleanly on the trailing commit/reset.
+        assert_eq!(
+            session.on_mobile_untouched_commit(&mut engine, "moblword"),
+            LearnEvent::None
+        );
+        assert_eq!(
+            session.on_mobile_untouched_commit(&mut engine, "and"),
+            LearnEvent::StagedUntouchedUnknown {
+                lang: "en".to_string(),
+                word: "moblword".to_string(),
+                count: 1,
+            }
+        );
+        assert!(engine.store().is_recent_word_for("en", "moblword"));
+        assert_eq!(
+            engine
+                .store()
+                .state()
+                .untouched_unknowns
+                .get("en:moblword")
+                .copied(),
+            Some(1)
+        );
+
+        assert_eq!(
+            session.on_mobile_untouched_commit(&mut engine, "moblword"),
+            LearnEvent::None
+        );
+        assert_eq!(
+            session.on_mobile_untouched_commit(&mut engine, "and"),
+            LearnEvent::StagedUntouchedUnknown {
+                lang: "en".to_string(),
+                word: "moblword".to_string(),
+                count: 2,
+            }
+        );
+        assert_eq!(
+            session.on_mobile_untouched_commit(&mut engine, "moblword"),
+            LearnEvent::None
+        );
+        assert!(!engine.store().is_personal_word("moblword"));
+        let ev = session.on_mobile_untouched_commit(&mut engine, "done");
+        assert_eq!(
+            ev,
+            LearnEvent::GraduatedPersonalWord {
+                lang: "en".to_string(),
+                word: "moblword".to_string(),
+            }
+        );
+        assert!(engine.store().is_personal_word("moblword"));
+    }
 }

@@ -1,12 +1,12 @@
 # Maintainer: segfawlt <segfawlt@users.noreply.github.com>
 pkgname=smartkey-gui
-pkgver=0.4.1
+pkgver=0.4.2
 pkgrel=1
 pkgdesc="Optional desktop GUI for SmartKey autocorrect, dictionary, and learned rules"
 arch=('x86_64' 'aarch64')
 url="https://github.com/segfawlt/smartkey"
 license=('GPL-3.0-or-later')
-depends=('gcc-libs' 'glibc')
+depends=('gcc-libs' 'glibc' 'fontconfig' 'libxkbcommon' 'freetype2')
 optdepends=('fcitx5-smartkey: Fcitx5 autocorrect engine')
 makedepends=('cargo')
 options=('!debug' '!lto')

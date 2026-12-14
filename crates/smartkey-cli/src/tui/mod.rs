@@ -870,6 +870,9 @@ mod tests {
     fn warnings_render_at_bottom_not_top() {
         let d = dirs("bottom_warn");
         let mut app = App::new(d.cfg.clone(), d.logs.clone(), test_reload);
+        app.fcitx5_running = true;
+        app.ibus_running = false;
+        app.lotus_installed = true;
         app.env_warnings = vec!["XMODIFIERS test warn".into()];
 
         let act = screen_text(&app, 110, 32);
@@ -902,7 +905,11 @@ mod tests {
 
         let d_bad = dirs("bottom_crit");
         fs::write(d_bad.cfg.join("rules.toml"), "enabled = [broken toml\n").unwrap();
-        let bad_app = App::new(d_bad.cfg.clone(), d_bad.logs.clone(), test_reload);
+        let mut bad_app = App::new(d_bad.cfg.clone(), d_bad.logs.clone(), test_reload);
+        bad_app.fcitx5_running = true;
+        bad_app.ibus_running = false;
+        bad_app.lotus_installed = true;
+        bad_app.env_warnings.clear();
         let bad_screen = screen_text(&bad_app, 110, 32);
         let bad_lines: Vec<&str> = bad_screen.lines().collect();
         assert!(
@@ -914,6 +921,23 @@ mod tests {
                 .join("\n")
                 .contains("changes are blocked"),
             "critical banner missing near bottom:\n{bad_screen}"
+        );
+
+        // Headless/clean host with neither Fcitx5 nor IBus running emits two bottom banners
+        // while keeping the top border intact.
+        bad_app.fcitx5_running = false;
+        bad_app.ibus_running = false;
+        let headless_screen = screen_text(&bad_app, 110, 32);
+        let headless_lines: Vec<&str> = headless_screen.lines().collect();
+        assert!(
+            headless_lines[0].starts_with('╭'),
+            "critical banner must sit at bottom on headless hosts too:\n{headless_screen}"
+        );
+        let bottom_four = headless_lines[headless_lines.len() - 4..].join("\n");
+        assert!(
+            bottom_four.contains("changes are blocked")
+                && bottom_four.contains("Fcitx5 is not running"),
+            "both banners missing near bottom on headless host:\n{headless_screen}"
         );
     }
 

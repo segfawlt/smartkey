@@ -1940,19 +1940,22 @@ fn parse_local_date_midnight_ms(ymd: &str) -> Option<u64> {
 
 fn parse_duration_ms(raw: &str) -> Result<u64, String> {
     let trimmed = raw.trim();
-    if trimmed.len() >= 2 {
-        let (num_part, unit_part) = trimmed.split_at(trimmed.len() - 1);
-        if let Ok(n) = num_part.parse::<u64>() {
-            let mult_ms = match unit_part {
-                "s" | "S" => Some(1_000u64),
-                "m" | "M" => Some(60_000u64),
-                "h" | "H" => Some(3_600_000u64),
-                "d" | "D" => Some(86_400_000u64),
-                "w" | "W" => Some(7 * 86_400_000u64),
-                _ => None,
-            };
-            if let Some(unit) = mult_ms {
-                return Ok(n.saturating_mul(unit));
+    let mut chars = trimmed.chars();
+    if let Some(unit_ch) = chars.next_back() {
+        let num_part = chars.as_str();
+        if !num_part.is_empty() {
+            if let Ok(n) = num_part.parse::<u64>() {
+                let mult_ms = match unit_ch {
+                    's' | 'S' => Some(1_000u64),
+                    'm' | 'M' => Some(60_000u64),
+                    'h' | 'H' => Some(3_600_000u64),
+                    'd' | 'D' => Some(86_400_000u64),
+                    'w' | 'W' => Some(7 * 86_400_000u64),
+                    _ => None,
+                };
+                if let Some(unit) = mult_ms {
+                    return Ok(n.saturating_mul(unit));
+                }
             }
         }
     }
@@ -3422,6 +3425,22 @@ fn render_dict_list_lines(
     (lines, found)
 }
 
+fn validate_dict_lang(lang: &str) -> Result<&str, CliError> {
+    if !lang.is_empty()
+        && lang.len() <= 16
+        && !lang.starts_with('.')
+        && lang
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Ok(lang)
+    } else {
+        Err(CliError::Usage(format!(
+            "invalid language pack id {lang:?} (expected 1-16 ASCII alphanumeric, '_' or '-' characters)"
+        )))
+    }
+}
+
 fn cmd_dict(args: &[String]) -> CliResult {
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => {
@@ -3520,7 +3539,7 @@ fn cmd_dict(args: &[String]) -> CliResult {
                     "usage: smartkey dict install <lang> <path_or_url>".to_string(),
                 ));
             }
-            let lang = &args[1];
+            let lang = validate_dict_lang(&args[1])?;
             let source = &args[2];
             let user_dir = smartkey_core::default_user_dict_dir();
             fs::create_dir_all(&user_dir).map_err(|e| CliError::Runtime(e.to_string()))?;
@@ -3576,7 +3595,7 @@ fn cmd_dict(args: &[String]) -> CliResult {
                     "usage: smartkey dict remove <lang>".to_string(),
                 ));
             }
-            let lang = &args[1];
+            let lang = validate_dict_lang(&args[1])?;
             let user_dir = smartkey_core::default_user_dict_dir();
             let target_path = user_dir.join(format!("{lang}.skdict"));
             if target_path.exists() {
@@ -3605,7 +3624,7 @@ fn cmd_dict(args: &[String]) -> CliResult {
                     "usage: smartkey dict update [lang]".to_string(),
                 ));
             }
-            let lang = args.get(1).map(String::as_str).unwrap_or("en");
+            let lang = validate_dict_lang(args.get(1).map(String::as_str).unwrap_or("en"))?;
             println!("Checking GitHub releases from segfawlt/smartkey for '{lang}'...");
             let url = format!(
                 "https://github.com/segfawlt/smartkey/releases/latest/download/{lang}.skdict"
@@ -4508,6 +4527,185 @@ fn cmd_uninstall(args: &[String]) -> CliResult {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SetupLaunch {
+    Gui { bin: PathBuf, args: Vec<String> },
+    Terminal { bin: PathBuf, args: Vec<String> },
+    FallbackNotify,
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_executable_in_path_list(
+    name: &str,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let path_var = path_env?;
+    for dir in env::split_paths(path_var) {
+        let candidate = dir.join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        if !name.ends_with(".exe") {
+            let exe = dir.join(format!("{name}.exe"));
+            if is_executable_file(&exe) {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+fn plan_setup_launch<F>(find_bin: F, tui_exe: &Path, extra_args: &[String]) -> SetupLaunch
+where
+    F: Fn(&str) -> Option<PathBuf>,
+{
+    if let Some(gui_bin) = find_bin("smartkey-gui") {
+        return SetupLaunch::Gui {
+            bin: gui_bin,
+            args: extra_args.to_vec(),
+        };
+    }
+
+    const TERMINALS: &[(&str, &[&str])] = &[
+        ("xdg-terminal-exec", &[]),
+        ("kgx", &["--"]),
+        ("gnome-terminal", &["--"]),
+        ("konsole", &["-e"]),
+        ("kitty", &[]),
+        ("alacritty", &["-e"]),
+        ("foot", &[]),
+        ("xterm", &["-e"]),
+    ];
+
+    for &(term, prefix) in TERMINALS {
+        if let Some(term_bin) = find_bin(term) {
+            let mut args: Vec<String> = prefix.iter().map(|s| (*s).to_string()).collect();
+            args.push(tui_exe.to_string_lossy().into_owned());
+            args.push("tui".to_string());
+            args.extend(extra_args.iter().cloned());
+            return SetupLaunch::Terminal {
+                bin: term_bin,
+                args,
+            };
+        }
+    }
+
+    SetupLaunch::FallbackNotify
+}
+
+fn cmd_setup(args: &[String]) -> CliResult {
+    let mut extra_args = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "USAGE:\n  smartkey setup [--dir <path>] [--log-dir <path>]\n\n\
+                     Launch SmartKey configuration (prefers smartkey-gui, else opens smartkey tui in an available terminal emulator)."
+                );
+                return Ok(());
+            }
+            "--dir" | "--log-dir" => {
+                let flag = &args[i];
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err(CliError::Usage(format!("{flag} requires a path")));
+                };
+                extra_args.push(flag.clone());
+                extra_args.push(val.clone());
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unknown argument for setup: {other:?} (see `smartkey setup --help`)"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let path_env = env::var_os("PATH");
+    let sibling_dir = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let find_bin = |name: &str| -> Option<PathBuf> {
+        find_executable_in_path_list(name, path_env.as_deref()).or_else(|| {
+            if name == "smartkey-gui" {
+                sibling_dir.as_ref().and_then(|dir| {
+                    let cand = dir.join(name);
+                    if is_executable_file(&cand) {
+                        return Some(cand);
+                    }
+                    #[cfg(windows)]
+                    {
+                        let exe = dir.join("smartkey-gui.exe");
+                        if is_executable_file(&exe) {
+                            return Some(exe);
+                        }
+                    }
+                    None
+                })
+            } else {
+                None
+            }
+        })
+    };
+
+    let tui_exe = env::current_exe()
+        .ok()
+        .or_else(|| find_executable_in_path_list("smartkey", path_env.as_deref()))
+        .unwrap_or_else(|| PathBuf::from("smartkey"));
+
+    match plan_setup_launch(find_bin, &tui_exe, &extra_args) {
+        SetupLaunch::Gui { bin, args } | SetupLaunch::Terminal { bin, args } => {
+            let status = Command::new(&bin)
+                .args(&args)
+                .status()
+                .map_err(|e| CliError::Runtime(format!("failed to launch {}: {e}", bin.display())))?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(CliError::Runtime(format!(
+                    "{} exited with status {status}",
+                    bin.display()
+                )))
+            }
+        }
+        SetupLaunch::FallbackNotify => {
+            if let Some(notify_bin) =
+                find_executable_in_path_list("notify-send", path_env.as_deref())
+            {
+                let _ = Command::new(notify_bin)
+                    .args([
+                        "SmartKey Setup",
+                        "Neither smartkey-gui nor a terminal emulator was found. Run `smartkey tui` in a terminal.",
+                    ])
+                    .status();
+            }
+            Err(CliError::Runtime(
+                "could not launch SmartKey setup: neither smartkey-gui nor a supported terminal emulator (xdg-terminal-exec, kgx, gnome-terminal, konsole, kitty, alacritty, foot, xterm) was found in PATH; run `smartkey tui` in a terminal"
+                    .to_string(),
+            ))
+        }
+    }
+}
+
 fn print_help() {
     println!(
         "\
@@ -4539,6 +4737,7 @@ COMMANDS:
                                                          Manage modular input-method & language bridge plugins
   dict|dicts [list [-v] [--json]|dir|install <lang> <src>|remove <lang>|update [lang]]
                                                          Inspect and manage modular language dictionary packs
+  setup [--dir <path>] [--log-dir <path>]                Launch desktop settings (smartkey-gui or terminal-wrapped smartkey tui)
   tui|ui [--dir <path>] [--log-dir <path>]               Interactive terminal manager for rules, settings, apps, and logs
   init [--preset <name>] [--dir <path>] [--force]        Initialize rules.toml from a starter preset
   repl [--lang en|vi] [--dir <path>] [--in-memory]       Interactive terminal typing & learning sandbox
@@ -4570,6 +4769,7 @@ fn run_cli(args: &[String]) -> CliResult {
         Some("app" | "apps") => cmd_app(&args[1..]),
         Some("plugin" | "plugins") => cmd_plugin(&args[1..]),
         Some("dict" | "dicts") => cmd_dict(&args[1..]),
+        Some("setup") => cmd_setup(&args[1..]),
         Some("tui" | "ui") => tui::cmd_tui(&args[1..]),
         Some("repl") => cmd_repl(&args[1..]),
         Some("--version" | "-V") => {
@@ -4654,7 +4854,7 @@ mod tests {
         // Per-command `--help` exits Ok(())
         for sub in [
             "status", "enable", "reload", "install", "uninstall", "init", "rules", "config", "log",
-            "trace", "explain", "app", "plugin", "dict", "repl",
+            "trace", "explain", "app", "plugin", "dict", "setup", "repl",
         ] {
             assert_eq!(run_cli(&vec_args(&[sub, "--help"])), Ok(()));
         }
@@ -5494,5 +5694,123 @@ mod tests {
                 prefer_virtual_keyboard: false,
             })
         );
+    }
+
+    #[test]
+    fn parse_duration_ms_handles_valid_and_multibyte_utf8_inputs() {
+        assert_eq!(parse_duration_ms("0s"), Ok(0));
+        assert_eq!(parse_duration_ms("30m"), Ok(1_800_000));
+        assert_eq!(parse_duration_ms("2h"), Ok(7_200_000));
+        assert_eq!(parse_duration_ms("7d"), Ok(604_800_000));
+        assert_eq!(parse_duration_ms("1w"), Ok(604_800_000));
+        assert_eq!(parse_duration_ms(" 5S "), Ok(5_000));
+
+        for bad in ["5é", "é", "5é1s", "", "s", "10", "abc"] {
+            assert!(parse_duration_ms(bad).is_err(), "expected err for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn validate_dict_lang_rejects_traversal_and_invalid_ids() {
+        for valid in ["en", "vi", "es", "zh_TW", "pt-BR", "a123456789012345"] {
+            assert_eq!(validate_dict_lang(valid), Ok(valid));
+        }
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "../foo",
+            "..\\foo",
+            "/etc/passwd",
+            "a/b",
+            "en.skdict",
+            ".hidden",
+            "too_long_lang_code",
+            "en vi",
+        ] {
+            assert!(
+                matches!(validate_dict_lang(invalid), Err(CliError::Usage(_))),
+                "expected Usage error for {invalid:?}"
+            );
+        }
+
+        // End-to-end CLI commands reject traversal before touching filesystem.
+        assert!(matches!(
+            run_cli(&vec_args(&["dict", "install", "../foo", "/tmp/nonexistent"])),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            run_cli(&vec_args(&["dict", "remove", "/etc/passwd"])),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            run_cli(&vec_args(&["dict", "update", "a/b"])),
+            Err(CliError::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn plan_setup_launch_prefers_gui_then_terminal_order_then_fallback() {
+        let tui_exe = PathBuf::from("/usr/bin/smartkey");
+        let extra = vec_args(&["--dir", "/tmp/cfg"]);
+
+        let gui_plan = plan_setup_launch(
+            |name| (name == "smartkey-gui").then(|| PathBuf::from("/usr/bin/smartkey-gui")),
+            &tui_exe,
+            &extra,
+        );
+        assert_eq!(
+            gui_plan,
+            SetupLaunch::Gui {
+                bin: PathBuf::from("/usr/bin/smartkey-gui"),
+                args: extra.clone(),
+            }
+        );
+
+        let xdg_plan = plan_setup_launch(
+            |name| match name {
+                "xdg-terminal-exec" => Some(PathBuf::from("/usr/bin/xdg-terminal-exec")),
+                "kitty" => Some(PathBuf::from("/usr/bin/kitty")),
+                _ => None,
+            },
+            &tui_exe,
+            &extra,
+        );
+        assert_eq!(
+            xdg_plan,
+            SetupLaunch::Terminal {
+                bin: PathBuf::from("/usr/bin/xdg-terminal-exec"),
+                args: vec_args(&["/usr/bin/smartkey", "tui", "--dir", "/tmp/cfg"]),
+            }
+        );
+
+        let gnome_plan = plan_setup_launch(
+            |name| (name == "gnome-terminal").then(|| PathBuf::from("/usr/bin/gnome-terminal")),
+            &tui_exe,
+            &[],
+        );
+        assert_eq!(
+            gnome_plan,
+            SetupLaunch::Terminal {
+                bin: PathBuf::from("/usr/bin/gnome-terminal"),
+                args: vec_args(&["--", "/usr/bin/smartkey", "tui"]),
+            }
+        );
+
+        let alacritty_plan = plan_setup_launch(
+            |name| (name == "alacritty").then(|| PathBuf::from("/usr/bin/alacritty")),
+            &tui_exe,
+            &[],
+        );
+        assert_eq!(
+            alacritty_plan,
+            SetupLaunch::Terminal {
+                bin: PathBuf::from("/usr/bin/alacritty"),
+                args: vec_args(&["-e", "/usr/bin/smartkey", "tui"]),
+            }
+        );
+
+        let fallback_plan = plan_setup_launch(|_| None, &tui_exe, &[]);
+        assert_eq!(fallback_plan, SetupLaunch::FallbackNotify);
     }
 }

@@ -2143,9 +2143,6 @@ pub fn rescue_telex_typo_ranked_with_dict(
         .collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-    if scored.len() == 1 {
-        return Some(scored.into_iter().next()?.1);
-    }
     let best_score = scored.first()?.0;
     if best_score < VI_MIN_RESCUE_SCORE {
         return None;
@@ -2442,7 +2439,24 @@ mod tests {
         assert_eq!(rescue_telex_typo("viets").unwrap().replacement, "viết");
         assert_eq!(rescue_telex_typo("chuyenf").unwrap().replacement, "chuyền");
         assert_eq!(rescue_telex_typo("nguyenx").unwrap().replacement, "nguyễn");
-        assert_eq!(rescue_telex_typo("ddiems").unwrap().replacement, "điếm");
+        assert_eq!(rescue_telex_typo("ddiemr").unwrap().replacement, "điểm");
+        assert_eq!(rescue_telex_typo("ddienj").unwrap().replacement, "điện");
+        // Rare single-candidate `ddiems -> điếm` (`freq=58`) falls below `VI_MIN_RESCUE_SCORE` in weighted mode,
+        // while remaining rescueable in packless unweighted mode:
+        assert_eq!(rescue_telex_typo("ddiems"), None);
+        let packless_dict_s5a = resolve_default_vi_syllables();
+        assert_eq!(
+            rescue_telex_typo_ranked_with_dict(
+                "ddiems",
+                LotusOptions::default(),
+                &packless_dict_s5a,
+                None,
+                None
+            )
+            .unwrap()
+            .replacement,
+            "điếm"
+        );
 
         // Strategy 6: unambiguous 1-mark checked-coda & `ddFreeStyle` words rescue cleanly:
         assert_eq!(rescue_telex_typo("buocs").unwrap().replacement, "bước");
@@ -2601,5 +2615,73 @@ mod tests {
             rescue_telex_typo("qquoocs").map(|r| r.replacement),
             Some("quốc".to_string())
         );
+    }
+
+    #[test]
+    fn test_single_candidate_enforces_vi_min_rescue_score() {
+        use std::collections::BTreeMap;
+        use crate::lexicon::{serialize_skdict_v3, PackHeader, PackLexicon, PackTier, SkdictV3Payload};
+
+        // Synthetic VI pack with a single candidate `tiền` (`freq=40`, `score = 0.55*(40/255) - 0.10 = -0.0137 < 0.05`)
+        // and context word `có` -> `tiền` bigram (`240`).
+        let mut syls = vec!["có".to_string(), "tiền".to_string()];
+        syls.sort();
+        let i_co = syls.binary_search(&"có".to_string()).unwrap();
+        let i_tien = syls.binary_search(&"tiền".to_string()).unwrap();
+
+        let make_pack = |tien_freq: u8, bg_score: u8| -> PackLexicon {
+            let mut freqs = vec![0u8; syls.len()];
+            freqs[i_co] = 180;
+            freqs[i_tien] = tien_freq;
+            let mut bgs = BTreeMap::new();
+            if bg_score > 0 {
+                bgs.insert(((i_co as u32) << 16) | (i_tien as u32), bg_score);
+            }
+            let hdr = PackHeader {
+                lang: "vi".to_string(),
+                pack_version: [0, 4, 2],
+                tier: PackTier::ImeBridge,
+                variants: vec!["vi".to_string()],
+                freq_slots: vec![0x01],
+                default_variant_idx: 0,
+                feature_flags: 0,
+            };
+            let bytes = serialize_skdict_v3(&SkdictV3Payload {
+                header: &hdr,
+                syllable_dict: &syls,
+                syllable_freqs: &freqs,
+                syllable_bigrams: &bgs,
+                ..Default::default()
+            });
+            PackLexicon::from_owned_bytes(bytes).unwrap()
+        };
+
+        let low_pack = make_pack(40, 240);
+        let dict = low_pack.syllable_dict();
+        let opts = LotusOptions::default();
+
+        // Single candidate below VI_MIN_RESCUE_SCORE must be rejected when no context lifts it:
+        assert_eq!(
+            rescue_telex_typo_ranked_with_dict("tienf", opts, dict, Some(&low_pack), None),
+            None
+        );
+
+        // With strong bigram context (`có`), score exceeds VI_MIN_RESCUE_SCORE and succeeds:
+        let with_ctx =
+            rescue_telex_typo_ranked_with_dict("tienf", opts, dict, Some(&low_pack), Some("có"))
+                .expect("context should lift single candidate above VI_MIN_RESCUE_SCORE");
+        assert_eq!(with_ctx.replacement, "tiền");
+
+        // Higher unigram frequency (`160`) clears VI_MIN_RESCUE_SCORE even without context:
+        let high_pack = make_pack(160, 0);
+        let cold_high = rescue_telex_typo_ranked_with_dict(
+            "tienf",
+            opts,
+            high_pack.syllable_dict(),
+            Some(&high_pack),
+            None,
+        )
+        .expect("high-freq single candidate clears VI_MIN_RESCUE_SCORE");
+        assert_eq!(cold_high.replacement, "tiền");
     }
 }
