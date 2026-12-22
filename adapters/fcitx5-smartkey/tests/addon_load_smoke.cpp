@@ -17,6 +17,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <fcitx/addonmanager.h>
@@ -807,6 +808,143 @@ void verifyLotusSameBatchPacer() {
     assert(!pacer.shouldPacePress(1001, true));
 }
 
+struct ScopedTempDir {
+    std::filesystem::path path;
+
+    explicit ScopedTempDir(const std::string &prefix) {
+        std::filesystem::path tmplPath =
+            std::filesystem::temp_directory_path() / (prefix + "XXXXXX");
+        std::string tmpl = tmplPath.string();
+        char *created = ::mkdtemp(tmpl.data());
+        assert(created != nullptr && "mkdtemp failed");
+        path = created;
+        (void)::chmod(path.c_str(), 0700);
+    }
+
+    ~ScopedTempDir() {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    }
+
+    ScopedTempDir(const ScopedTempDir &) = delete;
+    ScopedTempDir &operator=(const ScopedTempDir &) = delete;
+};
+
+void verifyUtf8StepBoundaries() {
+    using fcitx::smartkey::stepUtf8Codepoint;
+
+    assert(stepUtf8Codepoint("", 0) == 0);
+    assert(stepUtf8Codepoint("a", 1) == 1);
+    assert(stepUtf8Codepoint("a", 5) == 1);
+
+    assert(stepUtf8Codepoint(std::string_view("\xC2", 1), 0) == 1);
+    assert(stepUtf8Codepoint(std::string_view("\xE2\x82", 2), 0) == 1);
+    assert(stepUtf8Codepoint(std::string_view("\xF0\x9F\x98", 3), 0) == 1);
+
+    assert(stepUtf8Codepoint(std::string_view("\xC2" "a", 2), 0) == 1);
+    assert(stepUtf8Codepoint(std::string_view("\xE2\x82" "a", 3), 0) == 1);
+    assert(stepUtf8Codepoint(std::string_view("\xF0\x9F\x98" "a", 4), 0) == 1);
+    assert(stepUtf8Codepoint(std::string_view("\xE2" "ab", 3), 0) == 1);
+    assert(stepUtf8Codepoint(std::string_view("\xF0" "abc", 4), 0) == 1);
+
+    for (unsigned int b = 0x80; b <= 0xC1; ++b) {
+        char buf[2] = {static_cast<char>(b), 'x'};
+        assert(stepUtf8Codepoint(std::string_view(buf, 2), 0) == 1);
+    }
+    for (unsigned int b = 0xF5; b <= 0xFF; ++b) {
+        char buf[2] = {static_cast<char>(b), 'x'};
+        assert(stepUtf8Codepoint(std::string_view(buf, 2), 0) == 1);
+    }
+
+    assert(stepUtf8Codepoint("a\xC3\xA9" "b", 1) == 3);
+    assert(stepUtf8Codepoint("a\xE2\x82\xAC" "b", 1) == 4);
+    assert(stepUtf8Codepoint("a\xF0\x9F\x98\x80" "b", 1) == 5);
+}
+
+void verifyStaleEchoCap() {
+    using fcitx::smartkey::DeleteCheckVerdict;
+    using fcitx::smartkey::SurroundingSyncTracker;
+
+    static_assert(SurroundingSyncTracker::kMaxStaleEchoes == 4);
+
+    SurroundingSyncTracker sync{};
+    sync.markSurroundingUpdated();
+    sync.armDeleteCheck("dont", 4, 4, "don't ");
+    for (uint32_t i = 1; i < SurroundingSyncTracker::kMaxStaleEchoes; ++i) {
+        assert(sync.verifyPendingDelete("dont", 4, 4) ==
+               DeleteCheckVerdict::StalePreCommit);
+        assert(!sync.surroundingUntrusted);
+    }
+    assert(sync.verifyPendingDelete("dont", 4, 4) ==
+           DeleteCheckVerdict::Inconclusive);
+    assert(!sync.surroundingUntrusted);
+    assert(sync.verifyPendingDelete("dont", 4, 4) ==
+           DeleteCheckVerdict::NoCheck);
+
+    sync.armDeleteCheck("dont", 4, 4, "don't ");
+    for (uint32_t i = 1; i < SurroundingSyncTracker::kMaxStaleEchoes; ++i) {
+        assert(sync.verifyPendingDelete("dont", 4, 4) ==
+               DeleteCheckVerdict::StalePreCommit);
+    }
+    assert(sync.verifyPendingDelete("don't ", 6, 6) ==
+           DeleteCheckVerdict::Confirmed);
+    assert(sync.surroundingSynced);
+
+    sync.armDeleteCheck("dont", 4, 4, "don't ");
+    assert(sync.verifyPendingDelete("dont", 4, 4) ==
+           DeleteCheckVerdict::StalePreCommit);
+    sync.armDeleteCheck("teh", 3, 3, "the ");
+    for (uint32_t i = 1; i < SurroundingSyncTracker::kMaxStaleEchoes; ++i) {
+        assert(sync.verifyPendingDelete("teh", 3, 3) ==
+               DeleteCheckVerdict::StalePreCommit);
+    }
+    assert(sync.verifyPendingDelete("teh", 3, 3) ==
+           DeleteCheckVerdict::Inconclusive);
+}
+
+void verifyEnsureOwnerDir0700() {
+    namespace fs = std::filesystem;
+    using fcitx::smartkey::ensureOwnerDir0700;
+
+    assert(!ensureOwnerDir0700(fs::path{}));
+
+    ScopedTempDir root("fcitx5_smartkey_dir_test_");
+
+    const fs::path createdDir = root.path / "nested" / "owner_dir";
+    assert(ensureOwnerDir0700(createdDir));
+    struct stat st{};
+    assert(::lstat(createdDir.c_str(), &st) == 0);
+    assert(S_ISDIR(st.st_mode));
+    assert((st.st_mode & 0777) == 0700);
+
+    const fs::path looseDir = root.path / "loose";
+    assert(fs::create_directory(looseDir));
+    assert(::chmod(looseDir.c_str(), 0755) == 0);
+    assert(ensureOwnerDir0700(looseDir));
+    assert(::lstat(looseDir.c_str(), &st) == 0);
+    assert(S_ISDIR(st.st_mode));
+    assert((st.st_mode & 0777) == 0700);
+
+    const fs::path regularFile = root.path / "not_a_dir";
+    {
+        std::ofstream out(regularFile);
+        out << "x";
+    }
+    assert(!ensureOwnerDir0700(regularFile));
+
+    const fs::path targetDir = root.path / "target";
+    assert(fs::create_directory(targetDir));
+    assert(::chmod(targetDir.c_str(), 0755) == 0);
+    const fs::path symlinkDir = root.path / "link_to_target";
+    fs::create_directory_symlink(targetDir, symlinkDir);
+    assert(!ensureOwnerDir0700(symlinkDir));
+    assert(!ensureOwnerDir0700(fs::path(symlinkDir.string() + "/")));
+    assert(::lstat(targetDir.c_str(), &st) == 0);
+    assert((st.st_mode & 0777) == 0755);
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
@@ -817,6 +955,9 @@ int main(int argc, char *argv[]) {
     verifyBackspaceCapabilityAndDroppedDeleteGuard();
     verifyMidwordPrefixReplaceGuard();
     verifyLotusSameBatchPacer();
+    verifyUtf8StepBoundaries();
+    verifyStaleEchoCap();
+    verifyEnsureOwnerDir0700();
     if (argc < 2) {
         std::cerr << "usage: addon_load_smoke <libsmartkey.so>\n";
         return 2;
@@ -825,10 +966,8 @@ int main(int argc, char *argv[]) {
     namespace fs = std::filesystem;
     const fs::path soSrc = fs::absolute(argv[1]);
 
-    const fs::path tmpRoot =
-        fs::temp_directory_path() /
-        ("fcitx5_smartkey_smoke_" + std::to_string(::getpid()));
-    fs::remove_all(tmpRoot);
+    ScopedTempDir tmpGuard("fcitx5_smartkey_smoke_");
+    const fs::path &tmpRoot = tmpGuard.path;
 
     const fs::path dataHome = tmpRoot / "data";
     const fs::path cfgHome = tmpRoot / "config";
@@ -1013,7 +1152,6 @@ int main(int argc, char *argv[]) {
     assert(fs::exists(cfgHome / "smartkey" / "rules.toml") &&
            "SmartKeyAddon did not initialize rules.toml in XDG_CONFIG_HOME");
 
-    fs::remove_all(tmpRoot);
     std::cout << "Fcitx5 AddonManager zero-env user-local load smoke test PASSED.\n";
     return 0;
 }
