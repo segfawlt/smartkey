@@ -947,6 +947,14 @@ pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(parent_dir)?;
+    }
+    #[cfg(not(unix))]
     fs::create_dir_all(parent_dir)?;
 
     let base = path
@@ -1676,8 +1684,11 @@ impl RuleStore {
         if !self.compiled.diagnostics.event_log {
             return;
         }
-        self.state.record_skipped(lang, prev_word, orig, fixed, reason);
-        let _ = self.flush_state();
+        self.with_file_lock(|this| {
+            this.sync_external_state_before_write();
+            this.state.record_skipped(lang, prev_word, orig, fixed, reason);
+            let _ = this.flush_state();
+        });
     }
 
     pub fn state(&self) -> &LearnerState {
@@ -1710,9 +1721,81 @@ impl RuleStore {
 
     /// Reloads `rules.toml` and `learner_state.json` (plus sibling `lotus.conf`) from disk if modified externally.
     pub fn reload_if_modified(&mut self) {
-        self.sync_external_edits_before_write();
-        self.sync_external_state_before_write();
+        self.reload_rules_if_modified();
+        self.reload_state_if_modified();
         self.sync_external_lotus_conf();
+    }
+
+    fn reload_rules_if_modified(&mut self) {
+        let Some(path) = self.rules_path.as_ref().cloned() else {
+            return;
+        };
+        let current_stamp = FileStamp::of(&path);
+        if current_stamp == self.last_rules_stamp {
+            return;
+        }
+        if let Ok(raw) = fs::read_to_string(&path) {
+            match raw.parse::<DocumentMut>() {
+                Ok(fresh_doc) => {
+                    self.doc = fresh_doc;
+                    self.compiled = Self::extract_compiled(&self.doc);
+                    self.parse_locked = false;
+                    self.parse_error = None;
+                    self.last_rules_stamp = current_stamp;
+                }
+                Err(_) if self.lock_depth == 0 => {
+                    self.with_file_lock(|this| {
+                        this.sync_external_edits_before_write();
+                    });
+                }
+                Err(err) => {
+                    let _ = quarantine_corrupt_file(&path, raw.as_bytes(), false);
+                    salvage_safety_flags_from_broken_toml(&raw, &mut self.compiled);
+                    self.parse_locked = true;
+                    self.parse_error = Some(err.to_string());
+                    self.last_rules_stamp = current_stamp;
+                }
+            }
+        }
+    }
+
+    fn reload_state_if_modified(&mut self) {
+        let Some(path) = self.state_path.as_ref().cloned() else {
+            return;
+        };
+        let current_stamp = FileStamp::of(&path);
+        if current_stamp == self.last_state_stamp {
+            return;
+        }
+        match fs::read(&path) {
+            Ok(raw_bytes) if !raw_bytes.iter().all(|b| b.is_ascii_whitespace()) => {
+                match serde_json::from_slice::<LearnerState>(&raw_bytes) {
+                    Ok(mut fresh_state) => {
+                        fresh_state.migrate_legacy_unfixed_unknowns();
+                        self.state = fresh_state;
+                        self.last_state_stamp = current_stamp;
+                    }
+                    Err(_) if self.lock_depth == 0 => {
+                        self.with_file_lock(|this| {
+                            this.sync_external_state_before_write();
+                        });
+                    }
+                    Err(_) => {
+                        let _ = quarantine_corrupt_file(&path, &raw_bytes, true);
+                        self.last_state_stamp = FileStamp::of(&path);
+                    }
+                }
+            }
+            Ok(_) => {
+                self.last_state_stamp = current_stamp;
+            }
+            Err(_) if current_stamp.is_none() => {
+                // External deletion of `learner_state.json`: reset in-memory state cleanly.
+                self.state = LearnerState::default();
+                self.last_state_stamp = None;
+            }
+            Err(_) => {}
+        }
     }
 
     fn sync_external_lotus_conf(&mut self) {
@@ -1800,58 +1883,6 @@ impl RuleStore {
         }
     }
 
-    #[cfg(unix)]
-    const fn unix_o_nofollow() -> i32 {
-        #[cfg(all(
-            any(target_os = "linux", target_os = "android"),
-            any(
-                target_arch = "aarch64",
-                target_arch = "arm",
-                target_arch = "powerpc",
-                target_arch = "powerpc64"
-            )
-        ))]
-        {
-            0o100000
-        }
-        #[cfg(all(
-            any(target_os = "linux", target_os = "android"),
-            not(any(
-                target_arch = "aarch64",
-                target_arch = "arm",
-                target_arch = "powerpc",
-                target_arch = "powerpc64"
-            ))
-        ))]
-        {
-            0o400000
-        }
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "dragonfly"
-        ))]
-        {
-            0x0100
-        }
-        #[cfg(not(any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "dragonfly"
-        )))]
-        {
-            0
-        }
-    }
-
     fn ensure_table_mut<'a>(item: &'a mut Item, section: &str) -> io::Result<&'a mut Table> {
         item.as_table_mut().ok_or_else(|| {
             io::Error::new(
@@ -1909,7 +1940,7 @@ impl RuleStore {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(Self::unix_o_nofollow());
+            opts.mode(0o600).custom_flags(crate::event_log::unix_o_nofollow());
         }
         let file = opts.open(lp).ok()?;
         #[cfg(unix)]
@@ -1932,11 +1963,22 @@ impl RuleStore {
     /// Executes `f` under an exclusive advisory file lock on `<config_dir>/.smartkey.lock`.
     /// Re-entrant within the same `RuleStore` instance to avoid nested `flock` deadlocks.
     pub fn with_file_lock<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        let _guard = self.acquire_file_lock();
+        struct LockDepthGuard<'a> {
+            store: &'a mut RuleStore,
+            _file_guard: Option<fs::File>,
+        }
+        impl Drop for LockDepthGuard<'_> {
+            fn drop(&mut self) {
+                self.store.lock_depth = self.store.lock_depth.saturating_sub(1);
+            }
+        }
+        let file_guard = self.acquire_file_lock();
         self.lock_depth += 1;
-        let out = f(self);
-        self.lock_depth = self.lock_depth.saturating_sub(1);
-        out
+        let guard = LockDepthGuard {
+            store: self,
+            _file_guard: file_guard,
+        };
+        f(guard.store)
     }
 
     pub fn flush_rules(&mut self) -> io::Result<()> {
@@ -2748,9 +2790,23 @@ impl RuleStore {
         rejected_lower: &str,
         origin: RuleOrigin,
     ) {
+        let _ = self.try_add_permanent_block_with_origin(typed_lower, rejected_lower, origin);
+    }
+
+    fn try_add_permanent_block_with_origin(
+        &mut self,
+        typed_lower: &str,
+        rejected_lower: &str,
+        origin: RuleOrigin,
+    ) -> io::Result<()> {
         self.with_file_lock(|this| {
             this.sync_external_edits_before_write();
             this.sync_external_state_before_write();
+            if this.parse_locked {
+                this.session_blocked_pairs
+                    .insert((typed_lower.to_string(), rejected_lower.to_string()));
+                return Ok(());
+            }
             let mut modified = false;
             let mut state_changed = false;
 
@@ -2866,7 +2922,8 @@ impl RuleStore {
             }
 
             let pair = (typed_lower.to_string(), rejected_lower.to_string());
-            if this.compiled.blocklist.insert(pair) {
+            let inserted = this.compiled.blocklist.insert(pair);
+            if inserted {
                 if !this.doc.contains_key("blocklist") {
                     this.doc["blocklist"] = Item::Value(Value::Array(Array::new()));
                 }
@@ -2875,6 +2932,11 @@ impl RuleStore {
                     tbl.insert("typed", Value::from(typed_lower));
                     tbl.insert("rejected", Value::from(rejected_lower));
                     arr.push_formatted(Value::InlineTable(tbl));
+                } else if let Some(arr) = this.doc["blocklist"].as_array_of_tables_mut() {
+                    let mut tbl = Table::new();
+                    tbl.insert("typed", Item::Value(Value::from(typed_lower)));
+                    tbl.insert("rejected", Item::Value(Value::from(rejected_lower)));
+                    arr.push(tbl);
                 }
                 this.upsert_rule_stat_in_memory(
                     Self::stat_key_block(typed_lower, rejected_lower),
@@ -2883,13 +2945,6 @@ impl RuleStore {
                 );
                 modified = true;
                 state_changed = true;
-                if origin.is_machine_learned() {
-                    this.log_rule_learned(
-                        &format!("block:{typed_lower}->{rejected_lower}"),
-                        "block_permanent",
-                        None,
-                    );
-                }
             } else if origin == RuleOrigin::Manual {
                 this.upsert_rule_stat_in_memory(
                     Self::stat_key_block(typed_lower, rejected_lower),
@@ -2899,12 +2954,20 @@ impl RuleStore {
                 state_changed = true;
             }
             if modified {
-                let _ = this.flush_rules();
+                this.flush_rules()?;
             }
             if state_changed {
-                let _ = this.flush_state();
+                this.flush_state()?;
             }
-        });
+            if inserted && origin.is_machine_learned() {
+                this.log_rule_learned(
+                    &format!("block:{typed_lower}->{rejected_lower}"),
+                    "block_permanent",
+                    None,
+                );
+            }
+            Ok(())
+        })
     }
 
     /// Returns true if `lower_word` is explicitly stored in `[lang.<id>].personal_dict`
@@ -2953,13 +3016,28 @@ impl RuleStore {
     }
 
     pub fn add_personal_word_with_stage(&mut self, lang: &LangId, word: &str, stage: &str) {
+        let _ = self.try_add_personal_word_with_stage(lang, word, stage);
+    }
+
+    fn try_add_personal_word_with_stage(
+        &mut self,
+        lang: &LangId,
+        word: &str,
+        stage: &str,
+    ) -> io::Result<()> {
         let word_trimmed = word.trim();
         let word_lower = word_trimmed.to_lowercase();
         if word_lower.is_empty() {
-            return;
+            return Ok(());
         }
         self.with_file_lock(|this| {
             this.sync_external_edits_before_write();
+            this.sync_external_state_before_write();
+            if this.parse_locked {
+                this.session_shielded_words
+                    .insert((lang.as_str().to_string(), word_lower));
+                return Ok(());
+            }
             if stage != "undo_keep_2x" {
                 this.session_shielded_words
                     .remove(&(lang.as_str().to_string(), word_lower.clone()));
@@ -2997,8 +3075,8 @@ impl RuleStore {
                             }
                         }
                         this.upsert_rule_stat_in_memory(stat_key, origin, false);
-                        let _ = this.flush_rules();
-                        let _ = this.flush_state();
+                        this.flush_rules()?;
+                        this.flush_state()?;
                         if origin.is_machine_learned() {
                             this.log_rule_learned(
                                 &format!("personal_dict:{word_trimmed}"),
@@ -3008,9 +3086,9 @@ impl RuleStore {
                         }
                     } else if origin == RuleOrigin::Manual {
                         this.upsert_rule_stat_in_memory(stat_key, RuleOrigin::Manual, false);
-                        let _ = this.flush_state();
+                        this.flush_state()?;
                     }
-                    return;
+                    return Ok(());
                 }
                 this.compiled
                     .personal_dict_canonical
@@ -3023,7 +3101,7 @@ impl RuleStore {
                 }
             } else {
                 if Self::validate_table_path(&this.doc, &["lang", lang.as_str()]).is_err() {
-                    return;
+                    return Ok(());
                 }
                 let set = this
                     .compiled
@@ -3061,8 +3139,8 @@ impl RuleStore {
                             }
                         }
                         this.upsert_rule_stat_in_memory(stat_key, origin, false);
-                        let _ = this.flush_rules();
-                        let _ = this.flush_state();
+                        this.flush_rules()?;
+                        this.flush_state()?;
                         if origin.is_machine_learned() {
                             this.log_rule_learned(
                                 &format!("personal_dict:{word_trimmed}"),
@@ -3072,15 +3150,15 @@ impl RuleStore {
                         }
                     } else if origin == RuleOrigin::Manual {
                         this.upsert_rule_stat_in_memory(stat_key, RuleOrigin::Manual, false);
-                        let _ = this.flush_state();
+                        this.flush_state()?;
                     }
-                    return;
+                    return Ok(());
                 }
                 let Ok(lang_root) = Self::ensure_table_mut(
                     this.doc.entry("lang").or_insert(Item::Table(Table::new())),
                     "lang",
                 ) else {
-                    return;
+                    return Ok(());
                 };
                 let lang_section = format!("lang.{}", lang.as_str());
                 let Ok(sub) = Self::ensure_table_mut(
@@ -3089,7 +3167,7 @@ impl RuleStore {
                         .or_insert(Item::Table(Table::new())),
                     &lang_section,
                 ) else {
-                    return;
+                    return Ok(());
                 };
                 canon_map.insert(word_lower.clone(), word_trimmed.to_string());
                 if !sub.contains_key("personal_dict") {
@@ -3100,12 +3178,13 @@ impl RuleStore {
                 }
             }
             this.upsert_rule_stat_in_memory(stat_key, origin, true);
-            let _ = this.flush_rules();
-            let _ = this.flush_state();
+            this.flush_rules()?;
+            this.flush_state()?;
             if origin.is_machine_learned() {
                 this.log_rule_learned(&format!("personal_dict:{word_trimmed}"), stage, None);
             }
-        });
+            Ok(())
+        })
     }
 
     /// Clears any staged `untouched_unknowns` counters for `word_lower` (both raw and lang-prefixed).
@@ -3151,6 +3230,10 @@ impl RuleStore {
         }
         self.with_file_lock(|this| {
             this.sync_external_edits_before_write();
+            this.sync_external_state_before_write();
+            if this.parse_locked {
+                return false;
+            }
             let staged_key = format!("{}:{word_l}", lang.as_str());
             let mut state_changed = this
                 .state
@@ -3314,6 +3397,10 @@ impl RuleStore {
         let word_l = word_lower.trim().to_lowercase();
         self.with_file_lock(|this| {
             this.sync_external_edits_before_write();
+            this.sync_external_state_before_write();
+            if this.parse_locked {
+                return false;
+            }
             this.clear_undo_shield(lang, &word_l);
             let removed = this.remove_personal_word_entry(lang.as_str(), &word_l);
             if removed {
@@ -3336,6 +3423,10 @@ impl RuleStore {
     pub fn add_correction(&mut self, lang: &LangId, typed_lower: &str, fixed: &str) {
         self.with_file_lock(|this| {
             this.sync_external_edits_before_write();
+            this.sync_external_state_before_write();
+            if this.parse_locked {
+                return;
+            }
             let valid = if lang.as_str() == "en" {
                 Self::validate_table_path(&this.doc, &["corrections"])
             } else {
@@ -3428,6 +3519,10 @@ impl RuleStore {
     pub fn add_context_correction(&mut self, prev_lower: &str, typed_lower: &str, fixed: &str) {
         self.with_file_lock(|this| {
             this.sync_external_edits_before_write();
+            this.sync_external_state_before_write();
+            if this.parse_locked {
+                return;
+            }
             if Self::validate_table_path(&this.doc, &["context_corrections"]).is_err() {
                 return;
             }
@@ -3481,9 +3576,20 @@ impl RuleStore {
     }
 
     pub fn add_telex_passthrough_with_origin(&mut self, raw_ascii_lower: &str, origin: RuleOrigin) {
+        let _ = self.try_add_telex_passthrough_with_origin(raw_ascii_lower, origin);
+    }
+
+    fn try_add_telex_passthrough_with_origin(
+        &mut self,
+        raw_ascii_lower: &str,
+        origin: RuleOrigin,
+    ) -> io::Result<()> {
         self.with_file_lock(|this| {
             this.sync_external_edits_before_write();
             this.sync_external_state_before_write();
+            if this.parse_locked {
+                return Ok(());
+            }
             let cleared_staged = this
                 .state
                 .staged_telex_passthrough
@@ -3515,9 +3621,9 @@ impl RuleStore {
                     state_changed = true;
                 }
                 if state_changed {
-                    let _ = this.flush_state();
+                    this.flush_state()?;
                 }
-                return;
+                return Ok(());
             }
             if !this.doc.contains_key("telex_passthrough") {
                 this.doc["telex_passthrough"] = Item::Value(Value::Array(Array::new()));
@@ -3526,8 +3632,8 @@ impl RuleStore {
                 arr.push(raw_ascii_lower);
             }
             this.upsert_rule_stat_in_memory(Self::stat_key_pt(raw_ascii_lower), origin, true);
-            let _ = this.flush_rules();
-            let _ = this.flush_state();
+            this.flush_rules()?;
+            this.flush_state()?;
             if origin.is_machine_learned() {
                 this.log_rule_learned(
                     &format!("telex_passthrough:{raw_ascii_lower}"),
@@ -3535,7 +3641,8 @@ impl RuleStore {
                     None,
                 );
             }
-        });
+            Ok(())
+        })
     }
 
     /// Removes a machine-learned `telex_passthrough` entry (preserving manually added
@@ -3548,6 +3655,9 @@ impl RuleStore {
         self.with_file_lock(|this| {
             this.sync_external_edits_before_write();
             this.sync_external_state_before_write();
+            if this.parse_locked {
+                return false;
+            }
             let mut state_changed = this.state.staged_telex_passthrough.remove(&word_l).is_some()
                 | this.state.staged_telex_repairs.remove(&word_l).is_some();
             this.state.staged_timestamps_ms.remove(&format!("pt:{word_l}"));
@@ -3955,8 +4065,7 @@ impl RuleStore {
             if lang.as_str() != "en" {
                 Self::validate_table_path(&this.doc, &["lang", lang.as_str()])?;
             }
-            this.add_personal_word_with_stage(lang, word_trimmed, "manual_cli");
-            this.flush_rules()?;
+            this.try_add_personal_word_with_stage(lang, word_trimmed, "manual_cli")?;
             Ok(true)
         })
     }
@@ -4004,9 +4113,7 @@ impl RuleStore {
                 .compiled
                 .blocklist
                 .contains(&(typed_l.clone(), rejected_l.clone()));
-            this.add_permanent_block_with_origin(&typed_l, &rejected_l, RuleOrigin::Manual);
-            this.flush_rules()?;
-            this.flush_state()?;
+            this.try_add_permanent_block_with_origin(&typed_l, &rejected_l, RuleOrigin::Manual)?;
             Ok(!already)
         })
     }
@@ -4028,6 +4135,22 @@ impl RuleStore {
                         .is_some_and(|r| r.to_lowercase() == rejected_l);
                     t_match && r_match
                 })
+            });
+        } else if let Some(arr) = self
+            .doc
+            .get_mut("blocklist")
+            .and_then(Item::as_array_of_tables_mut)
+        {
+            arr.retain(|tbl| {
+                let t_match = tbl
+                    .get("typed")
+                    .and_then(Item::as_str)
+                    .is_some_and(|t| t.to_lowercase() == typed_l);
+                let r_match = tbl
+                    .get("rejected")
+                    .and_then(Item::as_str)
+                    .is_some_and(|r| r.to_lowercase() == rejected_l);
+                !(t_match && r_match)
             });
         }
         let suffix = format!(":{typed_l}->{rejected_l}");
@@ -4068,6 +4191,7 @@ impl RuleStore {
         }
         self.with_file_lock(|this| {
             this.sync_external_edits_before_write();
+            this.sync_external_state_before_write();
             if this.parse_locked {
                 this.flush_rules()?;
             }
@@ -4161,11 +4285,7 @@ impl RuleStore {
                 this.flush_rules()?;
             }
             let is_new = !this.compiled.telex_passthrough.contains(&word_l);
-            this.add_telex_passthrough_with_origin(&word_l, RuleOrigin::Manual);
-            if is_new {
-                this.flush_rules()?;
-            }
-            this.flush_state()?;
+            this.try_add_telex_passthrough_with_origin(&word_l, RuleOrigin::Manual)?;
             Ok(is_new)
         })
     }
@@ -5344,6 +5464,15 @@ impl RuleStore {
                     ) {
                         out.blocklist.insert((t.to_lowercase(), r.to_lowercase()));
                     }
+                }
+            }
+        } else if let Some(arr) = doc.get("blocklist").and_then(Item::as_array_of_tables) {
+            for tbl in arr {
+                if let (Some(t), Some(r)) = (
+                    tbl.get("typed").and_then(Item::as_str),
+                    tbl.get("rejected").and_then(Item::as_str),
+                ) {
+                    out.blocklist.insert((t.to_lowercase(), r.to_lowercase()));
                 }
             }
         }
@@ -6805,5 +6934,141 @@ fomr = \"from\"
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_skipped_if_logging_preserves_external_state() {
+        let dir = temp_store_dir("f12_skipped_sync");
+        let rules_path = dir.join("rules.toml");
+        let state_path = dir.join("learner_state.json");
+
+        let mut writer_a =
+            RuleStore::load_or_init(rules_path.clone(), state_path.clone(), Preset::Balanced)
+                .unwrap();
+        let mut writer_b =
+            RuleStore::load_or_init(rules_path.clone(), state_path.clone(), Preset::Balanced)
+                .unwrap();
+
+        writer_a.state_mut().applied_counts.insert("teh->the".into(), 7);
+        writer_a.flush_state().unwrap();
+
+        writer_b.record_skipped_if_logging("en", None, "foo", "bar", "shielded");
+
+        let reloaded =
+            RuleStore::load_or_init(rules_path, state_path, Preset::Balanced).unwrap();
+        assert_eq!(reloaded.state().applied_counts.get("teh->the"), Some(&7));
+        assert!(
+            reloaded.state().skipped_edits.iter().any(|e| e.orig == "foo" && e.fixed == "bar"),
+            "skipped record should be persisted alongside external state"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_locked_mutators_do_not_diverge_and_preserve_session_guards() {
+        let dir = temp_store_dir("f14_parse_locked");
+        let rules_path = dir.join("rules.toml");
+        let state_path = dir.join("learner_state.json");
+
+        let mut store =
+            RuleStore::load_or_init(rules_path.clone(), state_path.clone(), Preset::Balanced)
+                .unwrap();
+        fs::write(&rules_path, "[settings\nbroken = true").unwrap();
+
+        let en = LangId::en();
+        store.add_permanent_block_with_origin("teh", "the", RuleOrigin::UndoReject);
+        assert!(store.is_pair_blocked("teh", "the"));
+        assert!(!store.compiled.blocklist.contains(&("teh".into(), "the".into())));
+
+        store.add_personal_word_with_stage(&en, "Hyprland", "manual_fix_2x");
+        assert!(store.is_lang_only_personal_word("en", "hyprland"));
+        assert!(!store.compiled.personal_dict.contains("hyprland"));
+
+        assert!(!store.downgrade_personal_word_case(&en, "hyprland"));
+        assert!(!store.remove_personal_word(&en, "hyprland"));
+        store.add_correction(&en, "recieve", "receive");
+        assert!(!store.compiled.corrections.contains_key("recieve"));
+        store.add_context_correction("i", "teh", "the");
+        assert!(store.compiled.context_corrections.is_empty());
+        store.add_telex_passthrough_with_origin("case", RuleOrigin::ManualFix2x);
+        assert!(!store.compiled.telex_passthrough.contains("case"));
+        assert!(!store.remove_telex_passthrough_if_machine_learned("case"));
+
+        assert!(store.add_user_personal_word(&en, "Neovim").is_err());
+        assert!(store.add_user_blocklist_pair("foo", "bar").is_err());
+        assert!(store.add_user_telex_passthrough("rust").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blocklist_array_of_tables_loads_and_removes() {
+        let dir = temp_store_dir("f15_aot_blocklist");
+        let rules_path = dir.join("rules.toml");
+        let state_path = dir.join("learner_state.json");
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &rules_path,
+            "[settings]\nenabled = true\n\n[[blocklist]]\ntyped = \"Foo\"\nrejected = \"Bar\"\n\n[[blocklist]]\ntyped = \"keep\"\nrejected = \"me\"\n",
+        )
+        .unwrap();
+
+        let mut store =
+            RuleStore::load_or_init(rules_path.clone(), state_path.clone(), Preset::Balanced)
+                .unwrap();
+        assert!(store.is_pair_blocked("foo", "bar"));
+        assert!(store.is_pair_blocked("keep", "me"));
+
+        assert!(store.remove_blocklist_pair("foo", "bar").unwrap());
+        assert!(!store.is_pair_blocked("foo", "bar"));
+        assert!(store.is_pair_blocked("keep", "me"));
+
+        store.add_user_blocklist_pair("newt", "newr").unwrap();
+        let reloaded =
+            RuleStore::load_or_init(rules_path.clone(), state_path, Preset::Balanced).unwrap();
+        assert!(reloaded.is_pair_blocked("newt", "newr"));
+
+        let saved = fs::read_to_string(&rules_path).unwrap();
+        assert!(!saved.contains("Foo"));
+        assert!(saved.contains("keep"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_file_lock_restores_lock_depth_on_unwind() {
+        let dir = temp_store_dir("f15_lock_unwind");
+        let rules_path = dir.join("rules.toml");
+        let state_path = dir.join("learner_state.json");
+
+        let mut store =
+            RuleStore::load_or_init(rules_path, state_path, Preset::Balanced).unwrap();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.with_file_lock(|this| {
+                assert_eq!(this.lock_depth, 1);
+                panic!("simulated panic inside lock");
+            });
+        }));
+        assert!(res.is_err());
+        assert_eq!(store.lock_depth, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_bytes_creates_parent_dir_with_0700() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = temp_store_dir("f15_atomic_dir_mode");
+        let nested = base.join("new_cfg");
+        let target = nested.join("rules.toml");
+        atomic_write_bytes(&target, b"[settings]\nenabled = true\n").unwrap();
+        assert_eq!(
+            fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

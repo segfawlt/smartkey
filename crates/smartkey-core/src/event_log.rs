@@ -66,7 +66,7 @@ impl Default for DiagnosticsConfig {
 }
 
 #[cfg(unix)]
-const fn unix_o_nofollow() -> i32 {
+pub(crate) const fn unix_o_nofollow() -> i32 {
     #[cfg(all(
         any(target_os = "linux", target_os = "android"),
         any(
@@ -466,7 +466,10 @@ impl EventLog {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
             }
-            let _ = writeln!(file, "{line}");
+            let mut buf = Vec::with_capacity(line.len() + 1);
+            buf.extend_from_slice(line.as_bytes());
+            buf.push(b'\n');
+            let _ = file.write_all(&buf);
         }
     }
 
@@ -871,6 +874,43 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&decoy).unwrap(), "untouched\n");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn single_write_all_jsonl_record_is_well_formed() {
+        let base = std::env::temp_dir().join(format!(
+            "smartkey_event_log_single_write_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let mut log = EventLog::new();
+        log.set_dir(Some(base.clone()));
+        let cfg = DiagnosticsConfig {
+            event_log: true,
+            ..DiagnosticsConfig::default()
+        };
+        let ts_ms = 1_760_000_000_000u64;
+        log.record_at(
+            &cfg,
+            "en",
+            &DiagnosticEvent::AutocorrectApplied {
+                typed: "teh".to_string(),
+                applied: "the".to_string(),
+                kind: crate::types::MatchKind::KnownTypoDict,
+                total_count: 1,
+            },
+            ts_ms,
+        );
+        let path = base.join(format!("events-{}.jsonl", date_string(ts_ms)));
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.ends_with('\n'));
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let v: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(v.get("v").and_then(Value::as_u64), Some(1));
+        assert_eq!(v.get("ts_ms").and_then(Value::as_u64), Some(ts_ms));
         let _ = fs::remove_dir_all(&base);
     }
 }
