@@ -87,7 +87,7 @@ if [ "${USE_CONTAINER}" -eq 1 ]; then
                 build-essential cmake pkg-config libfcitx5core-dev libfcitx5utils-dev libfcitx5config-dev \
                 curl ca-certificates git zstd file binutils
             if ! command -v cargo >/dev/null 2>&1; then
-                curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+                curl --proto "=https" --proto-redir "=https" --tlsv1.2 -sSf -- https://sh.rustup.rs | sh -s -- -y --profile minimal
             fi
             export PATH="$HOME/.cargo/bin:$PATH"
             export CARGO_TARGET_DIR=/tmp/smartkey-target
@@ -119,7 +119,7 @@ cmake -S "${ADAPTER_DIR}" -B "${BUILD_DIR}" \
 cmake --build "${BUILD_DIR}" -j"$(nproc)"
 ctest --test-dir "${BUILD_DIR}" --output-on-failure
 
-TMP_DIR="$(mktemp -d)"
+TMP_DIR="$(umask 077 && mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
 STAGE_DIR="${TMP_DIR}/${STAGE_NAME}"

@@ -1535,7 +1535,7 @@ impl PackLexicon {
     }
 }
 
-pub(crate) fn system_dict_dirs() -> Vec<std::path::PathBuf> {
+pub fn system_dict_dirs() -> Vec<std::path::PathBuf> {
     #[cfg(windows)]
     {
         let mut dirs = Vec::new();

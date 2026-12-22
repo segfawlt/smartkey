@@ -535,8 +535,8 @@ fn cmd_init(args: &[String]) -> CliResult {
             rules_path.display()
         )));
     }
-    if force && rules_path.exists() {
-        fs::remove_file(&rules_path).map_err(|e| CliError::Runtime(e.to_string()))?;
+    if force {
+        RuleStore::overwrite_rules_preset(&rules_path, preset).map_err(map_store_err)?;
     }
     let _ = load_rule_store_mut(&dir, preset)?;
     let _ = notify_fcitx5_reload();
@@ -3193,28 +3193,28 @@ fn validate_and_install_skdict(
     target_path: &Path,
     expected_lang: &str,
 ) -> Result<PackHeader, CliError> {
-    let bytes = fs::read(staged_path).map_err(|e| CliError::Runtime(e.to_string()))?;
-    let lex = match PackLexicon::from_owned_bytes(bytes) {
-        Ok(lex) => lex,
-        Err(err) => {
-            let _ = fs::remove_file(staged_path);
-            return Err(CliError::Runtime(format!(
-                "invalid dictionary format: {err}"
-            )));
+    struct UnlinkOnDrop<'a>(Option<&'a Path>);
+    impl Drop for UnlinkOnDrop<'_> {
+        fn drop(&mut self) {
+            if let Some(p) = self.0 {
+                let _ = fs::remove_file(p);
+            }
         }
-    };
+    }
+
+    let mut staged_guard = UnlinkOnDrop(Some(staged_path));
+    let bytes = fs::read(staged_path).map_err(|e| CliError::Runtime(e.to_string()))?;
+    let lex = PackLexicon::from_owned_bytes(bytes)
+        .map_err(|err| CliError::Runtime(format!("invalid dictionary format: {err}")))?;
     let header = lex.header().clone();
     if header.lang != expected_lang {
-        let _ = fs::remove_file(staged_path);
         return Err(CliError::Runtime(format!(
             "pack language mismatch: expected '{expected_lang}', found '{}'",
             header.lang
         )));
     }
-    fs::rename(staged_path, target_path).map_err(|e| {
-        let _ = fs::remove_file(staged_path);
-        CliError::Runtime(e.to_string())
-    })?;
+    fs::rename(staged_path, target_path).map_err(|e| CliError::Runtime(e.to_string()))?;
+    staged_guard.0 = None;
     Ok(header)
 }
 
@@ -3474,8 +3474,7 @@ fn cmd_dict(args: &[String]) -> CliResult {
                 }
             }
             scoped_dirs.push(("user", user_dir.clone()));
-            for sys in ["/usr/local/share/smartkey/dicts", system_dir] {
-                let p = PathBuf::from(sys);
+            for p in smartkey_core::system_dict_dirs() {
                 if !scoped_dirs.iter().any(|(_, d)| d == &p) {
                     scoped_dirs.push(("system", p));
                 }
@@ -3542,33 +3541,22 @@ fn cmd_dict(args: &[String]) -> CliResult {
             let lang = validate_dict_lang(&args[1])?;
             let source = &args[2];
             let user_dir = smartkey_core::default_user_dict_dir();
-            fs::create_dir_all(&user_dir).map_err(|e| CliError::Runtime(e.to_string()))?;
             let target_path = user_dir.join(format!("{lang}.skdict"));
-            let staged_path =
-                user_dir.join(format!(".{lang}.skdict.tmp.{}", std::process::id()));
+            let prefix = format!("{lang}.skdict");
 
-            if source.starts_with("http://") || source.starts_with("https://") {
+            let staged_path = if source.starts_with("http://") {
+                return Err(CliError::Runtime(format!(
+                    "refusing insecure http:// dictionary URL: {source} (use https://)"
+                )));
+            } else if source.starts_with("https://") {
                 println!("Downloading {source}...");
-                let status = Command::new("curl")
-                    .args(["-fsSL", source, "-o", staged_path.to_str().unwrap()])
-                    .status()
-                    .map_err(|e| CliError::Runtime(format!("failed to run curl: {e}")))?;
-                if !status.success() {
-                    let _ = fs::remove_file(&staged_path);
-                    return Err(CliError::Runtime(format!(
-                        "curl download failed with status {status}"
-                    )));
-                }
+                smartkey_core::download_https_verified_with_sidecar(source, &user_dir, &prefix)
+                    .map_err(CliError::Runtime)?
             } else {
                 let src_path = PathBuf::from(source);
-                if !src_path.exists() {
-                    return Err(CliError::Runtime(format!(
-                        "source file does not exist: {}",
-                        src_path.display()
-                    )));
-                }
-                fs::copy(&src_path, &staged_path).map_err(|e| CliError::Runtime(e.to_string()))?;
-            }
+                smartkey_core::stage_local_file_exclusive(&src_path, &user_dir, &prefix)
+                    .map_err(CliError::Runtime)?
+            };
 
             let hdr = validate_and_install_skdict(&staged_path, &target_path, lang)?;
 
@@ -3630,42 +3618,34 @@ fn cmd_dict(args: &[String]) -> CliResult {
                 "https://github.com/segfawlt/smartkey/releases/latest/download/{lang}.skdict"
             );
             let user_dir = smartkey_core::default_user_dict_dir();
-            fs::create_dir_all(&user_dir).map_err(|e| CliError::Runtime(e.to_string()))?;
             let target_path = user_dir.join(format!("{lang}.skdict"));
-            let staged_path =
-                user_dir.join(format!(".{lang}.skdict.tmp.{}", std::process::id()));
+            let prefix = format!("{lang}.skdict");
 
-            let status = Command::new("curl")
-                .args(["-fsSL", &url, "-o", staged_path.to_str().unwrap()])
-                .status();
-            match status {
-                Ok(s) if s.success() => {
-                    let hdr = validate_and_install_skdict(&staged_path, &target_path, lang)?;
-                    let reloaded = notify_fcitx5_reload();
-                    println!(
-                        "Updated {lang}.skdict (v{}.{}.{}, tier={}, variants=[{}]) at {} ({})",
-                        hdr.pack_version[0],
-                        hdr.pack_version[1],
-                        hdr.pack_version[2],
-                        tier_label(hdr.tier),
-                        hdr.variants.join(", "),
-                        target_path.display(),
-                        if reloaded {
-                            "Fcitx5 reloaded"
-                        } else {
-                            "will apply on next focus change"
-                        }
-                    );
-                    Ok(())
+            let staged_path =
+                smartkey_core::download_https_verified_with_sidecar(&url, &user_dir, &prefix)
+                    .map_err(|err| {
+                        CliError::Runtime(format!(
+                            "could not download verified pack from {url}: {err} (you can manually place {lang}.skdict in {})",
+                            user_dir.display()
+                        ))
+                    })?;
+            let hdr = validate_and_install_skdict(&staged_path, &target_path, lang)?;
+            let reloaded = notify_fcitx5_reload();
+            println!(
+                "Updated {lang}.skdict (v{}.{}.{}, tier={}, variants=[{}]) at {} ({})",
+                hdr.pack_version[0],
+                hdr.pack_version[1],
+                hdr.pack_version[2],
+                tier_label(hdr.tier),
+                hdr.variants.join(", "),
+                target_path.display(),
+                if reloaded {
+                    "Fcitx5 reloaded"
+                } else {
+                    "will apply on next focus change"
                 }
-                _ => {
-                    let _ = fs::remove_file(&staged_path);
-                    Err(CliError::Runtime(format!(
-                        "could not download from {url} (you can manually place {lang}.skdict in {})",
-                        user_dir.display()
-                    )))
-                }
-            }
+            );
+            Ok(())
         }
         Some(other) => Err(CliError::Usage(format!(
             "unknown dict subcommand {other:?} (usage: smartkey dict [list|dir|install|remove|update])"
@@ -5812,5 +5792,54 @@ mod tests {
 
         let fallback_plan = plan_setup_launch(|_| None, &tui_exe, &[]);
         assert_eq!(fallback_plan, SetupLaunch::FallbackNotify);
+    }
+
+    #[test]
+    fn validate_and_install_skdict_cleans_up_invalid_staged_file() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = env::temp_dir().join(format!(
+            "smartkey_cli_skdict_cleanup_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let staged = dir.join(".en.skdict.tmp.bad");
+        let target = dir.join("en.skdict");
+        fs::write(&staged, b"not-a-valid-skdict").unwrap();
+
+        let err = validate_and_install_skdict(&staged, &target, "en");
+        assert!(err.is_err());
+        assert!(!staged.exists());
+        assert!(!target.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overwrite_rules_preset_replaces_existing_file() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = env::temp_dir().join(format!(
+            "smartkey_cli_overwrite_preset_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let rules_path = dir.join("rules.toml");
+        fs::write(&rules_path, b"corrupt {{{{ toml").unwrap();
+
+        RuleStore::overwrite_rules_preset(&rules_path, Preset::DeveloperStrict).unwrap();
+        let written = fs::read_to_string(&rules_path).unwrap();
+        assert!(written.contains("version = 1"));
+        assert!(written.contains("conservative"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

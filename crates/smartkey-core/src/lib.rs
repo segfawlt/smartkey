@@ -19,12 +19,14 @@ pub use event_log::{
 pub use learner::{LearnEvent, SkipReason};
 pub use lexicon::{
     default_user_dict_dir, lookup_english_shorthand, peek_skdict_header,
-    peek_skdict_header_and_manifest, resolve_dict_path, BigramBoost, CasingRules, CliticRules,
-    EnglishLexicon, LanguageRules, LexiconError, PackHeader, PackLexicon, PackTier,
-    ReplacementKind, ReplacementRule, SourceManifestEntry, WordMeta,
+    peek_skdict_header_and_manifest, resolve_dict_path, system_dict_dirs, BigramBoost,
+    CasingRules, CliticRules, EnglishLexicon, LanguageRules, LexiconError, PackHeader,
+    PackLexicon, PackTier, ReplacementKind, ReplacementRule, SourceManifestEntry, WordMeta,
 };
 pub use pack_builder::{
-    build_pack_from_dir, sha256_bytes, sha256_hex, BuiltPack, PackBuildOptions, PackRecipe,
+    build_pack_from_dir, create_exclusive_staging_file, download_https_verified_with_sidecar,
+    parse_sha256_checksum_text, sha256_bytes, sha256_hex, stage_local_file_exclusive, BuiltPack,
+    PackBuildOptions, PackRecipe,
 };
 pub use scorer::{
     EmptyUserRules, EnglishScorer, EvalContext, LanguageScorer, LatinScorer, SpaceShiftCandidate,
