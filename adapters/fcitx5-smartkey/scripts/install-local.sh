@@ -14,7 +14,8 @@ mkdir -p "${BIN_DIR}" "${DICT_DIR}"
 
 echo "Building smartkey CLI..."
 cargo build --release --locked --no-default-features --manifest-path "${ROOT_DIR}/Cargo.toml" -p smartkey-cli --bin smartkey
-install -m 755 "${ROOT_DIR}/target/release/smartkey" "${BIN_DIR}/smartkey"
+CARGO_TARGET_DIR_RESOLVED="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
+install -m 755 "${CARGO_TARGET_DIR_RESOLVED}/release/smartkey" "${BIN_DIR}/smartkey"
 ln -sf smartkey "${BIN_DIR}/smartkeyctl"
 install -m 644 "${ROOT_DIR}/crates/smartkey-core/assets/en_lexicon.skdict" "${DICT_DIR}/en.skdict"
 install -m 644 "${ROOT_DIR}/crates/smartkey-core/assets/vi_lexicon.skdict" "${DICT_DIR}/vi.skdict"

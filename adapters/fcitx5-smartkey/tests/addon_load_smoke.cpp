@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <unistd.h>
 
@@ -265,6 +266,10 @@ void verifyWaylandSurroundingSyncAndDelayedTimer() {
     assert(!sync.canUseDeleteSurrounding(true, false, 10, 5, "wayland_v2"));
     assert(!sync.canUseDeleteSurrounding(false, true, 10, 5, "dbus"));
     assert(!sync.canUseDeleteSurrounding(true, false, 10, 5, "xcb"));
+    const uint32_t overIntMax =
+        static_cast<uint32_t>(std::numeric_limits<int>::max()) + 1u;
+    assert(!sync.canUseDeleteSurrounding(true, true, overIntMax, overIntMax, "wayland_v2"));
+    assert(!sync.canUseDeleteSurrounding(true, true, overIntMax, overIntMax, "dbus"));
 
     // Client mutation invalidates Wayland surrounding sync until next update
     sync.markClientMutated();
@@ -458,6 +463,60 @@ void verifyTraceRecorderHelpers() {
 
         logger.closeIfOpen();
         assert(!logger.isOpen());
+
+#ifdef O_NOFOLLOW
+        // Symlink rejection: refuse to open or chmod a symlink active file.
+        const fs::path decoyPath = logDir / "decoy.jsonl";
+        {
+            std::ofstream decoy(decoyPath);
+            decoy << "untouched\n";
+        }
+        assert(::chmod(decoyPath.c_str(), 0644) == 0);
+        fs::remove(activePath);
+        fs::create_symlink(decoyPath, activePath);
+        writeRec("must-not-write");
+        assert(!logger.isOpen());
+        struct stat decoySt{};
+        assert(::stat(decoyPath.c_str(), &decoySt) == 0);
+        assert((decoySt.st_mode & 0777) == 0644);
+        {
+            std::ifstream decoyIn(decoyPath);
+            std::string decoyContent;
+            std::getline(decoyIn, decoyContent);
+            assert(decoyContent == "untouched");
+        }
+
+        // Symlinked rotated path (.jsonl.1): refuse to rename over symlink.
+        fs::remove(activePath);
+        fs::remove(rotPath);
+        fs::create_symlink(decoyPath, rotPath);
+        writeRec("first-before-rot-symlink");
+        assert(logger.isOpen());
+        writeRec("second-to-exceed-threshold-again");
+        writeRec("third-triggers-rotation-blocked");
+        assert(!logger.isOpen());
+        assert(::stat(decoyPath.c_str(), &decoySt) == 0);
+        assert((decoySt.st_mode & 0777) == 0644);
+        {
+            std::ifstream decoyIn(decoyPath);
+            std::string decoyContent;
+            std::getline(decoyIn, decoyContent);
+            assert(decoyContent == "untouched");
+        }
+
+        // Symlinked logDir: refuse to chmod or open inside symlinked dir.
+        const fs::path realDir = logDir / "real_dir";
+        const fs::path symDir = logDir / "sym_dir";
+        fs::create_directories(realDir);
+        assert(::chmod(realDir.c_str(), 0755) == 0);
+        fs::create_symlink(realDir, symDir);
+        logger.setLogDir(symDir);
+        writeRec("must-not-write-symdir");
+        assert(!logger.isOpen());
+        struct stat realDirSt{};
+        assert(::stat(realDir.c_str(), &realDirSt) == 0);
+        assert((realDirSt.st_mode & 0777) == 0755);
+#endif
         fs::remove_all(logDir);
     }
 }
@@ -733,9 +792,18 @@ void verifyLotusSameBatchPacer() {
     assert(popped.rawKey.sym() == FcitxKey_d);
     assert(popped.releaseSeen && popped.releaseTime == 106);
 
-    // 5. cancelAll clears remaining queue and lastPassChar timestamp.
+    // 5. Full queue still reports shouldPacePress() == true so caller drains oldest first.
+    pacer.cancelAll();
+    for (size_t i = 0; i < LotusSameBatchPacer::kMaxQueueLen; ++i) {
+        pacer.enqueue(keyD, static_cast<int>(200 + i));
+    }
+    assert(pacer.isFull());
+    assert(pacer.shouldPacePress(2000, true));
+
+    // 6. cancelAll clears remaining queue and lastPassChar timestamp.
     pacer.cancelAll();
     assert(!pacer.hasQueued());
+    assert(!pacer.isFull());
     assert(!pacer.shouldPacePress(1001, true));
 }
 
@@ -782,9 +850,11 @@ int main(int argc, char *argv[]) {
              << "Type=SharedLibrary\n"
              << "Library=" << (addonLibDir / "libsmartkey").string() << "\n"
              << "Category=Module\n"
-             << "Version=0.1.1\n"
+             << "Version=0.4.2\n"
              << "OnDemand=False\n"
              << "Configurable=True\n\n"
+             << "[Addon/Dependencies]\n"
+             << "0=core:5.0.20\n\n"
              << "[Addon/OptionalDependencies]\n"
              << "0=notifications\n";
     }

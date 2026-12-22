@@ -208,8 +208,22 @@ std::filesystem::path resolveHomeDir() {
         result != nullptr && pwd.pw_dir != nullptr && pwd.pw_dir[0] != '\0') {
         return std::filesystem::path(pwd.pw_dir);
     }
-    return std::filesystem::temp_directory_path() /
-           ("smartkey-uid-" + std::to_string(uid));
+    auto fallback = std::filesystem::temp_directory_path() /
+                    ("smartkey-uid-" + std::to_string(uid));
+    struct stat st{};
+    if (::lstat(fallback.c_str(), &st) != 0) {
+        if (errno != ENOENT || ::mkdir(fallback.c_str(), 0700) != 0) {
+            return std::filesystem::path{};
+        }
+        if (::lstat(fallback.c_str(), &st) != 0) {
+            return std::filesystem::path{};
+        }
+    }
+    if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode) || st.st_uid != uid) {
+        return std::filesystem::path{};
+    }
+    (void)::chmod(fallback.c_str(), 0700);
+    return fallback;
 }
 
 std::filesystem::path resolveConfigDir() {
@@ -217,7 +231,11 @@ std::filesystem::path resolveConfigDir() {
         xdg != nullptr && xdg[0] != '\0') {
         return std::filesystem::path(xdg) / "smartkey";
     }
-    return resolveHomeDir() / ".config" / "smartkey";
+    const auto home = resolveHomeDir();
+    if (home.empty()) {
+        return std::filesystem::path{};
+    }
+    return home / ".config" / "smartkey";
 }
 
 std::filesystem::path resolveStateLogDir() {
@@ -225,7 +243,11 @@ std::filesystem::path resolveStateLogDir() {
         xdg != nullptr && xdg[0] != '\0') {
         return std::filesystem::path(xdg) / "smartkey" / "logs";
     }
-    return resolveHomeDir() / ".local" / "state" / "smartkey" / "logs";
+    const auto home = resolveHomeDir();
+    if (home.empty()) {
+        return std::filesystem::path{};
+    }
+    return home / ".local" / "state" / "smartkey" / "logs";
 }
 
 struct ScopedSelfCommit {
@@ -245,15 +267,21 @@ struct ScopedSelfCommit {
 };
 
 struct ScopedPacedReplay {
-    SmartKeyState *state;
-    explicit ScopedPacedReplay(SmartKeyState *s) : state(s) {
-        if (state != nullptr) {
-            state->setReplayingPacedKey(true);
+    TrackableObjectReference<InputContext> icRef;
+    FactoryFor<SmartKeyState> *factory;
+    ScopedPacedReplay(TrackableObjectReference<InputContext> ref,
+                      FactoryFor<SmartKeyState> *f, SmartKeyState *s)
+        : icRef(std::move(ref)), factory(f) {
+        if (s != nullptr) {
+            s->setReplayingPacedKey(true);
         }
     }
     ~ScopedPacedReplay() {
-        if (state != nullptr) {
-            state->setReplayingPacedKey(false);
+        if (auto *liveIc = icRef.get();
+            liveIc != nullptr && factory != nullptr && factory->registered()) {
+            if (auto *st = liveIc->propertyFor(factory)) {
+                st->setReplayingPacedKey(false);
+            }
         }
     }
     ScopedPacedReplay(const ScopedPacedReplay &) = delete;
@@ -523,18 +551,28 @@ SmartKeyAddon::SmartKeyAddon(Instance *instance)
     }
 
     const auto cfgDir = resolveConfigDir();
-    const auto rulesPath = (cfgDir / "rules.toml").string();
-    const auto statePath = (cfgDir / "learner_state.json").string();
-    const auto logDir = resolveStateLogDir().string();
-
-    engine_ = smartkey_engine_new(rulesPath.c_str(), statePath.c_str(),
-                                  SMARTKEY_PRESET_BALANCED);
+    const auto logDirPath = resolveStateLogDir();
+    std::string rulesPath;
+    std::string statePath;
+    if (cfgDir.empty()) {
+        FCITX_WARN() << "SmartKey could not resolve a safe config directory; "
+                        "starting with in-memory defaults";
+        engine_ = smartkey_engine_new(nullptr, nullptr, SMARTKEY_PRESET_BALANCED);
+    } else {
+        rulesPath = (cfgDir / "rules.toml").string();
+        statePath = (cfgDir / "learner_state.json").string();
+        engine_ = smartkey_engine_new(rulesPath.c_str(), statePath.c_str(),
+                                      SMARTKEY_PRESET_BALANCED);
+    }
     if (engine_ == nullptr) {
         FCITX_ERROR() << "SmartKey failed to initialize engine at " << rulesPath;
         return;
     }
-    smartkey_engine_set_log_dir(engine_, logDir.c_str());
-    trace_.setLogDir(resolveStateLogDir());
+    if (!logDirPath.empty()) {
+        const auto logDir = logDirPath.string();
+        smartkey_engine_set_log_dir(engine_, logDir.c_str());
+        trace_.setLogDir(logDirPath);
+    }
     syncConfigFromEngine();
 
     FCITX_INFO() << "SmartKey loaded (rules: " << rulesPath
@@ -638,7 +676,9 @@ void SmartKeyAddon::setConfig(const RawConfig &config) {
     SmartKeyIniConfig iniCfg{};
     iniCfg.toggleKey.setValue(*config_.toggleKey);
     iniCfg.load(config, true);
-    safeSaveAsIni(iniCfg, "conf/smartkey.conf");
+    if (!safeSaveAsIni(iniCfg, "conf/smartkey.conf")) {
+        FCITX_WARN() << "SmartKey failed to save ToggleKey to conf/smartkey.conf";
+    }
 
     syncConfigFromEngine();
     config_.toggleKey.setValue(*iniCfg.toggleKey);
@@ -684,7 +724,9 @@ void SmartKeyAddon::reloadConfig() {
         syncConfigFromEngine();
         return;
     }
-    smartkey_engine_reload_dicts(engine_);
+    if (!smartkey_engine_reload_dicts(engine_)) {
+        FCITX_WARN() << "SmartKey failed to reload dictionaries";
+    }
     syncConfigFromEngine();
     bool reloadedViaContext = false;
     instance_->inputContextManager().foreach([this, &reloadedViaContext](InputContext *ic) {
@@ -1108,25 +1150,25 @@ void SmartKeyAddon::flushPendingDelayedCommit(InputContext *ic,
     }
     const std::string text = state->takePendingDelayedCommit();
     if (!text.empty()) {
+        const std::string appName = normalizeProgramId(ic->program());
+        if (classifyProfile(ic, appName, nullptr) == SMARTKEY_PROFILE_BYPASS) {
+            return;
+        }
         const uint64_t nowMs = monotonicNowMs();
         state->markSelfReplace(nowMs);
         ScopedSelfCommit guard(state);
         state->markClientMutated();
         ic->commitString(text);
         if (isTraceActive()) {
-            const std::string appName = normalizeProgramId(ic->program());
-            if (classifyProfile(ic, appName, nullptr) !=
-                SMARTKEY_PROFILE_BYPASS) {
-                TraceEventFields f{};
-                f.ev = "delayed_flush";
-                f.out = "committed";
-                f.hasTxt = true;
-                f.txt = text;
-                f.s0 = snapshotSessionCompact(state->session());
-                const std::string imName =
-                    instance_ != nullptr ? instance_->inputMethod(ic) : "";
-                emitTraceRecord(trace_, ic, state, appName, imName, nowMs, f);
-            }
+            TraceEventFields f{};
+            f.ev = "delayed_flush";
+            f.out = "committed";
+            f.hasTxt = true;
+            f.txt = text;
+            f.s0 = snapshotSessionCompact(state->session());
+            const std::string imName =
+                instance_ != nullptr ? instance_->inputMethod(ic) : "";
+            emitTraceRecord(trace_, ic, state, appName, imName, nowMs, f);
         }
     }
 }
@@ -1174,19 +1216,44 @@ void SmartKeyAddon::replayNextPacedKey(InputContext *ic,
     if (!state->popPacedKey(item)) {
         return;
     }
+    auto icRef = ic->watch();
     {
-        ScopedPacedReplay guard(state);
+        ScopedPacedReplay guard(icRef, &factory_, state);
         KeyEvent replayed(ic, item.rawKey, false, item.time);
         const bool accepted = ic->keyEvent(replayed);
+        if (!icRef.get() || !factory_.registered()) {
+            return;
+        }
+        state = ic->propertyFor(&factory_);
+        if (state == nullptr) {
+            return;
+        }
         if (!accepted && !replayed.filtered()) {
             ic->forwardKey(item.rawKey, false, item.time);
             if (item.releaseSeen) {
                 ic->forwardKey(item.rawKey, true, item.releaseTime);
             }
+        } else if (item.releaseSeen) {
+            KeyEvent replayedRelease(ic, item.rawKey, true, item.releaseTime);
+            const bool relAccepted = ic->keyEvent(replayedRelease);
+            if (!icRef.get() || !factory_.registered()) {
+                return;
+            }
+            state = ic->propertyFor(&factory_);
+            if (state == nullptr) {
+                return;
+            }
+            if (!relAccepted && !replayedRelease.filtered()) {
+                ic->forwardKey(item.rawKey, true, item.releaseTime);
+            }
         }
     }
-    if (state->hasPacedKeys() && ic->hasFocus() && isLotusActive(ic)) {
-        scheduleNextPacedKey(ic, state);
+    if (icRef.get() && factory_.registered()) {
+        state = ic->propertyFor(&factory_);
+        if (state != nullptr && state->hasPacedKeys() && ic->hasFocus() &&
+            isLotusActive(ic)) {
+            scheduleNextPacedKey(ic, state);
+        }
     }
 }
 
@@ -1260,11 +1327,11 @@ void SmartKeyAddon::applyDeleteAndCommit(InputContext *ic, SmartKeyState *state,
             replaceOut = "delete_surround";
             const std::string preTextCopy = ic->surroundingText().text();
             const uint32_t preCursor = ic->surroundingText().cursor();
-            ic->deleteSurroundingText(-static_cast<int>(act.delete_chars),
-                                      act.delete_chars);
             state->markClientMutated();
             state->armSurroundingDeleteCheck(preTextCopy, preCursor,
                                              act.delete_chars, insertStr);
+            ic->deleteSurroundingText(-static_cast<int>(act.delete_chars),
+                                      act.delete_chars);
             if (!insertStr.empty()) {
                 ScopedSelfCommit guard(state);
                 ic->commitString(insertStr);
@@ -1340,7 +1407,6 @@ void SmartKeyAddon::applyReplaceAction(InputContext *ic, SmartKeyState *state,
         const std::string_view feName = contextFrontendName(ic);
         const bool fallbackAvailable =
             canForwardBackspace(feName, ic->capabilityFlags());
-        state->checkUnansweredBeforeDelete(fallbackAvailable);
         const bool surroundUsable = state->canUseDeleteSurrounding(
             ic->capabilityFlags().test(CapabilityFlag::SurroundingText),
             ic->surroundingText().isValid(), ic->surroundingText().cursor(),
@@ -1450,8 +1516,10 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
     if (profile == SMARTKEY_PROFILE_BYPASS) {
         state->cancelPendingDelayedCommit();
         state->cancelPacedKeys();
+        state->clearSelfReplaceGuard();
         state->resetLotusTracking();
         state->resetSurroundingSync();
+        smartkey_session_reset(state->session(), engine_);
         return;
     }
 
@@ -1591,6 +1659,22 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
             !isModKey && !state->isReplayingPacedKey()) {
             const bool isCharOrBoundary = (keyKind == SMARTKEY_KEY_CHAR);
             if (state->shouldPaceLotusPress(nowMs, isCharOrBoundary)) {
+                if (state->isPacedQueueFull()) {
+                    auto icRef = ic->watch();
+                    replayNextPacedKey(ic, state);
+                    if (!icRef.get() || !factory_.registered()) {
+                        return;
+                    }
+                    state = ic->propertyFor(&factory_);
+                    if (state == nullptr || !ic->hasFocus() ||
+                        !isLotusActive(ic) ||
+                        !isWaylandFrontend(contextFrontendName(ic))) {
+                        if (state != nullptr) {
+                            state->cancelPacedKeys();
+                        }
+                        return;
+                    }
+                }
                 const bool wasEmpty = !state->hasPacedKeys();
                 state->enqueuePacedKey(rawKey, keyEvent.time());
                 keyEvent.filterAndAccept();

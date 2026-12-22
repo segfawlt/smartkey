@@ -723,6 +723,9 @@ pub unsafe extern "C" fn smartkey_engine_new_with_lexicon_bytes(
             return ptr::null_mut();
         };
         let scorer = if !skdict_bytes.is_null() && skdict_len > 0 {
+            if skdict_len > isize::MAX as usize {
+                return ptr::null_mut();
+            }
             let bytes = slice::from_raw_parts(skdict_bytes, skdict_len).to_vec();
             let Ok(lex) = PackLexicon::from_owned_bytes(bytes) else {
                 return ptr::null_mut();
@@ -998,6 +1001,22 @@ pub unsafe extern "C" fn smartkey_session_set_lotus_composing(
     });
 }
 
+fn write_replace_action(
+    sess: &mut SmartKeySessionHandle,
+    delete_chars: usize,
+    insert: &str,
+) -> SmartKeyAction {
+    sess.scratch_insert.clear();
+    sess.scratch_insert.extend_from_slice(insert.as_bytes());
+    sess.scratch_insert.push(0);
+    SmartKeyAction {
+        kind: SMARTKEY_ACTION_REPLACE,
+        delete_chars: delete_chars.min(u32::MAX as usize) as u32,
+        insert_utf8: sess.scratch_insert.as_ptr() as *const c_char,
+        insert_byte_len: insert.len().min(u32::MAX as usize) as u32,
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn smartkey_session_on_lotus_commit(
     session: *mut SmartKeySessionHandle,
@@ -1030,15 +1049,7 @@ pub unsafe extern "C" fn smartkey_session_on_lotus_commit(
                 delete_chars,
                 insert,
             } => {
-                sess.scratch_insert.clear();
-                sess.scratch_insert.extend_from_slice(insert.as_bytes());
-                sess.scratch_insert.push(0);
-                *out_action = SmartKeyAction {
-                    kind: SMARTKEY_ACTION_REPLACE,
-                    delete_chars: delete_chars as u32,
-                    insert_utf8: sess.scratch_insert.as_ptr() as *const c_char,
-                    insert_byte_len: insert.len() as u32,
-                };
+                *out_action = write_replace_action(sess, delete_chars, &insert);
             }
         }
         true
@@ -1086,15 +1097,7 @@ pub unsafe extern "C" fn smartkey_session_process_key(
                 delete_chars,
                 insert,
             } => {
-                sess.scratch_insert.clear();
-                sess.scratch_insert.extend_from_slice(insert.as_bytes());
-                sess.scratch_insert.push(0);
-                *out_action = SmartKeyAction {
-                    kind: SMARTKEY_ACTION_REPLACE,
-                    delete_chars: delete_chars as u32,
-                    insert_utf8: sess.scratch_insert.as_ptr() as *const c_char,
-                    insert_byte_len: insert.len() as u32,
-                };
+                *out_action = write_replace_action(sess, delete_chars, &insert);
             }
         }
         true
@@ -1399,15 +1402,7 @@ pub unsafe extern "C" fn smartkey_session_select_candidate(
         else {
             return false;
         };
-        sess.scratch_insert.clear();
-        sess.scratch_insert.extend_from_slice(insert.as_bytes());
-        sess.scratch_insert.push(0);
-        *out_action = SmartKeyAction {
-            kind: SMARTKEY_ACTION_REPLACE,
-            delete_chars: delete_chars.min(u32::MAX as usize) as u32,
-            insert_utf8: sess.scratch_insert.as_ptr() as *const c_char,
-            insert_byte_len: insert.len() as u32,
-        };
+        *out_action = write_replace_action(sess, delete_chars, &insert);
         true
     })
 }
@@ -2290,5 +2285,20 @@ mod tests {
 
         unsafe { smartkey_engine_free(eng) };
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffi_new_with_lexicon_bytes_rejects_len_above_isize_max() {
+        let dummy: [u8; 1] = [0];
+        let eng = unsafe {
+            smartkey_engine_new_with_lexicon_bytes(
+                dummy.as_ptr(),
+                (isize::MAX as usize).saturating_add(1),
+                ptr::null(),
+                ptr::null(),
+                SMARTKEY_PRESET_BALANCED,
+            )
+        };
+        assert!(eng.is_null());
     }
 }

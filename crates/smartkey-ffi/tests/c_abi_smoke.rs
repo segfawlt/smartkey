@@ -175,7 +175,10 @@ fn cpp17_links_smartkey_header_and_staticlib_cleanly() {
         .expect("invoke cargo build -p smartkey-ffi");
     assert!(status.success(), "cargo build -p smartkey-ffi failed");
 
-    let staticlib = root.join("target/debug/libsmartkey_ffi.a");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target"));
+    let staticlib = target_dir.join("debug/libsmartkey_ffi.a");
     assert!(
         staticlib.exists(),
         "expected staticlib at {}",
