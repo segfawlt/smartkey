@@ -1053,7 +1053,7 @@ impl SmartKeyEngine {
             input: token.to_string(),
             prev_word: ctx.prev_word.map(str::to_string),
             boundary_punct: ctx.boundary_punct,
-            outcome: self.evaluate_token_with_config(token, ctx, config),
+            outcome: self.evaluate_token_for_lang_with_config(lang, token, ctx, config, false),
             top_candidates: Vec::new(),
         }
     }
@@ -1415,7 +1415,13 @@ impl ContextRingBuffer {
             surrounding_before_cursor
         } else {
             match surrounding_before_cursor.rfind(char::is_whitespace) {
-                Some(ws_idx) => &surrounding_before_cursor[..=ws_idx],
+                Some(ws_idx) => {
+                    let ws_len = surrounding_before_cursor[ws_idx..]
+                        .chars()
+                        .next()
+                        .map_or(1, char::len_utf8);
+                    &surrounding_before_cursor[..ws_idx + ws_len]
+                }
                 None => return,
             }
         };
@@ -2638,15 +2644,8 @@ impl SmartKeySession {
                 self.last_space_ms = None;
                 let mut events = Vec::new();
                 self.flush_pending_split(engine, None, &mut events);
-                if let Mode::EditingRestored {
-                    ref raw_typed,
-                    ref buf,
-                    ..
-                } = self.mode
-                {
-                    if eq_ignore_unicode_case(buf, raw_typed) {
-                        self.commit_active_without_autocorrect(engine, &mut events);
-                    }
+                if matches!(self.mode, Mode::EditingRestored { .. }) {
+                    self.commit_active_without_autocorrect(engine, &mut events);
                 }
                 self.flush_pending_unknown(engine, &mut events);
                 self.flush_pending_recent_word(engine);
@@ -5739,7 +5738,8 @@ impl SmartKeySession {
                     if replacement != selected {
                         let _ = self.on_mobile_undo_keep(engine, &raw_typed, replacement);
                     }
-                } else if !sim.is_valid_vietnamese
+                } else if !self.in_markdown_code
+                    && !sim.is_valid_vietnamese
                     && engine
                         .store
                         .learning_config()
@@ -5791,16 +5791,18 @@ impl SmartKeySession {
                 if replacement != raw_typed {
                     let _ = self.on_mobile_undo_keep(engine, &raw_typed, &replacement);
                 }
-            } else if matches!(
-                auto_outcome,
-                EvalOutcome::Unchanged {
-                    do_not_learn: false,
-                    ..
-                }
-            ) && engine
-                .store
-                .learning_config()
-                .allows_passive_unknown_in(self.profile)
+            } else if !self.in_markdown_code
+                && matches!(
+                    auto_outcome,
+                    EvalOutcome::Unchanged {
+                        do_not_learn: false,
+                        ..
+                    }
+                )
+                && engine
+                    .store
+                    .learning_config()
+                    .allows_passive_unknown_in(self.profile)
             {
                 let _ = engine.record_untouched_unknown_token(&eval_lang, &raw_typed);
                 let _ = engine.store.flush_dirty_state();
@@ -5908,6 +5910,7 @@ impl SmartKeySession {
         }
 
         if view.is_personal_word(&lower) {
+            candidates.retain(|c| c.replacement.to_lowercase() != lower);
             candidates.insert(
                 0,
                 Candidate {
@@ -7435,5 +7438,179 @@ mod tests {
             "inline markdown code token must remain shielded from RecentWordCache"
         );
         assert!(engine.store().is_recent_word_for("en", "gamma"));
+    }
+
+    #[test]
+    fn f01_reconcile_whitespace_jump_handles_multibyte_unicode_whitespace() {
+        let mut ring = ContextRingBuffer::new();
+
+        // Single NBSP (2-byte UTF-8), em-space (3-byte UTF-8), and ideographic space (3-byte UTF-8)
+        // followed by a mid-word partial token.
+        ring.reconcile_whitespace_jump("hello\u{00A0}wor");
+        assert_eq!(ring.prev_pair().1, Some("hello"));
+
+        ring.reconcile_whitespace_jump("alpha\u{2003}beta\u{3000}gam");
+        assert_eq!(ring.prev_pair(), (Some("alpha"), Some("beta")));
+
+        // Multiple consecutive mixed Unicode spaces before partial token.
+        ring.reconcile_whitespace_jump("one\u{00A0}\u{2003}\u{3000}two\u{00A0}\u{00A0}thr");
+        assert_eq!(ring.prev_pair(), (Some("one"), Some("two")));
+
+        // End-to-end via reconcile_surrounding (active Composing token mismatches jumped text).
+        let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+        let mut session = SmartKeySession::new();
+        let _ = feed_text(&mut session, &mut engine, "old");
+        let text = "foo\u{3000}\u{00A0}bar\u{2003}baz";
+        let cursor_chars = text.chars().count();
+        session.reconcile_surrounding(&mut engine, text, cursor_chars, 500);
+        assert_eq!(session.debug_snapshot().prev_word, "bar");
+        let mut buf = [""; ContextRingBuffer::CAPACITY];
+        let n = session.context_ring.fill_slice(&mut buf);
+        assert_eq!(&buf[..n], &["foo", "bar"]);
+    }
+
+    #[cfg(feature = "bundled-en")]
+    #[test]
+    fn f02_tab_in_editing_restored_commits_third_word_and_handles_empty_buf() {
+        let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+        let mut session = SmartKeySession::new();
+
+        // Trigger autocorrect "teh " -> "the", undo with BackSpace, edit to a 3rd word "tea", press Tab.
+        let _ = feed_text(&mut session, &mut engine, "teh ");
+        let _ = session.process_key(&mut engine, KeyInput::BackSpace, 200);
+        let _ = session.process_key(&mut engine, KeyInput::BackSpace, 220);
+        let _ = session.process_key(&mut engine, KeyInput::Char('a'), 240);
+        assert_eq!(session.debug_snapshot().mode, "EditingRestored");
+
+        let out = session.process_key(&mut engine, KeyInput::Tab, 260);
+        assert_eq!(session.debug_snapshot().mode, "Idle");
+        assert!(
+            out.learn_events.iter().any(|e| !matches!(e, LearnEvent::None)),
+            "Tab in EditingRestored with a 3rd-word buf must commit and resolve the edit, got {:?}",
+            out.learn_events
+        );
+
+        // Empty buf in EditingRestored on Tab resets cleanly to Idle without panicking or recording.
+        let _ = feed_text(&mut session, &mut engine, "adn ");
+        let _ = session.process_key(&mut engine, KeyInput::BackSpace, 380);
+        let _ = session.process_key(&mut engine, KeyInput::CtrlBackSpace, 400);
+        assert_eq!(session.debug_snapshot().mode, "EditingRestored");
+        let empty_out = session.process_key(&mut engine, KeyInput::Tab, 420);
+        assert_eq!(session.debug_snapshot().mode, "Idle");
+        assert!(empty_out.learn_events.is_empty());
+
+        // Mode::Composing on Tab stays excluded so completion prefixes are not learned as unknown.
+        let _ = feed_text(&mut session, &mut engine, "zzzprefix");
+        assert_eq!(session.debug_snapshot().mode, "Composing");
+        let tab_comp = session.process_key(&mut engine, KeyInput::Tab, 500);
+        assert_eq!(session.debug_snapshot().mode, "Idle");
+        assert!(tab_comp.learn_events.is_empty());
+    }
+
+    #[cfg(feature = "bundled-en")]
+    #[test]
+    fn f03_explain_token_fallback_uses_explicit_lang_not_active_lang() {
+        let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+        engine.store_mut().set_active_lang(LangId::en());
+        engine
+            .store_mut()
+            .add_correction(&LangId("fr".to_string()), "bonjr", "bonjour");
+        let ctx = EvalContext::default();
+        let cfg = crate::types::ScorerConfig::default();
+
+        // "fr" has no Data scorer, so explain_token_for_lang_with_config hits the fallback path.
+        // active_lang is "en", so passing "fr" must still return the "fr" correction rule.
+        let exp = engine.explain_token_for_lang_with_config("fr", "bonjr", &ctx, &cfg);
+        assert!(
+            matches!(
+                exp.outcome,
+                EvalOutcome::Autocorrect {
+                    ref replacement,
+                    kind: MatchKind::UserCorrectionRule,
+                    ..
+                } if replacement == "bonjour"
+            ),
+            "expected fr correction 'bonjour', got {:?}",
+            exp.outcome
+        );
+    }
+
+    #[cfg(feature = "bundled-en")]
+    #[test]
+    fn f04_select_composing_candidate_respects_markdown_code_guard() {
+        let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+        let mut session = SmartKeySession::new();
+        {
+            let lc = engine.store_mut().learning_config_mut();
+            lc.unknown_threshold = 1;
+        }
+
+        // Latin branch inside markdown code (`...`).
+        let _ = feed_text(&mut session, &mut engine, "`xyzcodetok");
+        assert!(session.in_markdown_code);
+        let _ = session.select_composing_candidate(&mut engine, "xyzcodetok", true, 200);
+        assert!(
+            !engine.store().view_for("en").is_personal_word("xyzcodetok"),
+            "Latin markdown code token must not enter personal_dict via select_composing_candidate"
+        );
+
+        // Close code span, switch to self-composed Vietnamese, open code span again.
+        let _ = session.process_key(&mut engine, KeyInput::Char('`'), 220);
+        session.set_lang(LangId::vi());
+        session.set_mobile_vi_composing(true);
+        let _ = feed_text(&mut session, &mut engine, "`xyzvitok");
+        assert!(session.in_markdown_code);
+        let _ = session.select_composing_candidate(&mut engine, "xyzvitok", true, 400);
+        assert!(
+            !engine.store().view_for("vi").is_personal_word("xyzvitok"),
+            "Vietnamese markdown code token must not enter personal_dict via select_composing_candidate"
+        );
+    }
+
+    #[test]
+    fn f05_filter_and_rerank_candidates_dedups_personal_word_case_variants() {
+        let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+        let session = SmartKeySession::new();
+        engine
+            .store_mut()
+            .add_personal_word(&LangId::en(), "myterm");
+
+        let mut candidates = vec![
+            Candidate {
+                replacement: "other".to_string(),
+                score: 1.0,
+                edit_cost: 0.5,
+                freq: 100,
+                bigram_boost: 0.0,
+                kind: MatchKind::ValidWord,
+            },
+            Candidate {
+                replacement: "myterm".to_string(),
+                score: 0.8,
+                edit_cost: 0.0,
+                freq: 80,
+                bigram_boost: 0.0,
+                kind: MatchKind::ValidWord,
+            },
+            Candidate {
+                replacement: "MYTERM".to_string(),
+                score: 0.7,
+                edit_cost: 0.0,
+                freq: 70,
+                bigram_boost: 0.0,
+                kind: MatchKind::ValidWord,
+            },
+        ];
+
+        session.filter_and_rerank_candidates(&engine, "MyTerm", &mut candidates);
+        let matching_count = candidates
+            .iter()
+            .filter(|c| c.replacement.to_lowercase() == "myterm")
+            .count();
+        assert_eq!(matching_count, 1, "expected deduplicated personal word entry");
+        assert_eq!(candidates[0].replacement, "MyTerm");
+        assert_eq!(candidates[0].score, 100.0);
+        assert_eq!(candidates[0].kind, MatchKind::ValidWord);
+        assert_eq!(candidates.len(), 2);
     }
 }

@@ -1,6 +1,6 @@
-use std::borrow::Cow;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// Resolves the installed `fcitx5-lotus` Vietnamese syllable dictionary path in priority order:
 /// `SMARTKEY_LOTUS_DICT` -> `/usr/share/fcitx5/lotus/vietnamese.cm.dict` ->
@@ -125,25 +125,63 @@ fn cached_system_lotus_dict() -> Option<&'static [Box<str>]> {
         .as_deref()
 }
 
-fn resolve_default_vi_syllables() -> Cow<'static, [Box<str>]> {
+enum ViSyllables {
+    Borrowed(&'static [Box<str>]),
+    Shared(Arc<[Box<str>]>),
+}
+
+impl Deref for ViSyllables {
+    type Target = [Box<str>];
+
+    fn deref(&self) -> &[Box<str>] {
+        match self {
+            ViSyllables::Borrowed(slice) => slice,
+            ViSyllables::Shared(arc) => arc,
+        }
+    }
+}
+
+fn cached_env_lotus_dict(path: &Path) -> Option<Arc<[Box<str>]>> {
+    type EnvLotusCache = Option<((PathBuf, Option<std::time::SystemTime>, u64), Arc<[Box<str>]>)>;
+    static ENV_LOTUS: OnceLock<std::sync::Mutex<EnvLotusCache>> = OnceLock::new();
+
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let key = (path.to_path_buf(), meta.modified().ok(), meta.len());
+    let cache = ENV_LOTUS.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_key, cached_words)) = guard.as_ref() {
+            if *cached_key == key {
+                return Some(Arc::clone(cached_words));
+            }
+        }
+    }
+    let words: Arc<[Box<str>]> = Arc::from(load_lotus_dict_from_path(path)?);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((key, Arc::clone(&words)));
+    }
+    Some(words)
+}
+
+fn resolve_default_vi_syllables() -> ViSyllables {
     if let Ok(env_path) = std::env::var("SMARTKEY_LOTUS_DICT") {
         let trimmed = env_path.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
-            if p.is_file() {
-                if let Some(words) = load_lotus_dict_from_path(&p) {
-                    return Cow::Owned(words);
-                }
+            if let Some(words) = cached_env_lotus_dict(&p) {
+                return ViSyllables::Shared(words);
             }
         }
     }
     if let Some(sys) = cached_system_lotus_dict() {
-        return Cow::Borrowed(sys);
+        return ViSyllables::Borrowed(sys);
     }
     if let Some(lex) = crate::lexicon::bundled_vi_lexicon() {
-        return Cow::Borrowed(lex.syllable_dict());
+        return ViSyllables::Borrowed(lex.syllable_dict());
     }
-    Cow::Borrowed(&[])
+    ViSyllables::Borrowed(&[])
 }
 
 /// Checks whether `word_lower` is an exact syllable in the active Lotus / Vietnamese dictionary.
@@ -1112,7 +1150,7 @@ impl LotusOptions {
                 "BracketTransform" => {
                     opts.bracket_transform = !matches!(
                         val.to_ascii_lowercase().as_str(),
-                        "disabled" | "false" | "off" | "none"
+                        "disabled" | "false" | "off" | "none" | "0" | "no"
                     );
                 }
                 _ => {}
@@ -1357,12 +1395,8 @@ impl<'a> LotusSimEngine<'a> {
             return;
         }
 
-        let rules = if self.opts.w2u == W2uMode::Disabled && lower_key == 'w' {
-            // Even with W2U disabled, `w` still acts as Horn mark transformation in Telex (`ow -> ơ`, `uw -> ư`, `aw -> ă`)!
-            applicable_rules(lower_key)
-        } else {
-            applicable_rules(lower_key)
-        };
+        // Even with W2U disabled, `w` still acts as Horn mark transformation in Telex (`ow -> ơ`, `uw -> ư`, `aw -> ă`)!
+        let rules = applicable_rules(lower_key);
         let mut transformations: Vec<Transformation> = Vec::new();
         let std_style = self.std_style();
         let free_marking = self.opts.free_marking;
@@ -1825,7 +1859,7 @@ fn try_unique_single_mark_rescue(
     let mut found: Option<TelexRescue> = None;
     for rescued in matches {
         match &found {
-            Some(prev) if !prev.replacement.eq_ignore_ascii_case(&rescued.replacement) => {
+            Some(prev) if prev.replacement.to_lowercase() != rescued.replacement.to_lowercase() => {
                 return None;
             }
             None => found = Some(rescued),
@@ -2683,5 +2717,32 @@ mod tests {
         )
         .expect("high-freq single candidate clears VI_MIN_RESCUE_SCORE");
         assert_eq!(cold_high.replacement, "tiền");
+    }
+
+    #[test]
+    fn f10_bracket_transform_disabled_values_and_env_cache() {
+        assert!(!LotusOptions::from_fcitx5_conf_str("BracketTransform=0").bracket_transform);
+        assert!(!LotusOptions::from_fcitx5_conf_str("BracketTransform=no").bracket_transform);
+        assert!(LotusOptions::from_fcitx5_conf_str("BracketTransform=true").bracket_transform);
+
+        let dir = std::env::temp_dir().join(format!("smartkey_f10_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dict_path = dir.join("lotus.dict");
+        std::fs::write(&dict_path, "an\n").unwrap();
+        let first = cached_env_lotus_dict(&dict_path).unwrap();
+        assert_eq!(first.iter().map(|s| s.as_ref()).collect::<Vec<_>>(), vec!["an"]);
+
+        let hit = cached_env_lotus_dict(&dict_path).unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+
+        std::fs::write(&dict_path, "an\nem\n").unwrap();
+        let second = cached_env_lotus_dict(&dict_path).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(
+            second.iter().map(|s| s.as_ref()).collect::<Vec<_>>(),
+            vec!["an", "em"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

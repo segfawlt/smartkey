@@ -379,6 +379,46 @@ fn resolve_cache_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> PathBuf {
     PathBuf::from("data/sources")
 }
 
+fn validate_relative_subpath(rel: &str, label: &str) -> Result<(), String> {
+    if rel.trim().is_empty() || rel.contains('\0') || rel.contains('\\') {
+        return Err(format!("invalid {label} path {rel:?}"));
+    }
+    let path = Path::new(rel);
+    let mut saw_normal = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(_) => saw_normal = true,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(format!("path traversal rejected in {label}: {rel:?}"));
+            }
+        }
+    }
+    if !saw_normal {
+        return Err(format!("invalid {label} path {rel:?}"));
+    }
+    Ok(())
+}
+
+fn validate_single_component(seg: &str, label: &str) -> Result<(), String> {
+    if seg.is_empty()
+        || seg == "."
+        || seg == ".."
+        || seg.contains('/')
+        || seg.contains('\\')
+        || seg.contains('\0')
+    {
+        return Err(format!("invalid {label} component {seg:?}"));
+    }
+    let mut comps = Path::new(seg).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => Err(format!("invalid {label} component {seg:?}")),
+    }
+}
+
 fn resolve_source_path(
     pack_dir: &Path,
     cache_dir: &Path,
@@ -386,14 +426,18 @@ fn resolve_source_path(
     src_name: &str,
     spec: &SourceSpec,
 ) -> Result<(PathBuf, bool), String> {
+    validate_single_component(lang, "lang")?;
     if let Some(rel) = spec.path.as_deref().filter(|s| !s.trim().is_empty()) {
+        validate_relative_subpath(rel, &format!("source {src_name:?} path"))?;
         return Ok((pack_dir.join(rel), true));
     }
     if let Some(rel) = spec.cache_file.as_deref().filter(|s| !s.trim().is_empty()) {
+        validate_relative_subpath(rel, &format!("source {src_name:?} cache_file"))?;
         return Ok((cache_dir.join(rel), false));
     }
     if let Some(url) = spec.url.as_deref().filter(|s| !s.trim().is_empty()) {
-        let base = url
+        let clean_url = url.split(['?', '#']).next().unwrap_or(url);
+        let base = clean_url
             .rsplit('/')
             .next()
             .filter(|s| !s.is_empty())
@@ -413,6 +457,7 @@ fn resolve_source_path(
         } else {
             base.to_string()
         };
+        validate_relative_subpath(&decompressed_name, &format!("source {src_name:?} output"))?;
         return Ok((cache_dir.join(lang).join(decompressed_name), false));
     }
     Err(format!(
@@ -447,7 +492,11 @@ fn extract_tar_gz_member(
         return Err(format!("source {src_name:?} has empty tar_gz:<suffix>"));
     }
     let mut child = Command::new("gzip")
-        .args(["-dc", tar_gz_path.to_str().ok_or("non-UTF-8 tar.gz path")?])
+        .args([
+            "-dc",
+            "--",
+            tar_gz_path.to_str().ok_or("non-UTF-8 tar.gz path")?,
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -516,7 +565,15 @@ fn extract_tar_gz_member(
             }
             break;
         }
-        let padded = size.div_ceil(512) * 512;
+        let padded = match size.div_ceil(512).checked_mul(512) {
+            Some(p) => p,
+            None => {
+                extract_err = Some(format!(
+                    "tar member size overflow in {src_name:?}: {size}"
+                ));
+                break;
+            }
+        };
         if padded > 0 {
             let mut skipper = (&mut stdout).take(padded);
             if let Err(e) = std::io::copy(&mut skipper, &mut std::io::sink()) {
@@ -591,9 +648,10 @@ fn fetch_source_if_needed(
                     "3",
                     "--max-time",
                     "180",
-                    url,
                     "-o",
                     tmp_dest.to_str().ok_or("non-UTF-8 temp path")?,
+                    "--",
+                    url,
                 ])
                 .status()
                 .map_err(|e| format!("failed to run curl for {src_name:?}: {e}"))?;
@@ -626,9 +684,10 @@ fn fetch_source_if_needed(
                     "3",
                     "--max-time",
                     "180",
-                    url,
                     "-o",
                     tmp_gz.to_str().ok_or("non-UTF-8 gzip temp path")?,
+                    "--",
+                    url,
                 ])
                 .status()
                 .map_err(|e| format!("failed to run curl for {src_name:?}: {e}"))?;
@@ -640,7 +699,7 @@ fn fetch_source_if_needed(
                 .map_err(|e| format!("failed to save {}: {e}", gz_path.display()))?;
 
             let output = Command::new("gzip")
-                .args(["-dc", gz_path.to_str().ok_or("non-UTF-8 gz path")?])
+                .args(["-dc", "--", gz_path.to_str().ok_or("non-UTF-8 gz path")?])
                 .output()
                 .map_err(|e| format!("failed to run gzip for {src_name:?}: {e}"))?;
             if !output.status.success() {
@@ -671,9 +730,10 @@ fn fetch_source_if_needed(
                     "3",
                     "--max-time",
                     "180",
-                    url,
                     "-o",
                     tmp_tar_gz.to_str().ok_or("non-UTF-8 tar.gz temp path")?,
+                    "--",
+                    url,
                 ])
                 .status()
                 .map_err(|e| format!("failed to run curl for {src_name:?}: {e}"))?;
@@ -2512,5 +2572,41 @@ mod tests {
         assert!(err.contains("invalid neural_model overlay"), "got: {err}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f11_resolve_source_path_rejects_traversal() {
+        let pack_dir = Path::new("/tmp/pack");
+        let cache_dir = Path::new("/tmp/cache");
+        let make_spec = |path: Option<&str>, cache_file: Option<&str>| SourceSpec {
+            format: "wordlist".to_string(),
+            url: None,
+            path: path.map(ToString::to_string),
+            cache_file: cache_file.map(ToString::to_string),
+            decompress: None,
+            sha256: String::new(),
+            license: String::new(),
+            variants: Vec::new(),
+            capture_bigrams: false,
+            optional: false,
+        };
+        let spec_ok = make_spec(Some("data/words.txt"), None);
+        assert!(resolve_source_path(pack_dir, cache_dir, "../en", "s", &spec_ok).is_err());
+        assert!(resolve_source_path(pack_dir, cache_dir, "en/sub", "s", &spec_ok).is_err());
+        assert!(resolve_source_path(pack_dir, cache_dir, "", "s", &spec_ok).is_err());
+        assert!(resolve_source_path(pack_dir, cache_dir, "en", "s", &spec_ok).is_ok());
+
+        let spec_bad_rel = make_spec(Some("../secret.txt"), None);
+        assert!(resolve_source_path(pack_dir, cache_dir, "en", "s", &spec_bad_rel).is_err());
+
+        let spec_bad_abs = make_spec(None, Some("/etc/passwd"));
+        assert!(resolve_source_path(pack_dir, cache_dir, "en", "s", &spec_bad_abs).is_err());
+
+        let mut spec_query = make_spec(None, None);
+        spec_query.url = Some("https://example.com/dict/words.txt?token=abc".to_string());
+        let (resolved, is_local) =
+            resolve_source_path(pack_dir, cache_dir, "en", "s", &spec_query).unwrap();
+        assert!(!is_local);
+        assert_eq!(resolved, cache_dir.join("en").join("words.txt"));
     }
 }
