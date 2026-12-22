@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -445,6 +446,7 @@ struct SurroundingSyncTracker {
                                  std::string_view frontend) const {
         return !surroundingUntrusted && hasSurroundingCap &&
                isSurroundingValid && cursor >= deleteChars &&
+               deleteChars <= static_cast<uint32_t>(std::numeric_limits<int>::max()) &&
                (!isWaylandFrontend(frontend) || surroundingSynced);
     }
 
@@ -765,8 +767,10 @@ struct LotusSameBatchPacer {
         lastPassCharMs = 0;
     }
 
+    bool isFull() const { return queue.size() >= kMaxQueueLen; }
+
     bool shouldPacePress(uint64_t nowMs, bool isCharOrBoundary) const {
-        if (replaying || queue.size() >= kMaxQueueLen) {
+        if (replaying) {
             return false;
         }
         if (!queue.empty()) {
@@ -1161,12 +1165,35 @@ private:
         closeIfOpen();
         const auto activePath = pathForDay(utcDay, false);
         const auto rotatedPath = pathForDay(utcDay, true);
+        struct stat activeSt{};
+        if (::lstat(activePath.c_str(), &activeSt) != 0 ||
+            S_ISLNK(activeSt.st_mode) || !S_ISREG(activeSt.st_mode)) {
+            return;
+        }
+        struct stat rotSt{};
+        if (::lstat(rotatedPath.c_str(), &rotSt) == 0) {
+            if (S_ISLNK(rotSt.st_mode) || !S_ISREG(rotSt.st_mode)) {
+                return;
+            }
+        } else if (errno != ENOENT) {
+            return;
+        }
         std::error_code ec;
         std::filesystem::rename(activePath, rotatedPath, ec);
-        fd_ = ::open(activePath.c_str(),
-                     O_CREAT | O_WRONLY | O_TRUNC | O_APPEND | O_CLOEXEC,
-                     0600);
+        if (ec) {
+            return;
+        }
+        int openFlags = O_CREAT | O_WRONLY | O_TRUNC | O_APPEND | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+        openFlags |= O_NOFOLLOW;
+#endif
+        fd_ = ::open(activePath.c_str(), openFlags, 0600);
         if (fd_ >= 0) {
+            struct stat st{};
+            if (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode)) {
+                closeIfOpen();
+                return;
+            }
             (void)::fchmod(fd_, 0600);
             openUtcDay_ = utcDay;
             bytesWritten_ = 0;
@@ -1190,16 +1217,28 @@ private:
 
         std::error_code ec;
         std::filesystem::create_directories(logDir_, ec);
+        struct stat dirSt{};
+        if (::lstat(logDir_.c_str(), &dirSt) != 0 || S_ISLNK(dirSt.st_mode) ||
+            !S_ISDIR(dirSt.st_mode) || dirSt.st_uid != ::geteuid()) {
+            return;
+        }
         (void)::chmod(logDir_.c_str(), 0700);
         const auto activePath = pathForDay(utcDay, false);
-        fd_ = ::open(activePath.c_str(),
-                     O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0600);
+        int openFlags = O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+        openFlags |= O_NOFOLLOW;
+#endif
+        fd_ = ::open(activePath.c_str(), openFlags, 0600);
         if (fd_ < 0) {
             return;
         }
-        (void)::fchmod(fd_, 0600);
         struct stat st{};
-        if (::fstat(fd_, &st) == 0 && st.st_size > 0) {
+        if (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode)) {
+            closeIfOpen();
+            return;
+        }
+        (void)::fchmod(fd_, 0600);
+        if (st.st_size > 0) {
             bytesWritten_ = static_cast<uint64_t>(st.st_size);
         } else {
             bytesWritten_ = 0;
@@ -1309,6 +1348,7 @@ public:
         return lotusPacer_.interceptRelease(rawKey, time);
     }
     bool hasPacedKeys() const { return lotusPacer_.hasQueued(); }
+    bool isPacedQueueFull() const { return lotusPacer_.isFull(); }
     bool popPacedKey(LotusSameBatchPacer::QueuedKey &out) {
         return lotusPacer_.popFront(out);
     }
