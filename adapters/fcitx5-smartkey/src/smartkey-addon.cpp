@@ -210,19 +210,9 @@ std::filesystem::path resolveHomeDir() {
     }
     auto fallback = std::filesystem::temp_directory_path() /
                     ("smartkey-uid-" + std::to_string(uid));
-    struct stat st{};
-    if (::lstat(fallback.c_str(), &st) != 0) {
-        if (errno != ENOENT || ::mkdir(fallback.c_str(), 0700) != 0) {
-            return std::filesystem::path{};
-        }
-        if (::lstat(fallback.c_str(), &st) != 0) {
-            return std::filesystem::path{};
-        }
-    }
-    if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode) || st.st_uid != uid) {
+    if (!ensureOwnerDir0700(fallback)) {
         return std::filesystem::path{};
     }
-    (void)::chmod(fallback.c_str(), 0700);
     return fallback;
 }
 

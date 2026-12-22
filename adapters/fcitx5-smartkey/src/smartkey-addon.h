@@ -247,17 +247,18 @@ inline std::size_t stepUtf8Codepoint(std::string_view text, std::size_t idx) {
     }
     const unsigned char b = static_cast<unsigned char>(text[idx]);
     std::size_t len = 1;
-    if (b < 0x80) {
-        len = 1;
-    } else if ((b & 0xE0) == 0xC0) {
+    if (b >= 0xC2 && b <= 0xDF) {
         len = 2;
-    } else if ((b & 0xF0) == 0xE0) {
+    } else if (b >= 0xE0 && b <= 0xEF) {
         len = 3;
-    } else if ((b & 0xF8) == 0xF0) {
+    } else if (b >= 0xF0 && b <= 0xF4) {
         len = 4;
     }
+    if (len == 1) {
+        return idx + 1;
+    }
     if (idx + len > text.size()) {
-        return text.size();
+        return idx + 1;
     }
     for (std::size_t k = 1; k < len; ++k) {
         if ((static_cast<unsigned char>(text[idx + k]) & 0xC0) != 0x80) {
@@ -385,6 +386,7 @@ enum class DeleteCheckVerdict : uint8_t {
 struct SurroundingSyncTracker {
     static constexpr uint32_t kPrefixTailCap = 16;
     static constexpr uint32_t kMaxUnansweredDeletes = 3;
+    static constexpr uint32_t kMaxStaleEchoes = 4;
 
     struct PendingDeleteCheck {
         bool active = false;
@@ -394,6 +396,7 @@ struct SurroundingSyncTracker {
         uint32_t prefixTailChars = 0;
         uint32_t expectedSuccessCursor = 0;
         uint32_t expectedDroppedCursor = 0;
+        uint32_t staleEchoes = 0;
         std::string prefixTailUtf8;
         std::string preTailUtf8;
         std::string expectedSuccessSuffix;
@@ -407,6 +410,7 @@ struct SurroundingSyncTracker {
             prefixTailChars = 0;
             expectedSuccessCursor = 0;
             expectedDroppedCursor = 0;
+            staleEchoes = 0;
             prefixTailUtf8.clear();
             preTailUtf8.clear();
             expectedSuccessSuffix.clear();
@@ -557,7 +561,12 @@ struct SurroundingSyncTracker {
         if (!confirmedMatch &&
             cursorChars == pendingCheck_.preCursorChars &&
             before.ends_with(pendingCheck_.preTailUtf8)) {
-            return DeleteCheckVerdict::StalePreCommit;
+            ++pendingCheck_.staleEchoes;
+            if (pendingCheck_.staleEchoes < kMaxStaleEchoes) {
+                return DeleteCheckVerdict::StalePreCommit;
+            }
+            pendingCheck_.clear();
+            return DeleteCheckVerdict::Inconclusive;
         }
 
         const uint32_t deletedCursor =
@@ -1067,6 +1076,48 @@ struct SurroundingTraceDedup {
     }
 };
 
+inline bool ensureOwnerDir0700(const std::filesystem::path &dir) {
+    if (dir.empty()) {
+        return false;
+    }
+    std::string clean = dir.string();
+    while (clean.size() > 1 && clean.back() == '/') {
+        clean.pop_back();
+    }
+    if (clean.empty()) {
+        return false;
+    }
+    const std::filesystem::path normDir(clean);
+    std::error_code ec;
+    std::filesystem::create_directories(normDir, ec);
+    int openFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+    openFlags |= O_NOFOLLOW;
+#endif
+    int fd = -1;
+    do {
+        fd = ::open(normDir.c_str(), openFlags);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        return false;
+    }
+    struct ScopedFd {
+        int fd;
+        ~ScopedFd() {
+            if (fd >= 0) {
+                ::close(fd);
+            }
+        }
+    } guard{fd};
+
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) ||
+        st.st_uid != ::geteuid()) {
+        return false;
+    }
+    return ((st.st_mode & 0777) == 0700) || (::fchmod(fd, 0700) == 0);
+}
+
 class TraceLogger {
 public:
     static constexpr uint64_t kDefaultMaxFileBytes = 16ULL * 1024ULL * 1024ULL;
@@ -1215,14 +1266,9 @@ private:
             return;
         }
 
-        std::error_code ec;
-        std::filesystem::create_directories(logDir_, ec);
-        struct stat dirSt{};
-        if (::lstat(logDir_.c_str(), &dirSt) != 0 || S_ISLNK(dirSt.st_mode) ||
-            !S_ISDIR(dirSt.st_mode) || dirSt.st_uid != ::geteuid()) {
+        if (!ensureOwnerDir0700(logDir_)) {
             return;
         }
-        (void)::chmod(logDir_.c_str(), 0700);
         const auto activePath = pathForDay(utcDay, false);
         int openFlags = O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC;
 #ifdef O_NOFOLLOW
