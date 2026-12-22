@@ -213,7 +213,7 @@ else
 fi
 
 SPINNER_PID=""
-TMP_DIR="$(mktemp -d)"
+TMP_DIR="$(umask 077 && mktemp -d)"
 
 stop_spinner() {
     if [ -n "${SPINNER_PID:-}" ]; then
@@ -512,7 +512,7 @@ fetch_release_metadata() {
         start_spinner "Querying latest release from github.com/${REPO}"
     fi
 
-    if ! curl -fsSL --retry 3 "${api_url}" > "${RELEASE_JSON}" 2>"${TMP_DIR}/curl.err"; then
+    if ! curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 -- "${api_url}" > "${RELEASE_JSON}" 2>"${TMP_DIR}/curl.err"; then
         stop_spinner
         err "failed to query GitHub release metadata (${api_url})"
         sed 's/^/    /' "${TMP_DIR}/curl.err" >&2 || true
@@ -873,9 +873,9 @@ download_file() {
     local out_path="$2"
     local show_bar="${3:-0}"
     if [ "${show_bar}" -eq 1 ] && [ "${USE_ANIM}" -eq 1 ]; then
-        curl --fail --location --retry 3 --progress-bar -o "${out_path}" "${url}"
+        curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --progress-bar -o "${out_path}" -- "${url}"
     else
-        curl -fsSL --retry 3 -o "${out_path}" "${url}"
+        curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 -o "${out_path}" -- "${url}"
     fi
 }
 

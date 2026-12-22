@@ -1915,6 +1915,27 @@ impl RuleStore {
         Ok(())
     }
 
+    /// Atomically overwrites `rules_path` with `preset`'s initial TOML under `.smartkey.lock`.
+    pub fn overwrite_rules_preset(rules_path: &Path, preset: Preset) -> io::Result<()> {
+        let parent = rules_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(parent)?;
+        }
+        #[cfg(not(unix))]
+        fs::create_dir_all(parent)?;
+
+        let _lock = Self::acquire_lock_file_at(&parent.join(".smartkey.lock"))
+            .ok_or_else(|| io::Error::other("failed to acquire .smartkey.lock"))?;
+        atomic_write_bytes(rules_path, preset.initial_toml().as_bytes())
+    }
+
     fn acquire_lock_file_at(lp: &Path) -> Option<fs::File> {
         if let Some(parent) = lp.parent().filter(|p| !p.as_os_str().is_empty()) {
             #[cfg(unix)]
@@ -7069,6 +7090,58 @@ fomr = \"from\"
             fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
             0o700
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn overwrite_rules_preset_is_atomic_and_respects_lock_symlink_guard() {
+        let base = temp_store_dir("overwrite_rules_preset");
+        let cfg_dir = base.join("cfg");
+        let rules_path = cfg_dir.join("rules.toml");
+
+        RuleStore::overwrite_rules_preset(&rules_path, Preset::Balanced).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&cfg_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(&rules_path).unwrap(),
+            Preset::Balanced.initial_toml()
+        );
+
+        fs::write(&rules_path, "corrupt = [[\n").unwrap();
+        RuleStore::overwrite_rules_preset(&rules_path, Preset::DeveloperStrict).unwrap();
+        assert_eq!(
+            fs::read_to_string(&rules_path).unwrap(),
+            Preset::DeveloperStrict.initial_toml()
+        );
+
+        let leftovers: Vec<_> = fs::read_dir(&cfg_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        #[cfg(unix)]
+        {
+            let lock_path = cfg_dir.join(".smartkey.lock");
+            let decoy = base.join("decoy");
+            fs::write(&decoy, b"x").unwrap();
+            let _ = fs::remove_file(&lock_path);
+            std::os::unix::fs::symlink(&decoy, &lock_path).unwrap();
+            let err = RuleStore::overwrite_rules_preset(&rules_path, Preset::ChatCasual).unwrap_err();
+            assert!(err.to_string().contains(".smartkey.lock"));
+            assert_eq!(
+                fs::read_to_string(&rules_path).unwrap(),
+                Preset::DeveloperStrict.initial_toml()
+            );
+        }
+
         let _ = fs::remove_dir_all(&base);
     }
 }

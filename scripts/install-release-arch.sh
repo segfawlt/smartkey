@@ -14,7 +14,10 @@ elif [ -f "${PWD}/scripts/install.sh" ] && grep -q 'segfawlt/smartkey' "${PWD}/s
     exec bash "${PWD}/scripts/install.sh" --method pacman "$@"
 fi
 
-TMP_INSTALLER="$(mktemp)"
-trap 'rm -f "${TMP_INSTALLER}"' EXIT
-curl -fsSL --retry 3 "https://github.com/${REPO}/releases/latest/download/install.sh" -o "${TMP_INSTALLER}"
-exec bash "${TMP_INSTALLER}" --method pacman "$@"
+TMP_DIR="$(umask 077 && mktemp -d)"
+trap 'rm -rf "${TMP_DIR}"' EXIT
+INSTALLER_URL="https://github.com/${REPO}/releases/latest/download/install.sh"
+curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 -o "${TMP_DIR}/install.sh" -- "${INSTALLER_URL}"
+curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 -o "${TMP_DIR}/install.sh.sha256" -- "${INSTALLER_URL}.sha256"
+(cd "${TMP_DIR}" && sha256sum -c install.sh.sha256 >/dev/null)
+bash "${TMP_DIR}/install.sh" --method pacman "$@"

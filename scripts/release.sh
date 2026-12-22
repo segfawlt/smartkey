@@ -209,7 +209,7 @@ else
     fi
 fi
 
-NOTES_FILE="$(mktemp)"
+NOTES_FILE="$(umask 077 && mktemp)"
 PRE_RELEASE_SHA="$(git -C "${ROOT}" rev-parse HEAD)"
 PUSH_STARTED=0
 CREATED_TAG=0
@@ -287,7 +287,8 @@ if [ "${DRY_RUN}" -eq 1 ]; then
     echo "Release title   : ${RELEASE_TITLE}"
     echo "Local install   : $([ "${NO_LOCAL_INSTALL}" -eq 1 ] && echo 'skip' || echo 'yes')"
     echo "Artifacts       :"
-    echo "  - scripts/install.sh"
+    echo "  - dist/install.sh"
+    echo "  - dist/install.sh.sha256"
     echo "  - dist/${PORTABLE_ASSET}"
     echo "  - dist/${PORTABLE_ASSET}.sha256"
     echo "  - dist/${ARCH_CLI_ASSET}"
@@ -371,20 +372,23 @@ CREATED_TAG=1
 touch "${ROOT}/crates/smartkey-cli/build.rs"
 
 echo "Building portable (Debian 12 container) & Arch release packages into ${DIST_DIR}..."
-rm -f "${DIST_DIR}/${PKGNAME}-${NEW_VER}-"* "${DIST_DIR}/smartkey-${NEW_VER}-"* "${DIST_DIR}/smartkey-dict-"*"-${NEW_VER}-"* "${DIST_DIR}/en.skdict" "${DIST_DIR}/en.skdict.sha256" "${DIST_DIR}/vi.skdict" "${DIST_DIR}/vi.skdict.sha256"
+rm -f "${DIST_DIR}/${PKGNAME}-${NEW_VER}-"* "${DIST_DIR}/smartkey-${NEW_VER}-"* "${DIST_DIR}/smartkey-dict-"*"-${NEW_VER}-"* "${DIST_DIR}/en.skdict" "${DIST_DIR}/en.skdict.sha256" "${DIST_DIR}/vi.skdict" "${DIST_DIR}/vi.skdict.sha256" "${DIST_DIR}/install.sh" "${DIST_DIR}/install.sh.sha256"
 "${SCRIPT_DIR}/package-portable.sh" --container
 "${SCRIPT_DIR}/build-arch-pkg.sh"
 
 install -m 644 "${ROOT}/crates/smartkey-core/assets/en_lexicon.skdict" "${DIST_DIR}/en.skdict"
 install -m 644 "${ROOT}/crates/smartkey-core/assets/vi_lexicon.skdict" "${DIST_DIR}/vi.skdict"
+install -m 755 "${SCRIPT_DIR}/install.sh" "${DIST_DIR}/install.sh"
 (
     cd "${DIST_DIR}"
     sha256sum "en.skdict" > "en.skdict.sha256"
     sha256sum "vi.skdict" > "vi.skdict.sha256"
+    sha256sum "install.sh" > "install.sh.sha256"
 )
 
 ASSETS=(
-    "${SCRIPT_DIR}/install.sh"
+    "${DIST_DIR}/install.sh"
+    "${DIST_DIR}/install.sh.sha256"
     "${DIST_DIR}/${PORTABLE_ASSET}"
     "${DIST_DIR}/${PORTABLE_ASSET}.sha256"
     "${DIST_DIR}/${ARCH_CLI_ASSET}"
@@ -410,6 +414,7 @@ done
 (
     cd "${DIST_DIR}"
     sha256sum -c \
+        "install.sh.sha256" \
         "${PORTABLE_ASSET}.sha256" \
         "${ARCH_CLI_ASSET}.sha256" \
         "${ARCH_ASSET}.sha256" \
