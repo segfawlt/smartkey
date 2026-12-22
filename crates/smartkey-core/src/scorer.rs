@@ -940,7 +940,9 @@ impl LatinScorer {
                 .iter()
                 .filter(|r| r.kind == ReplacementKind::UnmergedCompound)
             {
-                if core_lower == r.typed && !rules.is_pair_blocked(&core_lower, &r.fix) {
+                if core_lower == r.typed
+                    && !rules.is_pair_blocked(&core_lower, &r.fix.to_lowercase())
+                {
                     let rep = wrap(&project_case(&r.fix, cap_initial));
                     return (
                         EvalOutcome::Autocorrect {
@@ -1417,6 +1419,11 @@ impl LatinScorer {
                     } else {
                         self.lexicon.lookup_word(mapped)
                     };
+                    if mapped_meta.is_some_and(|m| {
+                        m.is_offensive() || !self.lexicon.is_valid_meta(m, config.dialect)
+                    }) {
+                        continue;
+                    }
                     if mapped_meta.is_some_and(|m| m.is_cased_only())
                         && !explicit_title_case
                         && !rules.is_recent_word(mapped)
@@ -1491,6 +1498,9 @@ impl LatinScorer {
                     continue;
                 }
                 let eb = entry.word.as_bytes();
+                if eb.is_empty() {
+                    continue;
+                }
                 let start_ok = eb[0] == q_bytes[0]
                     || (q_bytes.len() > 1 && eb[0] == q_bytes[1])
                     || (eb.len() > 1 && eb[1] == q_bytes[0]);
@@ -3973,5 +3983,102 @@ mod tests {
         if let EvalOutcome::Autocorrect { score, margin, .. } = exp.outcome {
             assert!(score.is_finite() && margin.is_finite());
         }
+    }
+
+    #[test]
+    fn f07_unmerged_compound_blocklist_case_insensitive() {
+        let rules = LanguageRules {
+            replacements: vec![crate::lexicon::ReplacementRule {
+                typed: "iam".to_string(),
+                fix: "I am".to_string(),
+                kind: crate::lexicon::ReplacementKind::UnmergedCompound,
+            }],
+            ..LanguageRules::default()
+        };
+        let lex = synthetic_lexicon(
+            "en",
+            &[(
+                "hello",
+                WordMeta {
+                    freq0: 200,
+                    freq1: 200,
+                    variant_mask: 0x03,
+                    flags: 0,
+                    word_id: 1,
+                },
+            )],
+            &[],
+            &[],
+            rules,
+        );
+        let scorer = LatinScorer::new(lex);
+        let cfg = ScorerConfig {
+            enable_missed_space_split: true,
+            ..ScorerConfig::default()
+        };
+        let mut store = crate::store::RuleStore::in_memory(crate::store::Preset::Balanced);
+        store.add_session_pair_block("iam", "i am");
+        let outcome = scorer.evaluate("iam", &EvalContext::default(), &cfg, &store);
+        assert!(
+            !matches!(outcome, EvalOutcome::Autocorrect { .. }),
+            "expected blocklist match on lowercased fix, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn f06_dialect_mapped_offensive_filtered() {
+        use crate::lexicon::FLAG_OFFENSIVE;
+        let mut wb = MapBuilder::memory();
+        wb.insert(
+            b"color",
+            WordMeta {
+                freq0: 180,
+                freq1: 0,
+                variant_mask: 0x01,
+                flags: 0,
+                word_id: 1,
+            }
+            .pack(),
+        )
+        .unwrap();
+        wb.insert(
+            b"colour",
+            WordMeta {
+                freq0: 0,
+                freq1: 180,
+                variant_mask: 0x02,
+                flags: FLAG_OFFENSIVE,
+                word_id: 2,
+            }
+            .pack(),
+        )
+        .unwrap();
+        let hdr = PackHeader {
+            lang: "en".to_string(),
+            pack_version: [0, 4, 2],
+            tier: PackTier::Data,
+            variants: vec!["en-US".to_string(), "en-GB".to_string()],
+            freq_slots: vec![0x01, 0x02],
+            default_variant_idx: 0,
+            feature_flags: 0,
+        };
+        let img = serialize_skdict_v3(&SkdictV3Payload {
+            header: &hdr,
+            words_fst: &wb.into_inner().unwrap(),
+            variant_rewrites: &[(1, vec![("color".to_string(), "colour".to_string())])],
+            ..Default::default()
+        });
+        let lex = PackLexicon::from_owned_bytes(img).unwrap();
+        let scorer = LatinScorer::new(lex);
+        let cfg = ScorerConfig {
+            dialect: crate::Dialect::EnGb,
+            ..ScorerConfig::default()
+        };
+        let exp = scorer.explain("colr", &EvalContext::default(), &cfg, &EmptyUserRules);
+        assert!(
+            exp.top_candidates.iter().all(|c| c.replacement != "colour"),
+            "offensive dialect-mapped candidate leaked: {:?}",
+            exp.top_candidates
+        );
     }
 }

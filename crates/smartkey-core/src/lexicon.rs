@@ -884,6 +884,9 @@ impl PackLexicon {
                         let len = r.read_u8()?;
                         let freq = r.read_u8()?;
                         let word = r.read_len_u32_str()?;
+                        if word.is_empty() {
+                            return Err(LexiconError::CorruptSection("SMASH_INDEX"));
+                        }
                         smash_entries.push(SmashEntry {
                             mask,
                             len,
@@ -1009,6 +1012,9 @@ impl PackLexicon {
                         crate::neural_ctx::NeuralContextModel::from_bytes(payload)
                             .map_err(|_| LexiconError::CorruptSection("NEURAL_MODEL"))?,
                     );
+                }
+                TAG_NEURAL_MODEL => {
+                    neural_model = None;
                 }
                 _ => {
                     // Forward compatibility: cleanly skip unknown TLV tags.
@@ -1575,6 +1581,19 @@ pub(crate) fn system_dict_dirs() -> Vec<std::path::PathBuf> {
 }
 
 pub fn resolve_dict_path(lang: &str) -> Option<std::path::PathBuf> {
+    if lang.is_empty()
+        || lang == "."
+        || lang == ".."
+        || lang.contains('/')
+        || lang.contains('\\')
+        || lang.contains('\0')
+    {
+        return None;
+    }
+    let mut comps = std::path::Path::new(lang).components();
+    if !matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None)) {
+        return None;
+    }
     if let Ok(dir) = std::env::var("SMARTKEY_DICT_DIR") {
         if !dir.trim().is_empty() {
             let p = std::path::PathBuf::from(dir).join(format!("{lang}.skdict"));
@@ -2559,5 +2578,54 @@ dictionary=main:en_us,locale=en_US
         let lex_bad_typo = PackLexicon::from_owned_bytes(bad_typos_img).unwrap();
         let dumped = lex_bad_typo.dump_typos();
         assert_eq!(dumped, vec![("badtypo".to_string(), String::new())]);
+    }
+
+    #[test]
+    fn f08_rejects_empty_smash_word_clears_neural_and_rejects_traversal() {
+        // 1. Empty TAG_SMASH_INDEX word rejected at load time.
+        let hdr = PackHeader {
+            lang: "en".to_string(),
+            pack_version: [0, 4, 2],
+            tier: PackTier::Data,
+            variants: vec!["en".to_string()],
+            freq_slots: vec![0x01],
+            default_variant_idx: 0,
+            feature_flags: 0,
+        };
+        let mut smash = Vec::new();
+        smash.extend_from_slice(&1u32.to_le_bytes());
+        smash.extend_from_slice(&0u32.to_le_bytes());
+        smash.push(0);
+        smash.push(0);
+        smash.extend_from_slice(&0u32.to_le_bytes());
+        let mut img = serialize_skdict_v3(&SkdictV3Payload {
+            header: &hdr,
+            ..Default::default()
+        });
+        img.extend_from_slice(&TAG_SMASH_INDEX.to_le_bytes());
+        img.extend_from_slice(&(smash.len() as u32).to_le_bytes());
+        img.extend_from_slice(&smash);
+        assert!(
+            matches!(
+                PackLexicon::from_owned_bytes(img),
+                Err(LexiconError::CorruptSection("SMASH_INDEX"))
+            ),
+            "expected CorruptSection(SMASH_INDEX)"
+        );
+
+        // 2. Empty TAG_NEURAL_MODEL clears neural_model to None.
+        let mut neural_img = serialize_skdict_v3(&SkdictV3Payload {
+            header: &hdr,
+            ..Default::default()
+        });
+        neural_img.extend_from_slice(&TAG_NEURAL_MODEL.to_le_bytes());
+        neural_img.extend_from_slice(&0u32.to_le_bytes());
+        let lex = PackLexicon::from_owned_bytes(neural_img).unwrap();
+        assert!(lex.neural_model().is_none());
+
+        // 3. resolve_dict_path rejects non-single normal filename components.
+        for bad in ["", ".", "..", "../en", "a/b", "a\\b", "en\0foo"] {
+            assert_eq!(resolve_dict_path(bad), None, "expected None for {bad:?}");
+        }
     }
 }
