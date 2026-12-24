@@ -60,7 +60,7 @@ add_custom_target(smartkey_ffi_android ALL
     COMMAND "${CMAKE_COMMAND}" -E env
         "ANDROID_NDK_HOME=${SMARTKEY_NDK_DIR}"
         "PATH=$ENV{HOME}/.cargo/bin:$ENV{PATH}"
-        "${CARGO_EXECUTABLE}" ndk --platform 23 -t "${ANDROID_ABI}" build --release --locked --no-default-features --manifest-path "${SMARTKEY_ROOT}/Cargo.toml" -p smartkey-ffi
+        "${CARGO_EXECUTABLE}" ndk --platform 23 -t "${ANDROID_ABI}" build --release --locked --no-default-features --features lang-latin,neural-ctx,lang-vi --manifest-path "${SMARTKEY_ROOT}/Cargo.toml" -p smartkey-ffi
     BYPRODUCTS "${SMARTKEY_FFI_LIB}"
     WORKING_DIRECTORY "${SMARTKEY_ROOT}"
     COMMENT "Building Rust static library libsmartkey_ffi.a for ${ANDROID_ABI}"

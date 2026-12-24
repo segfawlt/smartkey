@@ -108,14 +108,14 @@ BUILD_DIR="${SMARTKEY_BUILD_DIR:-${ADAPTER_DIR}/build-portable}"
 mkdir -p "${DIST_DIR}"
 
 echo "Building smartkey binary..."
-cargo build --release --locked --no-default-features --manifest-path "${ROOT}/Cargo.toml" -p smartkey-cli --bin smartkey
+cargo build --release --locked --no-default-features --features lang-latin,neural-ctx,lang-vi --manifest-path "${ROOT}/Cargo.toml" -p smartkey-cli --bin smartkey
 
 echo "Building fcitx5-smartkey addon..."
 cmake -S "${ADAPTER_DIR}" -B "${BUILD_DIR}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="${HOME}/.local" \
     -DCMAKE_INSTALL_LIBDIR=lib \
-    -DSMARTKEY_CARGO_FLAGS="--locked --no-default-features"
+    -DSMARTKEY_CARGO_FLAGS="--locked --no-default-features --features lang-latin,neural-ctx,lang-vi"
 cmake --build "${BUILD_DIR}" -j"$(nproc)"
 ctest --test-dir "${BUILD_DIR}" --output-on-failure
 

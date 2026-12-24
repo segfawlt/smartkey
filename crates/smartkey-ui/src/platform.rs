@@ -48,6 +48,18 @@ fn linux_config_root() -> Option<PathBuf> {
         .or_else(|| smartkey_core::resolve_home_dir().map(|h| h.join(".config")))
 }
 
+/// Resolves a system CLI tool by preferring `/usr/bin/<name>` then `/bin/<name>` before `PATH`.
+#[cfg(any(not(windows), test))]
+pub fn resolve_system_tool(name: &str) -> PathBuf {
+    for prefix in ["/usr/bin", "/bin"] {
+        let candidate = Path::new(prefix).join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(name)
+}
+
 /// Parses `IBUS_DAEMON_PID=<pid>` from an IBus session bus file (`~/.config/ibus/bus/*`).
 pub fn parse_ibus_daemon_pid(bus_file_contents: &str) -> Option<u32> {
     for raw_line in bus_file_contents.lines() {
@@ -94,7 +106,7 @@ pub fn detect_ibus_running() -> bool {
                 }
             }
         }
-        Command::new("pgrep")
+        Command::new(resolve_system_tool("pgrep"))
             .args(["-x", "ibus-daemon"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -193,7 +205,7 @@ pub fn notify_ibus_reload() -> bool {
         if !detect_ibus_running() {
             return false;
         }
-        if let Ok(status) = Command::new("busctl")
+        if let Ok(status) = Command::new(resolve_system_tool("busctl"))
             .args([
                 "--user",
                 "call",
@@ -225,7 +237,7 @@ pub fn notify_fcitx5_reload() -> bool {
     #[cfg(not(windows))]
     {
         let mut fcitx_ok = false;
-        if let Ok(status) = Command::new("fcitx5-remote")
+        if let Ok(status) = Command::new(resolve_system_tool("fcitx5-remote"))
             .arg("-r")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -236,7 +248,7 @@ pub fn notify_fcitx5_reload() -> bool {
             }
         }
         if !fcitx_ok {
-            if let Ok(status) = Command::new("busctl")
+            if let Ok(status) = Command::new(resolve_system_tool("busctl"))
                 .args([
                     "--user",
                     "call",
@@ -266,7 +278,7 @@ pub fn detect_fcitx5_running() -> bool {
     }
     #[cfg(not(windows))]
     {
-        Command::new("fcitx5-remote")
+        Command::new(resolve_system_tool("fcitx5-remote"))
             .arg("--check")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -651,5 +663,18 @@ mod tests {
         let (ok, warnings) =
             inspect_linux_im_env(true, true, true, false, Some("@im=fcitx"), None, None);
         assert!(ok, "Fcitx5 Wayland with @im=fcitx should be clean: {warnings:?}");
+    }
+
+    #[test]
+    fn resolve_system_tool_prefers_system_dirs_or_falls_back() {
+        let missing = "smartkey-nonexistent-tool-xyz-999";
+        assert_eq!(resolve_system_tool(missing), PathBuf::from(missing));
+
+        let sh = resolve_system_tool("sh");
+        assert!(
+            sh == Path::new("/usr/bin/sh") || sh == Path::new("/bin/sh") || sh == Path::new("sh"),
+            "unexpected resolved path for sh: {}",
+            sh.display()
+        );
     }
 }

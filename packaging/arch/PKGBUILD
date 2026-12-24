@@ -23,12 +23,12 @@ build() {
     export PATH="$HOME/.cargo/bin:$PATH"
     export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-stable}
     export CARGO_TARGET_DIR="$PWD/target"
-    cargo build --frozen --release --no-default-features -p smartkey-cli --bin smartkey
+    cargo build --frozen --release --no-default-features --features lang-latin,neural-ctx,lang-vi -p smartkey-cli --bin smartkey
     cmake -B build -S adapters/fcitx5-smartkey \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX=/usr \
         -DFCITX_INSTALL_USE_FCITX_SYS_PATHS=ON \
-        -DSMARTKEY_CARGO_FLAGS="--frozen --no-default-features"
+        -DSMARTKEY_CARGO_FLAGS="--frozen --no-default-features --features lang-latin,neural-ctx,lang-vi"
     cmake --build build -j"$(nproc)"
 }
 

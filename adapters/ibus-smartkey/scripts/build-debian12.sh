@@ -37,7 +37,7 @@ echo "Building and testing ibus-smartkey inside ${IMAGE} via ${RUNTIME} (glibc <
         cmake -S /work/adapters/ibus-smartkey -B "${BUILD_DIR}" \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/usr \
-            -DSMARTKEY_CARGO_FLAGS="--locked"
+            -DSMARTKEY_CARGO_FLAGS="--locked --no-default-features --features lang-latin,neural-ctx"
         cmake --build "${BUILD_DIR}" -j"$(nproc)"
         dbus-run-session -- ctest --test-dir "${BUILD_DIR}" --output-on-failure
 

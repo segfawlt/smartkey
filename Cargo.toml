@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/smartkey-core",
     "crates/smartkey-packgen",
+    "crates/smartkey-adapter-kit",
     "crates/smartkey-ui",
     "crates/smartkey-cli",
     "crates/smartkey-ffi",

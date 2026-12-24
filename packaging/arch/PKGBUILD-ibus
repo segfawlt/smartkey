@@ -28,7 +28,7 @@ build() {
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX=/usr \
         -DIBUS_LIBEXEC_DIR=/usr/lib/ibus \
-        -DSMARTKEY_CARGO_FLAGS="--frozen --no-default-features"
+        -DSMARTKEY_CARGO_FLAGS="--frozen --no-default-features --features lang-latin,neural-ctx"
     cmake --build build-ibus -j"$(nproc)"
 }
 

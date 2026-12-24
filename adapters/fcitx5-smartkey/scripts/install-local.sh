@@ -13,7 +13,7 @@ DICT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/smartkey/dicts"
 mkdir -p "${BIN_DIR}" "${DICT_DIR}"
 
 echo "Building smartkey CLI..."
-cargo build --release --locked --no-default-features --manifest-path "${ROOT_DIR}/Cargo.toml" -p smartkey-cli --bin smartkey
+cargo build --release --locked --no-default-features --features lang-latin,neural-ctx,lang-vi --manifest-path "${ROOT_DIR}/Cargo.toml" -p smartkey-cli --bin smartkey
 CARGO_TARGET_DIR_RESOLVED="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
 install -m 755 "${CARGO_TARGET_DIR_RESOLVED}/release/smartkey" "${BIN_DIR}/smartkey"
 ln -sf smartkey "${BIN_DIR}/smartkeyctl"
@@ -36,7 +36,7 @@ cmake -S "${ADAPTER_DIR}" -B "${BUILD_DIR}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="${HOME}/.local" \
     -DCMAKE_INSTALL_LIBDIR=lib \
-    -DSMARTKEY_CARGO_FLAGS="--locked --no-default-features"
+    -DSMARTKEY_CARGO_FLAGS="--locked --no-default-features --features lang-latin,neural-ctx,lang-vi"
 
 cmake --build "${BUILD_DIR}" -j"$(nproc)"
 cmake --install "${BUILD_DIR}"
