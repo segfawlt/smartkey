@@ -1,14 +1,15 @@
 # SmartKey
 
-On-device, privacy-first autocorrect for physical PC keyboards — no cloud, no telemetry, no machine learning.
-
-SmartKey fixes everyday typing slips (transpositions, doubled letters, pinky misses, Shift timing, clipped spaces) as you type, steps out of terminals, code editors, and password fields automatically, and learns from a single BackSpace in a plain-text config file you own.
-
 > [!WARNING]
-> **Alpha software.** Expect rough edges across desktop environments, distros, and edge-case apps:
+> **The project is under a huge re-design**.
+>
+> This is **Alpha software.** Expect rough edges across desktop environments, distros, and edge-case apps:
 > - Unexpected interactions in some applications.
 > - Password fields are not shielded on legacy X11 XIM apps (Wayland and native GTK/Qt apps are fine).
 > - Breaking changes to the `rules.toml` format.
+On-device, privacy-first autocorrect for physical PC keyboards — no cloud, no telemetry, no machine learning.
+
+SmartKey fixes everyday typing slips (transpositions, doubled letters, pinky misses, Shift timing, clipped spaces) as you type, steps out of terminals, code editors, and password fields automatically, and learns from a single BackSpace in a plain-text config file you own.
 
 ## Supported platforms
 
