@@ -10,3 +10,6 @@ description = "Shared field classification, path hardening, flight recorder, and
 smartkey-core = { path = "../smartkey-core", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

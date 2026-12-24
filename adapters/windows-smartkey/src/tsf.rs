@@ -251,6 +251,18 @@ fn init_engine_for_process(immersive: bool) -> (*mut SmartKeyEngineHandle, bool,
     (eng, true, None)
 }
 
+pub(crate) fn decode_utf16_window_clean(units: &[u16]) -> String {
+    let mut start = 0;
+    let mut end = units.len();
+    if start < end && (0xDC00..=0xDFFF).contains(&units[start]) {
+        start += 1;
+    }
+    if end > start && (0xD800..=0xDBFF).contains(&units[end - 1]) {
+        end -= 1;
+    }
+    String::from_utf16_lossy(&units[start..end])
+}
+
 fn read_utf16_before_caret(ec: u32, range: &ITfRange, max_units: usize) -> Option<Vec<u16>> {
     let clone = unsafe { range.Clone().ok()? };
     unsafe { clone.Collapse(ec, TF_ANCHOR_END).ok()? };
@@ -844,8 +856,8 @@ impl ITfTextEditSink_Impl for SmartKeyTextService_Impl {
             };
             let pre_u16 = read_utf16_before_caret(ecreadonly, &range, 64).unwrap_or_default();
             let post_u16 = read_utf16_after_caret(ecreadonly, &range, 64).unwrap_or_default();
-            let pre_str = String::from_utf16_lossy(&pre_u16);
-            let post_str = String::from_utf16_lossy(&post_u16);
+            let pre_str = decode_utf16_window_clean(&pre_u16);
+            let post_str = decode_utf16_window_clean(&post_u16);
             let cursor_chars = pre_str.chars().count() as u32;
             let combined = format!("{pre_str}{post_str}");
             let Ok(c_surr) = CString::new(combined.as_bytes()) else {
@@ -1260,5 +1272,16 @@ mod tests {
         });
 
         unsafe { tip.Deactivate() }.unwrap();
+    }
+
+    #[test]
+    fn decode_utf16_window_clean_skips_orphaned_surrogates() {
+        let emoji: Vec<u16> = "a😀b".encode_utf16().collect();
+        assert_eq!(decode_utf16_window_clean(&emoji), "a😀b");
+        assert_eq!(decode_utf16_window_clean(&[0xDE00, b'h' as u16, b'i' as u16]), "hi");
+        assert_eq!(decode_utf16_window_clean(&[b'h' as u16, b'i' as u16, 0xD83D]), "hi");
+        assert_eq!(decode_utf16_window_clean(&[0xDE00, b'x' as u16, 0xD83D]), "x");
+        assert_eq!(decode_utf16_window_clean(&[0xDE00]), "");
+        assert_eq!(decode_utf16_window_clean(&[0xD83D]), "");
     }
 }

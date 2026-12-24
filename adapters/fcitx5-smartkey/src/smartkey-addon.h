@@ -1216,22 +1216,29 @@ private:
         closeIfOpen();
         const auto activePath = pathForDay(utcDay, false);
         const auto rotatedPath = pathForDay(utcDay, true);
+        const uid_t selfUid = ::geteuid();
         struct stat activeSt{};
         if (::lstat(activePath.c_str(), &activeSt) != 0 ||
-            S_ISLNK(activeSt.st_mode) || !S_ISREG(activeSt.st_mode)) {
+            S_ISLNK(activeSt.st_mode) || !S_ISREG(activeSt.st_mode) ||
+            activeSt.st_uid != selfUid) {
+            rotationFailed_ = true;
             return;
         }
         struct stat rotSt{};
         if (::lstat(rotatedPath.c_str(), &rotSt) == 0) {
-            if (S_ISLNK(rotSt.st_mode) || !S_ISREG(rotSt.st_mode)) {
+            if (S_ISLNK(rotSt.st_mode) || !S_ISREG(rotSt.st_mode) ||
+                rotSt.st_uid != selfUid) {
+                rotationFailed_ = true;
                 return;
             }
         } else if (errno != ENOENT) {
+            rotationFailed_ = true;
             return;
         }
         std::error_code ec;
         std::filesystem::rename(activePath, rotatedPath, ec);
         if (ec) {
+            rotationFailed_ = true;
             return;
         }
         int openFlags = O_CREAT | O_WRONLY | O_TRUNC | O_APPEND | O_CLOEXEC;
@@ -1239,20 +1246,24 @@ private:
         openFlags |= O_NOFOLLOW;
 #endif
         fd_ = ::open(activePath.c_str(), openFlags, 0600);
-        if (fd_ >= 0) {
-            struct stat st{};
-            if (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode)) {
-                closeIfOpen();
-                return;
-            }
-            (void)::fchmod(fd_, 0600);
-            openUtcDay_ = utcDay;
-            bytesWritten_ = 0;
+        if (fd_ < 0) {
+            rotationFailed_ = true;
+            return;
         }
+        struct stat st{};
+        if (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode) ||
+            st.st_uid != selfUid) {
+            closeIfOpen();
+            rotationFailed_ = true;
+            return;
+        }
+        (void)::fchmod(fd_, 0600);
+        openUtcDay_ = utcDay;
+        bytesWritten_ = 0;
     }
 
     void ensureOpen(uint64_t epochMs) {
-        if (logDir_.empty()) {
+        if (logDir_.empty() || rotationFailed_) {
             return;
         }
         const int64_t utcDay = static_cast<int64_t>(epochMs / 86400000ULL);
@@ -1262,7 +1273,7 @@ private:
         if (fd_ >= 0 && bytesWritten_ >= maxFileBytes_) {
             rotateActiveFile(utcDay);
         }
-        if (fd_ >= 0) {
+        if (fd_ >= 0 || rotationFailed_) {
             return;
         }
 
@@ -1279,7 +1290,8 @@ private:
             return;
         }
         struct stat st{};
-        if (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode) ||
+            st.st_uid != ::geteuid()) {
             closeIfOpen();
             return;
         }
@@ -1294,6 +1306,8 @@ private:
             rotateActiveFile(utcDay);
         }
     }
+
+    bool rotationFailed_ = false;
 
     std::filesystem::path logDir_;
     int fd_ = -1;

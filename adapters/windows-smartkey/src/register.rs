@@ -45,7 +45,9 @@ pub fn increment_dll_ref() {
 }
 
 pub fn decrement_dll_ref() {
-    DLL_REF_COUNT.fetch_sub(1, Ordering::SeqCst);
+    let _ = DLL_REF_COUNT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+        Some(v.saturating_sub(1))
+    });
 }
 
 fn to_wide_nul(s: &str) -> Vec<u16> {
@@ -549,5 +551,18 @@ mod tests {
                 .CreateInstance(None)
                 .expect("CreateInstance should succeed")
         };
+    }
+
+    #[test]
+    fn decrement_dll_ref_saturates_at_zero() {
+        DLL_REF_COUNT.store(0, Ordering::SeqCst);
+        decrement_dll_ref();
+        assert_eq!(DLL_REF_COUNT.load(Ordering::SeqCst), 0);
+        increment_dll_ref();
+        assert_eq!(DLL_REF_COUNT.load(Ordering::SeqCst), 1);
+        decrement_dll_ref();
+        assert_eq!(DLL_REF_COUNT.load(Ordering::SeqCst), 0);
+        decrement_dll_ref();
+        assert_eq!(DLL_REF_COUNT.load(Ordering::SeqCst), 0);
     }
 }

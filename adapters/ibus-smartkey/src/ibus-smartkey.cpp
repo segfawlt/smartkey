@@ -344,10 +344,9 @@ void recomputeEffectiveProfile(SmartKeyIBusEngine *self) {
         reason = "untrusted-surrounding-text";
     } else if (rt.engine != nullptr) {
         const char *appPtr = st->appName.empty() ? nullptr : st->appName.c_str();
-        profile = smartkey_engine_classify_field_and_app(
-            rt.engine, fieldHints, appPtr, nullptr);
         const char *clsReason = nullptr;
-        (void)smartkey_engine_classify_app(rt.engine, appPtr, &clsReason);
+        profile = smartkey_engine_classify_field_and_app_with_reason(
+            rt.engine, fieldHints, appPtr, nullptr, &clsReason);
         if (clsReason != nullptr) {
             reason = clsReason;
         }
@@ -420,7 +419,22 @@ void performToggleAutocorrect(SmartKeyIBusEngine *self) {
 // IBusEngine virtual method overrides
 // ---------------------------------------------------------------------------
 
+struct EngineRefGuard {
+    gpointer obj;
+
+    explicit EngineRefGuard(IBusEngine *engine)
+        : obj(engine != nullptr ? g_object_ref(engine) : nullptr) {}
+    ~EngineRefGuard() {
+        if (obj != nullptr) {
+            g_object_unref(obj);
+        }
+    }
+    EngineRefGuard(const EngineRefGuard &) = delete;
+    EngineRefGuard &operator=(const EngineRefGuard &) = delete;
+};
+
 void smartkey_ibus_engine_enable(IBusEngine *engine) {
+    EngineRefGuard guard(engine);
     auto *parentClass =
         IBUS_ENGINE_CLASS(smartkey_ibus_engine_parent_class);
     if (parentClass->enable != nullptr) {
@@ -433,6 +447,7 @@ void smartkey_ibus_engine_enable(IBusEngine *engine) {
 }
 
 void smartkey_ibus_engine_disable(IBusEngine *engine) {
+    EngineRefGuard guard(engine);
     auto *self = SMARTKEY_IBUS_ENGINE(engine);
     auto &rt = SmartKeyIBusRuntime::instance();
     if (self->cpp != nullptr) {
@@ -454,6 +469,7 @@ void smartkey_ibus_engine_disable(IBusEngine *engine) {
 }
 
 void handleFocusIn(IBusEngine *engine, const gchar *client) {
+    EngineRefGuard guard(engine);
     auto *self = SMARTKEY_IBUS_ENGINE(engine);
     if (self->cpp == nullptr) {
         return;
@@ -477,6 +493,7 @@ void handleFocusIn(IBusEngine *engine, const gchar *client) {
 }
 
 void handleFocusOut(IBusEngine *engine) {
+    EngineRefGuard guard(engine);
     auto *self = SMARTKEY_IBUS_ENGINE(engine);
     auto &rt = SmartKeyIBusRuntime::instance();
     if (self->cpp != nullptr) {
@@ -499,6 +516,7 @@ void handleFocusOut(IBusEngine *engine) {
 }
 
 void smartkey_ibus_engine_focus_in(IBusEngine *engine) {
+    EngineRefGuard guard(engine);
     auto *parentClass =
         IBUS_ENGINE_CLASS(smartkey_ibus_engine_parent_class);
     if (parentClass->focus_in != nullptr) {
@@ -510,6 +528,7 @@ void smartkey_ibus_engine_focus_in(IBusEngine *engine) {
 void smartkey_ibus_engine_focus_in_id(IBusEngine *engine,
                                       const gchar *object_path,
                                       const gchar *client) {
+    EngineRefGuard guard(engine);
     auto *parentClass =
         IBUS_ENGINE_CLASS(smartkey_ibus_engine_parent_class);
     if (parentClass->focus_in_id != nullptr) {
@@ -519,6 +538,7 @@ void smartkey_ibus_engine_focus_in_id(IBusEngine *engine,
 }
 
 void smartkey_ibus_engine_focus_out(IBusEngine *engine) {
+    EngineRefGuard guard(engine);
     handleFocusOut(engine);
     auto *parentClass =
         IBUS_ENGINE_CLASS(smartkey_ibus_engine_parent_class);
@@ -529,6 +549,7 @@ void smartkey_ibus_engine_focus_out(IBusEngine *engine) {
 
 void smartkey_ibus_engine_focus_out_id(IBusEngine *engine,
                                        const gchar *object_path) {
+    EngineRefGuard guard(engine);
     handleFocusOut(engine);
     auto *parentClass =
         IBUS_ENGINE_CLASS(smartkey_ibus_engine_parent_class);
@@ -538,6 +559,7 @@ void smartkey_ibus_engine_focus_out_id(IBusEngine *engine,
 }
 
 void smartkey_ibus_engine_reset(IBusEngine *engine) {
+    EngineRefGuard guard(engine);
     auto *self = SMARTKEY_IBUS_ENGINE(engine);
     auto &rt = SmartKeyIBusRuntime::instance();
     if (self->cpp != nullptr) {
@@ -561,6 +583,7 @@ void smartkey_ibus_engine_reset(IBusEngine *engine) {
 }
 
 void smartkey_ibus_engine_set_capabilities(IBusEngine *engine, guint caps) {
+    EngineRefGuard guard(engine);
     auto *parentClass =
         IBUS_ENGINE_CLASS(smartkey_ibus_engine_parent_class);
     if (parentClass->set_capabilities != nullptr) {
@@ -575,6 +598,7 @@ void smartkey_ibus_engine_set_capabilities(IBusEngine *engine, guint caps) {
 
 void smartkey_ibus_engine_set_content_type(IBusEngine *engine, guint purpose,
                                            guint hints) {
+    EngineRefGuard guard(engine);
     auto *parentClass =
         IBUS_ENGINE_CLASS(smartkey_ibus_engine_parent_class);
     if (parentClass->set_content_type != nullptr) {
@@ -591,6 +615,7 @@ void smartkey_ibus_engine_set_content_type(IBusEngine *engine, guint purpose,
 void smartkey_ibus_engine_set_surrounding_text(IBusEngine *engine,
                                                IBusText *text, guint cursor_pos,
                                                guint anchor_pos) {
+    EngineRefGuard guard(engine);
     auto *parentClass =
         IBUS_ENGINE_CLASS(smartkey_ibus_engine_parent_class);
     if (parentClass->set_surrounding_text != nullptr) {

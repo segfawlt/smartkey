@@ -453,6 +453,19 @@ uint8_t smartkey_engine_classify_field_and_app(
     const char* window_title_utf8
 );
 
+/*
+ * Single-call classification returning both `SMARTKEY_PROFILE_*` and a static
+ * NUL-terminated reason string via `out_reason_utf8` (when non-NULL).
+ * Checks `engine == NULL` first (writes `"invalid_engine"` and returns `SMARTKEY_PROFILE_BYPASS`).
+ */
+uint8_t smartkey_engine_classify_field_and_app_with_reason(
+    const SmartKeyEngineHandle* engine,
+    uint32_t field_hints,
+    const char* app_id_utf8,
+    const char* window_title_utf8,
+    const char** out_reason_utf8
+);
+
 /* Hardened XDG directory kinds for `smartkey_resolve_xdg_dir` */
 #define SMARTKEY_XDG_CONFIG 0
 #define SMARTKEY_XDG_STATE  1

@@ -594,7 +594,7 @@ void SmartKeyAndroidEngine::commitPendingPreedit(InputContext *ic, SmartKeyAndro
     if (state->session() != nullptr && engine_ != nullptr) {
         SmartKeyAction unused{};
         smartkey_session_process_key(
-            state->session(), engine_, SMARTKEY_KEY_FOCUS_LOST, 0, currentEpochMs(), &unused);
+            state->session(), engine_, SMARTKEY_KEY_FOCUS_LOST, 0, monotonicNowMs(), &unused);
     }
     ic->inputPanel().reset();
     ic->updatePreedit();

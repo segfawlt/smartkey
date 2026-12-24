@@ -13,54 +13,7 @@ const MAX_ROTATIONS_PER_DAY: u32 = 1;
 
 #[cfg(unix)]
 const fn unix_o_nofollow() -> i32 {
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    {
-        0o100000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        ))
-    ))]
-    {
-        0o400000
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0100
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    {
-        0
-    }
+    libc::O_NOFOLLOW
 }
 
 /// Structured payload for a single flight-recorder JSONL event.
@@ -185,6 +138,7 @@ impl FlightRecorder {
         };
         self.last_mono_ms = mono_ms;
 
+        let is_bypass = event.im.eq_ignore_ascii_case("bypass");
         let mut obj = serde_json::Map::new();
         obj.insert("v".to_string(), serde_json::Value::from(1u8));
         obj.insert("ts_ms".to_string(), serde_json::Value::from(ts_ms));
@@ -197,20 +151,28 @@ impl FlightRecorder {
         obj.insert("ev".to_string(), serde_json::Value::from(event.ev));
         obj.insert("out".to_string(), serde_json::Value::from(event.out));
         if let Some(c) = event.code {
-            obj.insert("code".to_string(), serde_json::Value::from(c));
+            if !is_bypass {
+                obj.insert("code".to_string(), serde_json::Value::from(c));
+            }
         }
-        if let Some(c) = event.ch.filter(|s| !s.is_empty()) {
-            obj.insert("ch".to_string(), serde_json::Value::from(c));
+        if !is_bypass {
+            if let Some(c) = event.ch.filter(|s| !s.is_empty()) {
+                obj.insert("ch".to_string(), serde_json::Value::from(c));
+            }
         }
         if let Some(d) = event.del {
             obj.insert("del".to_string(), serde_json::Value::from(d));
         }
-        if let Some(t) = event.txt.filter(|s| !s.is_empty()) {
-            obj.insert("txt".to_string(), serde_json::Value::from(t));
-        }
-        obj.insert("s0".to_string(), serde_json::Value::from(event.s0));
-        if let Some(next_s) = event.s1.filter(|s| !s.is_empty() && *s != event.s0) {
-            obj.insert("s1".to_string(), serde_json::Value::from(next_s));
+        if !is_bypass {
+            if let Some(t) = event.txt.filter(|s| !s.is_empty()) {
+                obj.insert("txt".to_string(), serde_json::Value::from(t));
+            }
+            obj.insert("s0".to_string(), serde_json::Value::from(event.s0));
+            if let Some(next_s) = event.s1.filter(|s| !s.is_empty() && *s != event.s0) {
+                obj.insert("s1".to_string(), serde_json::Value::from(next_s));
+            }
+        } else {
+            obj.insert("s0".to_string(), serde_json::Value::from("[REDACTED]"));
         }
 
         if let Ok(line) = serde_json::to_string(&serde_json::Value::Object(obj)) {
@@ -248,7 +210,7 @@ impl FlightRecorder {
         self.file = None;
         if self.rotated_today < MAX_ROTATIONS_PER_DAY {
             reject_if_symlink(&rot_path)?;
-            let _ = fs::rename(&path, &rot_path);
+            fs::rename(&path, &rot_path)?;
             self.rotated_today += 1;
             let file = open_private_append(&path)?;
             self.bytes_written = 0;
@@ -293,7 +255,7 @@ fn open_private_append(path: &Path) -> io::Result<File> {
         opts.mode(0o600).custom_flags(unix_o_nofollow());
     }
     let file = opts.open(path)?;
-    tighten_file_mode(&file)?;
+    verify_owner_and_tighten_file_mode(&file)?;
     Ok(file)
 }
 
@@ -307,15 +269,26 @@ fn open_private_truncate(path: &Path) -> io::Result<File> {
         opts.mode(0o600).custom_flags(unix_o_nofollow());
     }
     let file = opts.open(path)?;
-    tighten_file_mode(&file)?;
+    verify_owner_and_tighten_file_mode(&file)?;
     Ok(file)
 }
 
-fn tighten_file_mode(file: &File) -> io::Result<()> {
+fn verify_owner_and_tighten_file_mode(file: &File) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let meta = file.metadata()?;
+        let expected_uid = unsafe { libc::geteuid() };
+        if meta.uid() != expected_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "log file is owned by uid {}, expected {}",
+                    meta.uid(),
+                    expected_uid
+                ),
+            ));
+        }
         let mode = meta.permissions().mode();
         if (mode & 0o077) != 0 || (mode & 0o600) != 0o600 {
             let mut perms = meta.permissions();

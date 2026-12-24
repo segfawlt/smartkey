@@ -5,15 +5,16 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::ptr;
 use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use smartkey_adapter_kit::{
     classify_field_and_app, ensure_private_dir, step_turn, AdapterTurn, FieldHintFlags,
     FlightRecorder, HostCapabilities, SmartKeyPaths,
 };
 use smartkey_core::{
-    Aggressiveness, AppProfile, Dialect, EventLogLevel, FlushPolicy, KeyInput, LangId, LatinScorer,
-    LearnEvent, LearningMode, PackLexicon, PassiveLearningScope, Preset, RuleStore, SessionAction,
-    SmartKeyEngine, SmartKeySession, UndoMode, UserRuleView, SETTINGS_SCHEMA,
+    Aggressiveness, AppProfile, Dialect, EventLogLevel, FlushPolicy, KeyInput, LangId, LearnEvent,
+    LearningMode, LexiconRegistry, PackLexicon, PassiveLearningScope, Preset, RuleStore,
+    SessionAction, SmartKeyEngine, SmartKeySession, UndoMode, UserRuleView, SETTINGS_SCHEMA,
 };
 #[cfg(feature = "lang-vi")]
 use smartkey_core::{LotusOptions, W2uMode};
@@ -157,7 +158,7 @@ impl Default for SmartKeySessionSnapshot {
 /// Not `Send` or `Sync` (enforced via `_not_send_sync`); poisoned if an internal panic is caught.
 pub struct SmartKeyEngineHandle {
     inner: SmartKeyEngine,
-    poisoned: bool,
+    poisoned: AtomicBool,
     _not_send_sync: std::marker::PhantomData<*mut ()>,
 }
 
@@ -168,7 +169,7 @@ pub struct SmartKeySessionHandle {
     scratch_insert: Vec<u8>,
     /// NUL-terminated candidate strings keeping `smartkey_session_suggest_candidates` pointers valid.
     scratch_candidates: Vec<CString>,
-    poisoned: bool,
+    poisoned: AtomicBool,
     _not_send_sync: std::marker::PhantomData<*mut ()>,
 }
 
@@ -225,10 +226,16 @@ unsafe fn with_engine_ref<R>(
     default: R,
     f: impl FnOnce(&SmartKeyEngine) -> R,
 ) -> R {
-    if engine.is_null() || (*engine).poisoned {
+    if engine.is_null() || (*engine).poisoned.load(Ordering::Acquire) {
         return default;
     }
-    catch_unwind(AssertUnwindSafe(|| f(&(*engine).inner))).unwrap_or(default)
+    match catch_unwind(AssertUnwindSafe(|| f(&(*engine).inner))) {
+        Ok(v) => v,
+        Err(_) => {
+            (*engine).poisoned.store(true, Ordering::Release);
+            default
+        }
+    }
 }
 
 unsafe fn with_engine_mut<R>(
@@ -236,13 +243,13 @@ unsafe fn with_engine_mut<R>(
     default: R,
     f: impl FnOnce(&mut SmartKeyEngine) -> R,
 ) -> R {
-    if engine.is_null() || (*engine).poisoned {
+    if engine.is_null() || (*engine).poisoned.load(Ordering::Acquire) {
         return default;
     }
     match catch_unwind(AssertUnwindSafe(|| f(&mut (*engine).inner))) {
         Ok(v) => v,
         Err(_) => {
-            (*engine).poisoned = true;
+            (*engine).poisoned.store(true, Ordering::Release);
             default
         }
     }
@@ -253,10 +260,16 @@ unsafe fn with_session_ref<R>(
     default: R,
     f: impl FnOnce(&SmartKeySession) -> R,
 ) -> R {
-    if session.is_null() || (*session).poisoned {
+    if session.is_null() || (*session).poisoned.load(Ordering::Acquire) {
         return default;
     }
-    catch_unwind(AssertUnwindSafe(|| f(&(*session).inner))).unwrap_or(default)
+    match catch_unwind(AssertUnwindSafe(|| f(&(*session).inner))) {
+        Ok(v) => v,
+        Err(_) => {
+            (*session).poisoned.store(true, Ordering::Release);
+            default
+        }
+    }
 }
 
 unsafe fn with_session_mut<R>(
@@ -264,13 +277,13 @@ unsafe fn with_session_mut<R>(
     default: R,
     f: impl FnOnce(&mut SmartKeySession) -> R,
 ) -> R {
-    if session.is_null() || (*session).poisoned {
+    if session.is_null() || (*session).poisoned.load(Ordering::Acquire) {
         return default;
     }
     match catch_unwind(AssertUnwindSafe(|| f(&mut (*session).inner))) {
         Ok(v) => v,
         Err(_) => {
-            (*session).poisoned = true;
+            (*session).poisoned.store(true, Ordering::Release);
             default
         }
     }
@@ -282,14 +295,18 @@ unsafe fn with_session_and_engine_mut<R>(
     default: R,
     f: impl FnOnce(&mut SmartKeySessionHandle, &mut SmartKeyEngine) -> R,
 ) -> R {
-    if session.is_null() || engine.is_null() || (*session).poisoned || (*engine).poisoned {
+    if session.is_null()
+        || engine.is_null()
+        || (*session).poisoned.load(Ordering::Acquire)
+        || (*engine).poisoned.load(Ordering::Acquire)
+    {
         return default;
     }
     match catch_unwind(AssertUnwindSafe(|| f(&mut *session, &mut (*engine).inner))) {
         Ok(v) => v,
         Err(_) => {
-            (*session).poisoned = true;
-            (*engine).poisoned = true;
+            (*session).poisoned.store(true, Ordering::Release);
+            (*engine).poisoned.store(true, Ordering::Release);
             default
         }
     }
@@ -301,13 +318,17 @@ unsafe fn with_session_handle_and_engine_ref<R>(
     default: R,
     f: impl FnOnce(&mut SmartKeySessionHandle, &SmartKeyEngine) -> R,
 ) -> R {
-    if session.is_null() || engine.is_null() || (*session).poisoned || (*engine).poisoned {
+    if session.is_null()
+        || engine.is_null()
+        || (*session).poisoned.load(Ordering::Acquire)
+        || (*engine).poisoned.load(Ordering::Acquire)
+    {
         return default;
     }
     match catch_unwind(AssertUnwindSafe(|| f(&mut *session, &(*engine).inner))) {
         Ok(v) => v,
         Err(_) => {
-            (*session).poisoned = true;
+            (*session).poisoned.store(true, Ordering::Release);
             default
         }
     }
@@ -372,7 +393,7 @@ pub unsafe extern "C" fn smartkey_engine_new(
 
         Box::into_raw(Box::new(SmartKeyEngineHandle {
             inner: SmartKeyEngine::new_auto(store),
-            poisoned: false,
+            poisoned: AtomicBool::new(false),
             _not_send_sync: std::marker::PhantomData,
         }))
     })
@@ -392,7 +413,7 @@ pub unsafe extern "C" fn smartkey_engine_new_readonly(
 
         Box::into_raw(Box::new(SmartKeyEngineHandle {
             inner: SmartKeyEngine::new_auto(store),
-            poisoned: false,
+            poisoned: AtomicBool::new(false),
             _not_send_sync: std::marker::PhantomData,
         }))
     })
@@ -744,7 +765,8 @@ pub unsafe extern "C" fn smartkey_engine_new_with_lexicon_bytes(
         let Ok(store) = build_store(rules_path_utf8, state_path_utf8, preset) else {
             return ptr::null_mut();
         };
-        let scorer = if !skdict_bytes.is_null() && skdict_len > 0 {
+        let mut registry = LexiconRegistry::new();
+        if !skdict_bytes.is_null() && skdict_len > 0 {
             if skdict_len > isize::MAX as usize {
                 return ptr::null_mut();
             }
@@ -752,13 +774,11 @@ pub unsafe extern "C" fn smartkey_engine_new_with_lexicon_bytes(
             let Ok(lex) = PackLexicon::from_owned_bytes(bytes) else {
                 return ptr::null_mut();
             };
-            Some(LatinScorer::new(lex))
-        } else {
-            None
-        };
+            registry.insert_pack("en", lex);
+        }
         Box::into_raw(Box::new(SmartKeyEngineHandle {
-            inner: SmartKeyEngine::new(scorer, store),
-            poisoned: false,
+            inner: SmartKeyEngine::from_registry(registry, store),
+            poisoned: AtomicBool::new(false),
             _not_send_sync: std::marker::PhantomData,
         }))
     })
@@ -781,7 +801,7 @@ pub extern "C" fn smartkey_session_new() -> *mut SmartKeySessionHandle {
             inner: SmartKeySession::new(),
             scratch_insert: vec![0],
             scratch_candidates: Vec::new(),
-            poisoned: false,
+            poisoned: AtomicBool::new(false),
             _not_send_sync: std::marker::PhantomData,
         }))
     })
@@ -1317,7 +1337,7 @@ pub unsafe extern "C" fn smartkey_engine_new_with_dict_dirs(
         let bundled_fallback = cfg!(any(feature = "bundled-en", feature = "bundled-vi"));
         Box::into_raw(Box::new(SmartKeyEngineHandle {
             inner: SmartKeyEngine::new_with_dict_dirs(dirs, store, bundled_fallback),
-            poisoned: false,
+            poisoned: AtomicBool::new(false),
             _not_send_sync: std::marker::PhantomData,
         }))
     })
@@ -1532,7 +1552,11 @@ pub unsafe extern "C" fn smartkey_session_get_composing_preedit(
         if !out_buf.is_null() && out_cap > 0 {
             *out_buf = 0;
         }
-        if session.is_null() || engine.is_null() || (*session).poisoned || (*engine).poisoned {
+        if session.is_null()
+            || engine.is_null()
+            || (*session).poisoned.load(Ordering::Acquire)
+            || (*engine).poisoned.load(Ordering::Acquire)
+        {
             return 0;
         }
         let text = (*session).inner.composing_preedit(&(*engine).inner);
@@ -1552,7 +1576,11 @@ pub unsafe extern "C" fn smartkey_session_get_composing_flush(
         if !out_buf.is_null() && out_cap > 0 {
             *out_buf = 0;
         }
-        if session.is_null() || engine.is_null() || (*session).poisoned || (*engine).poisoned {
+        if session.is_null()
+            || engine.is_null()
+            || (*session).poisoned.load(Ordering::Acquire)
+            || (*engine).poisoned.load(Ordering::Acquire)
+        {
             return 0;
         }
         let text = (*session).inner.composing_flush_text(&(*engine).inner);
@@ -1661,7 +1689,7 @@ pub unsafe extern "C" fn smartkey_session_free_with_engine(
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let boxed = Box::from_raw(session);
-        if !engine.is_null() && !(*engine).poisoned {
+        if !engine.is_null() && !(*engine).poisoned.load(Ordering::Acquire) {
             (*engine).inner.store_mut().release_session(boxed.inner.session_id());
         }
         drop(boxed);
@@ -1714,26 +1742,76 @@ pub unsafe extern "C" fn smartkey_engine_set_setting_kv(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn smartkey_engine_classify_field_and_app_with_reason(
+    engine: *const SmartKeyEngineHandle,
+    field_hints: u32,
+    app_id_utf8: *const c_char,
+    window_title_utf8: *const c_char,
+    out_reason_utf8: *mut *const c_char,
+) -> u8 {
+    let write_reason = |r: &'static CStr| {
+        if !out_reason_utf8.is_null() {
+            *out_reason_utf8 = r.as_ptr();
+        }
+    };
+    if engine.is_null() {
+        write_reason(c"invalid_engine");
+        return SMARTKEY_PROFILE_BYPASS;
+    }
+    if (*engine).poisoned.load(Ordering::Acquire) {
+        write_reason(c"poisoned_engine");
+        return SMARTKEY_PROFILE_BYPASS;
+    }
+    let hints = FieldHintFlags::from_bits_preserve(field_hints);
+    if hints.forces_bypass() {
+        write_reason(c"field_hint_bypass");
+        return SMARTKEY_PROFILE_BYPASS;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let eng = &(*engine).inner;
+        let app_id = opt_cstr(app_id_utf8);
+        let window_title = opt_cstr(window_title_utf8);
+        let prof = classify_field_and_app(hints, app_id, window_title, Some(eng.store()));
+        let app_str = app_id.unwrap_or("");
+        let (_, r) = eng.store().compiled().app_profiles.classify_app(app_str);
+        let reason = match r {
+            "user-app-override" => c"user-app-override",
+            "unknown-app-policy" => c"unknown-app-policy",
+            "program-list" => c"program-list",
+            "browser" if prof != AppProfile::Bypass => c"browser",
+            "chat" if prof != AppProfile::Bypass => c"chat",
+            _ if prof == AppProfile::Bypass => c"field_hint_bypass",
+            _ => c"prose",
+        };
+        (encode_profile(prof), reason)
+    }));
+    match result {
+        Ok((prof, reason)) => {
+            write_reason(reason);
+            prof
+        }
+        Err(_) => {
+            (*engine).poisoned.store(true, Ordering::Release);
+            write_reason(c"poisoned_engine");
+            SMARTKEY_PROFILE_BYPASS
+        }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn smartkey_engine_classify_field_and_app(
     engine: *const SmartKeyEngineHandle,
     field_hints: u32,
     app_id_utf8: *const c_char,
     window_title_utf8: *const c_char,
 ) -> u8 {
-    let hints = FieldHintFlags::from_bits_preserve(field_hints);
-    if hints.forces_bypass() {
-        return SMARTKEY_PROFILE_BYPASS;
-    }
-    with_engine_ref(engine, SMARTKEY_PROFILE_BYPASS, |eng| {
-        let app_id = opt_cstr(app_id_utf8);
-        let window_title = opt_cstr(window_title_utf8);
-        encode_profile(classify_field_and_app(
-            hints,
-            app_id,
-            window_title,
-            Some(eng.store()),
-        ))
-    })
+    smartkey_engine_classify_field_and_app_with_reason(
+        engine,
+        field_hints,
+        app_id_utf8,
+        window_title_utf8,
+        ptr::null_mut(),
+    )
 }
 
 #[no_mangle]

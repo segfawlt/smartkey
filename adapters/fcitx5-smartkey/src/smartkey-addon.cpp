@@ -1077,24 +1077,10 @@ uint8_t SmartKeyAddon::classifyProfile(InputContext *ic,
 
     const std::string appStr(appName);
     const std::string progStr(rawProg);
-    const uint8_t unifiedProf = smartkey_engine_classify_field_and_app(
-        engine_, fieldHints, appStr.c_str(), progStr.c_str());
-    if (unifiedProf == SMARTKEY_PROFILE_BYPASS) {
-        const char *ffiReason = "bypass";
-        const uint8_t appProf =
-            smartkey_engine_classify_app(engine_, appStr.c_str(), &ffiReason);
-        if (appProf == SMARTKEY_PROFILE_BYPASS && ffiReason != nullptr) {
-            setReason(ffiReason);
-        } else {
-            setReason("field_hint_bypass");
-        }
-        return SMARTKEY_PROFILE_BYPASS;
-    }
-
-    const char *ffiReason = "prose";
-    const uint8_t prof =
-        smartkey_engine_classify_app(engine_, appStr.c_str(), &ffiReason);
-    setReason(ffiReason != nullptr ? ffiReason : "prose");
+    const char *ffiReason = "bypass";
+    const uint8_t prof = smartkey_engine_classify_field_and_app_with_reason(
+        engine_, fieldHints, appStr.c_str(), progStr.c_str(), &ffiReason);
+    setReason(ffiReason != nullptr ? ffiReason : "bypass");
     return prof;
 }
 

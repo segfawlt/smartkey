@@ -28,7 +28,21 @@ fn probe_ffi_null_invalid_utf8_and_fail_closed() {
         );
         assert_eq!(prof_bad, SMARTKEY_PROFILE_BYPASS);
 
-        // Classify with valid hint PROSE + null engine must still be BYPASS.
+        // Classify with valid hint PROSE + null engine must still be BYPASS with "invalid_engine".
+        let mut cls_reason: *const std::ffi::c_char = ptr::null();
+        assert_eq!(
+            smartkey_engine_classify_field_and_app_with_reason(
+                ptr::null(),
+                SMARTKEY_FIELD_HINT_PROSE,
+                ptr::null(),
+                ptr::null(),
+                &mut cls_reason,
+            ),
+            SMARTKEY_PROFILE_BYPASS
+        );
+        assert!(!cls_reason.is_null());
+        assert_eq!(CStr::from_ptr(cls_reason).to_str().unwrap(), "invalid_engine");
+
         assert_eq!(
             smartkey_engine_classify_field_and_app(
                 ptr::null(),
@@ -38,6 +52,20 @@ fn probe_ffi_null_invalid_utf8_and_fail_closed() {
             ),
             SMARTKEY_PROFILE_BYPASS
         );
+
+        let mut hint_reason: *const std::ffi::c_char = ptr::null();
+        assert_eq!(
+            smartkey_engine_classify_field_and_app_with_reason(
+                eng,
+                SMARTKEY_FIELD_HINT_PASSWORD,
+                ptr::null(),
+                ptr::null(),
+                &mut hint_reason,
+            ),
+            SMARTKEY_PROFILE_BYPASS
+        );
+        assert!(!hint_reason.is_null());
+        assert_eq!(CStr::from_ptr(hint_reason).to_str().unwrap(), "field_hint_bypass");
 
         // SETTINGS_SCHEMA KV round-trips on invalid/out-of-range inputs.
         let k_dial = CString::new("settings.dialect").unwrap();

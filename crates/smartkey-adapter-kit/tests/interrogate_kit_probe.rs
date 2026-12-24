@@ -190,3 +190,35 @@ fn probe_adapter_turn_runner_preedit_and_delete_chars_math() {
     );
     assert!(runner.active_preedit.is_empty());
 }
+
+#[test]
+fn probe_flight_recorder_redacts_bypass_payloads() {
+    use smartkey_adapter_kit::FlightEvent;
+
+    let base = unique_temp_dir("redact");
+    let log_file = base.join("trace-redact.jsonl");
+    let mut rec = FlightRecorder::new(&log_file);
+    rec.record_event(FlightEvent {
+        ctx_id: 1,
+        app: "kitty",
+        frontend: "test",
+        im: "bypass",
+        ev: "key",
+        out: "pass",
+        code: Some(b'p' as u32),
+        ch: Some("p"),
+        del: None,
+        txt: Some("secret-password"),
+        s0: "typed-secret",
+        s1: Some("prev-secret"),
+    });
+    rec.flush().unwrap();
+
+    let content = fs::read_to_string(&log_file).unwrap();
+    assert!(!content.contains("secret-password"), "txt must be redacted on bypass");
+    assert!(!content.contains("typed-secret"), "s0 must be redacted on bypass");
+    assert!(!content.contains("prev-secret"), "s1 must be redacted on bypass");
+    assert!(content.contains("[REDACTED]"), "expected redaction marker");
+
+    let _ = fs::remove_dir_all(&base);
+}

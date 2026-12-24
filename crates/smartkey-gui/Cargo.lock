@@ -2850,6 +2850,7 @@ dependencies = [
 name = "smartkey-adapter-kit"
 version = "0.4.2"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "smartkey-core",

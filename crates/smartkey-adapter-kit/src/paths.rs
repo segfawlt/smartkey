@@ -126,46 +126,64 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if let Some(expected_uid) = current_process_uid() {
-            if meta.uid() != expected_uid {
+        use std::os::unix::ffi::OsStrExt;
+        use std::ffi::CString;
+
+        let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "directory path contains NUL")
+        })?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) {
                 return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "directory {} is owned by uid {}, expected {}",
-                        path.display(),
-                        meta.uid(),
-                        expected_uid
-                    ),
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing symlink directory: {}", path.display()),
                 ));
             }
+            return Err(err);
         }
-        let mode = meta.permissions().mode();
-        if (mode & 0o077) != 0 || (mode & 0o700) != 0o700 {
-            let mut perms = meta.permissions();
-            perms.set_mode(0o700);
-            fs::set_permissions(path, perms)?;
+
+        struct FdGuard(libc::c_int);
+        impl Drop for FdGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::close(self.0);
+                }
+            }
+        }
+        let _guard = FdGuard(fd);
+
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("path is not a directory: {}", path.display()),
+            ));
+        }
+        let expected_uid = unsafe { libc::geteuid() };
+        if st.st_uid != expected_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "directory {} is owned by uid {}, expected {}",
+                    path.display(),
+                    st.st_uid,
+                    expected_uid
+                ),
+            ));
+        }
+        let mode = st.st_mode & 0o777;
+        if mode != 0o700 && unsafe { libc::fchmod(fd, 0o700) } != 0 {
+            return Err(io::Error::last_os_error());
         }
     }
 
     Ok(())
-}
-
-#[cfg(unix)]
-fn current_process_uid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    if let Ok(status) = fs::read_to_string("/proc/self/status") {
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("Uid:") {
-                let mut cols = rest.split_whitespace();
-                let _real = cols.next();
-                if let Some(euid) = cols.next().and_then(|s| s.parse::<u32>().ok()) {
-                    return Some(euid);
-                }
-            }
-        }
-    }
-    fs::metadata("/proc/self").ok().map(|m| m.uid())
 }
 
 /// Rejects relative XDG paths and returns `Some(path.join(app_name))` only for absolute values.
