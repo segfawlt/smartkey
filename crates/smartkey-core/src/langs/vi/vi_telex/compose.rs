@@ -1,0 +1,1427 @@
+use std::sync::OnceLock;
+
+use super::dict::{
+    has_dict_prefix_in, is_dict_word_in, resolve_default_vi_syllables, FIRST_CONSONANTS,
+    LAST_CONSONANT_ROWS, VC_MATRIX, VOWELS, VOWEL_ROWS,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Mark {
+    None = 0,
+    Hat = 1,
+    Breve = 2,
+    Horn = 3,
+    Dash = 4,
+    Raw = 5,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Tone {
+    None = 0,
+    Grave = 1,
+    Acute = 2,
+    Hook = 3,
+    Tilde = 4,
+    Dot = 5,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EffectType {
+    Appending,
+    MarkTransformation(Mark),
+    ToneTransformation(Tone),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Rule {
+    pub(super) key: char,
+    pub(super) effect_type: EffectType,
+    pub(super) effect_on: char,
+    pub(super) result: char,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Transformation {
+    pub(super) id: usize,
+    pub(super) target: Option<usize>,
+    pub(super) rule: Rule,
+    pub(super) is_upper_case: bool,
+}
+
+pub(super) fn find_vowel_position(ch: char) -> Option<usize> {
+    let lower = ch.to_lowercase().next().unwrap_or(ch);
+    VOWELS.iter().position(|&v| v == lower)
+}
+
+pub(super) fn is_vowel(ch: char) -> bool {
+    find_vowel_position(ch).is_some()
+}
+
+fn mark_family(ch: char) -> Option<[char; 5]> {
+    match ch {
+        'a' | 'â' | 'ă' => Some(['a', 'â', 'ă', '_', '_']),
+        'd' | 'đ' => Some(['d', '_', '_', '_', 'đ']),
+        'e' | 'ê' => Some(['e', 'ê', '_', '_', '_']),
+        'o' | 'ô' | 'ơ' => Some(['o', 'ô', '_', 'ơ', '_']),
+        'u' | 'ư' => Some(['u', '_', '_', 'ư', '_']),
+        _ => None,
+    }
+}
+
+fn add_mark_to_toneless_char(ch: char, mark: Mark) -> char {
+    let Some(family) = mark_family(ch) else {
+        return ch;
+    };
+    let slot = mark as usize;
+    if slot >= family.len() || family[slot] == '_' {
+        return ch;
+    }
+    family[slot]
+}
+
+pub(super) fn find_tone_from_char(ch: char) -> Tone {
+    let Some(pos) = find_vowel_position(ch) else {
+        return Tone::None;
+    };
+    match pos % 6 {
+        1 => Tone::Grave,
+        2 => Tone::Acute,
+        3 => Tone::Hook,
+        4 => Tone::Tilde,
+        5 => Tone::Dot,
+        _ => Tone::None,
+    }
+}
+
+pub(super) fn add_tone_to_char(ch: char, tone: Tone) -> char {
+    let Some(pos) = find_vowel_position(ch) else {
+        return ch;
+    };
+    let target = pos + (tone as usize) - (pos % 6);
+    VOWELS.get(target).copied().unwrap_or(ch)
+}
+
+fn add_mark_to_char(ch: char, mark: Mark) -> char {
+    let tone = find_tone_from_char(ch);
+    let bare = add_tone_to_char(ch, Tone::None);
+    let marked = add_mark_to_toneless_char(bare, mark);
+    add_tone_to_char(marked, tone)
+}
+
+pub fn is_vietnamese_rune(ch: char) -> bool {
+    let lower = ch.to_lowercase().next().unwrap_or(ch);
+    if lower.is_ascii() {
+        return false;
+    }
+    if find_tone_from_char(lower) != Tone::None {
+        return true;
+    }
+    lower != add_mark_to_toneless_char(lower, Mark::None)
+}
+
+/// Returns `true` if `word` contains any Vietnamese diacritic or tone mark (`ă, â, đ, ê, ô, ơ, ư` or tones).
+pub fn has_any_vietnamese_rune(word: &str) -> bool {
+    word.chars().any(is_vietnamese_rune)
+}
+
+/// Returns `true` when `composed_lower` ends in a toned open `ă`/`â` vowel
+/// (`ằ, ắ, ẳ, ẵ, ặ, ầ, ấ, ẩ, ẫ, ậ`). In Vietnamese phonology, `ă` and `â` require
+/// a coda/glide and never form real toned open syllables (unlike toneless `ă`/`â`/`đ`
+/// used in `"chữ ă"`, `"chữ â"`, `"chữ đ"`, and `"kpă"`).
+pub fn is_impossible_standalone_vi_syllable(composed_lower: &str) -> bool {
+    composed_lower.chars().last().is_some_and(|ch| {
+        matches!(
+            ch,
+            'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ' | 'ầ' | 'ấ' | 'ẩ' | 'ẫ' | 'ậ'
+        )
+    })
+}
+
+fn has_any_vietnamese_vowel(word: &str) -> bool {
+    word.chars().any(is_vowel)
+}
+
+const TONE_ORDER: [Tone; 6] = [
+    Tone::None,
+    Tone::Dot,
+    Tone::Acute,
+    Tone::Grave,
+    Tone::Hook,
+    Tone::Tilde,
+];
+
+fn add_mark_dsl(rules: &mut Vec<Rule>, key: char, effective_ons: &[char], results: &[char]) {
+    for (&eff_on, &res) in effective_ons.iter().zip(results.iter()) {
+        let Some(fam) = mark_family(res) else {
+            continue;
+        };
+        let Some(mark_idx) = fam.iter().position(|&c| c == res) else {
+            continue;
+        };
+        let effect = match mark_idx {
+            1 => Mark::Hat,
+            2 => Mark::Breve,
+            3 => Mark::Horn,
+            4 => Mark::Dash,
+            _ => Mark::None,
+        };
+        let Some(eff_fam) = mark_family(eff_on) else {
+            continue;
+        };
+        for &cp in &eff_fam {
+            if cp == '_' {
+                continue;
+            }
+            if cp == res {
+                rules.push(Rule {
+                    key,
+                    effect_type: EffectType::MarkTransformation(Mark::None),
+                    effect_on: res,
+                    result: eff_on,
+                });
+            } else if is_vowel(cp) {
+                for &tone in &TONE_ORDER {
+                    rules.push(Rule {
+                        key,
+                        effect_type: EffectType::MarkTransformation(effect),
+                        effect_on: add_tone_to_char(cp, tone),
+                        result: add_tone_to_char(res, tone),
+                    });
+                }
+            } else {
+                rules.push(Rule {
+                    key,
+                    effect_type: EffectType::MarkTransformation(effect),
+                    effect_on: cp,
+                    result: res,
+                });
+            }
+        }
+    }
+}
+
+fn telex_rules() -> &'static Vec<Rule> {
+    static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        let mut rules = Vec::new();
+        add_mark_dsl(&mut rules, 'a', &['a'], &['â']);
+        add_mark_dsl(&mut rules, 'd', &['d'], &['đ']);
+        add_mark_dsl(&mut rules, 'e', &['e'], &['ê']);
+        rules.push(Rule {
+            key: 'f',
+            effect_type: EffectType::ToneTransformation(Tone::Grave),
+            effect_on: '\0',
+            result: '\0',
+        });
+        rules.push(Rule {
+            key: 'j',
+            effect_type: EffectType::ToneTransformation(Tone::Dot),
+            effect_on: '\0',
+            result: '\0',
+        });
+        add_mark_dsl(&mut rules, 'o', &['o'], &['ô']);
+        rules.push(Rule {
+            key: 'r',
+            effect_type: EffectType::ToneTransformation(Tone::Hook),
+            effect_on: '\0',
+            result: '\0',
+        });
+        rules.push(Rule {
+            key: 's',
+            effect_type: EffectType::ToneTransformation(Tone::Acute),
+            effect_on: '\0',
+            result: '\0',
+        });
+        add_mark_dsl(&mut rules, 'w', &['u', 'o', 'a'], &['ư', 'ơ', 'ă']);
+        rules.push(Rule {
+            key: 'x',
+            effect_type: EffectType::ToneTransformation(Tone::Tilde),
+            effect_on: '\0',
+            result: '\0',
+        });
+        rules.push(Rule {
+            key: 'z',
+            effect_type: EffectType::ToneTransformation(Tone::None),
+            effect_on: '\0',
+            result: '\0',
+        });
+        rules
+    })
+}
+
+fn vni_rules() -> &'static Vec<Rule> {
+    static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        let mut rules = vec![Rule {
+            key: '0',
+            effect_type: EffectType::ToneTransformation(Tone::None),
+            effect_on: '\0',
+            result: '\0',
+        }];
+        rules.push(Rule {
+            key: '1',
+            effect_type: EffectType::ToneTransformation(Tone::Acute),
+            effect_on: '\0',
+            result: '\0',
+        });
+        rules.push(Rule {
+            key: '2',
+            effect_type: EffectType::ToneTransformation(Tone::Grave),
+            effect_on: '\0',
+            result: '\0',
+        });
+        rules.push(Rule {
+            key: '3',
+            effect_type: EffectType::ToneTransformation(Tone::Hook),
+            effect_on: '\0',
+            result: '\0',
+        });
+        rules.push(Rule {
+            key: '4',
+            effect_type: EffectType::ToneTransformation(Tone::Tilde),
+            effect_on: '\0',
+            result: '\0',
+        });
+        rules.push(Rule {
+            key: '5',
+            effect_type: EffectType::ToneTransformation(Tone::Dot),
+            effect_on: '\0',
+            result: '\0',
+        });
+        add_mark_dsl(&mut rules, '6', &['a', 'e', 'o'], &['â', 'ê', 'ô']);
+        add_mark_dsl(&mut rules, '7', &['u', 'o'], &['ư', 'ơ']);
+        add_mark_dsl(&mut rules, '8', &['a'], &['ă']);
+        add_mark_dsl(&mut rules, '9', &['d'], &['đ']);
+        rules
+    })
+}
+
+fn applicable_rules(key: char) -> Vec<Rule> {
+    applicable_rules_for(key, ViInputMethod::Telex)
+}
+
+fn applicable_rules_for(key: char, method: ViInputMethod) -> Vec<Rule> {
+    let lower = key.to_ascii_lowercase();
+    let table = match method {
+        ViInputMethod::Vni => vni_rules(),
+        ViInputMethod::Telex | ViInputMethod::SimpleTelex => telex_rules(),
+    };
+    table.iter().copied().filter(|r| r.key == lower).collect()
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FlattenMode {
+    english_mode: bool,
+    tone_less: bool,
+    mark_less: bool,
+    lower_case: bool,
+}
+
+impl FlattenMode {
+    const VIETNAMESE: Self = Self {
+        english_mode: false,
+        tone_less: false,
+        mark_less: false,
+        lower_case: false,
+    };
+    const VIETNAMESE_LOWER: Self = Self {
+        english_mode: false,
+        tone_less: false,
+        mark_less: false,
+        lower_case: true,
+    };
+    const VIETNAMESE_TONELESS_LOWER: Self = Self {
+        english_mode: false,
+        tone_less: true,
+        mark_less: false,
+        lower_case: true,
+    };
+    const ENGLISH: Self = Self {
+        english_mode: true,
+        tone_less: false,
+        mark_less: false,
+        lower_case: false,
+    };
+    const ENGLISH_BARE_LOWER: Self = Self {
+        english_mode: true,
+        tone_less: true,
+        mark_less: true,
+        lower_case: true,
+    };
+}
+
+fn flatten(composition: &[Transformation], mode: FlattenMode) -> String {
+    let mut appending_list: Vec<&Transformation> = Vec::with_capacity(composition.len());
+    let mut effects: Vec<&Transformation> = Vec::new();
+
+    for trans in composition {
+        let is_appending = trans.rule.effect_type == EffectType::Appending;
+        if mode.english_mode || is_appending {
+            if trans.rule.key == '\0' {
+                continue;
+            }
+            appending_list.push(trans);
+        } else if trans.target.is_some() {
+            effects.push(trans);
+        }
+    }
+
+    let mut out = String::with_capacity(appending_list.len());
+    for app in appending_list {
+        let mut ch = if mode.english_mode {
+            app.rule.key
+        } else {
+            let mut c = app.rule.effect_on;
+            for eff in &effects {
+                if eff.target == Some(app.id) {
+                    match eff.rule.effect_type {
+                        EffectType::MarkTransformation(Mark::Raw) => {
+                            c = app.rule.key;
+                        }
+                        EffectType::MarkTransformation(mark) => {
+                            c = add_mark_to_char(c, mark);
+                        }
+                        EffectType::ToneTransformation(tone) => {
+                            c = add_tone_to_char(c, tone);
+                        }
+                        EffectType::Appending => {}
+                    }
+                }
+            }
+            c
+        };
+        if mode.tone_less {
+            ch = add_tone_to_char(ch, Tone::None);
+        }
+        if mode.mark_less {
+            ch = add_mark_to_char(ch, Mark::None);
+        }
+        if mode.lower_case {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        } else if app.is_upper_case {
+            for uc in ch.to_uppercase() {
+                out.push(uc);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub(super) fn find_root_target(composition: &[Transformation], target_id: usize) -> usize {
+    let mut cur = target_id;
+    while let Some(node) = composition.iter().find(|t| t.id == cur) {
+        if let Some(parent) = node.target {
+            cur = parent;
+        } else {
+            return cur;
+        }
+    }
+    cur
+}
+
+fn extract_cvc_appending(
+    appending: &[Transformation],
+) -> (
+    Vec<Transformation>,
+    Vec<Transformation>,
+    Vec<Transformation>,
+) {
+    let n = appending.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+
+    let mut lc_start = n;
+    while lc_start > 0 {
+        let t = &appending[lc_start - 1];
+        if t.target.is_none() && is_vowel(t.rule.result) {
+            break;
+        }
+        lc_start -= 1;
+    }
+
+    let mut vo_start = lc_start;
+    while vo_start > 0 {
+        let t = &appending[vo_start - 1];
+        if t.target.is_none() && !is_vowel(t.rule.result) {
+            break;
+        }
+        vo_start -= 1;
+    }
+
+    let mut fc = appending[0..vo_start].to_vec();
+    let mut vo = appending[vo_start..lc_start].to_vec();
+    let mut lc = appending[lc_start..n].to_vec();
+
+    if !lc.is_empty() && vo.is_empty() && fc.is_empty() {
+        fc = lc;
+        lc = Vec::new();
+    }
+
+    if fc.len() == 1
+        && !vo.is_empty()
+        && ((fc[0].rule.result == 'g'
+            && vo[0].rule.result == 'i'
+            && vo.len() > 1
+            && (vo[1].rule.result != 'e' || lc.is_empty()))
+            || (fc[0].rule.result == 'q' && vo[0].rule.result == 'u'))
+    {
+        fc = appending[0..vo_start + 1].to_vec();
+        vo = appending[vo_start + 1..lc_start].to_vec();
+    }
+
+    (fc, vo, lc)
+}
+
+fn extract_cvc_trans(
+    composition: &[Transformation],
+) -> (
+    Vec<Transformation>,
+    Vec<Transformation>,
+    Vec<Transformation>,
+) {
+    if composition.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let appending: Vec<Transformation> = composition
+        .iter()
+        .filter(|t| t.target.is_none())
+        .cloned()
+        .collect();
+    let (mut fc, mut vo, mut lc) = extract_cvc_appending(&appending);
+    if appending.len() == composition.len() {
+        return (fc, vo, lc);
+    }
+
+    let vo_ids: Vec<usize> = vo.iter().map(|t| t.id).collect();
+    let fc_ids: Vec<usize> = fc.iter().map(|t| t.id).collect();
+    let lc_ids: Vec<usize> = lc.iter().map(|t| t.id).collect();
+
+    for trans in composition {
+        let Some(target_id) = trans.target else {
+            continue;
+        };
+        if vo_ids.contains(&target_id) {
+            vo.push(trans.clone());
+        } else if fc_ids.contains(&target_id) {
+            fc.push(trans.clone());
+        } else if lc_ids.contains(&target_id) {
+            lc.push(trans.clone());
+        }
+    }
+    (fc, vo, lc)
+}
+
+pub(super) fn lookup_seq(
+    rows: &[&[&str]],
+    input: &str,
+    input_is_full: bool,
+    input_is_complete: bool,
+) -> Vec<usize> {
+    let input_chars: Vec<char> = input.chars().collect();
+    let input_len = input_chars.len();
+    let mut result = Vec::new();
+
+    for (row_idx, row) in rows.iter().enumerate() {
+        for token in *row {
+            let token_chars: Vec<char> = token.chars().collect();
+            if token_chars.len() < input_len || (input_is_full && token_chars.len() > input_len) {
+                continue;
+            }
+            let mut is_match = true;
+            for k in 0..input_len {
+                if input_chars[k] != token_chars[k]
+                    && (input_is_complete
+                        || add_mark_to_toneless_char(token_chars[k], Mark::None) != input_chars[k])
+                {
+                    is_match = false;
+                    break;
+                }
+            }
+            if is_match {
+                result.push(row_idx);
+                break;
+            }
+        }
+    }
+    result
+}
+
+pub(super) fn is_valid_cvc(fc: &str, vo: &str, lc: &str, input_is_full_complete: bool) -> bool {
+    let mut fc_idxs = Vec::new();
+    let mut vo_idxs = Vec::new();
+    let mut lc_idxs = Vec::new();
+
+    if !fc.is_empty() {
+        fc_idxs = lookup_seq(
+            &[FIRST_CONSONANTS],
+            fc,
+            input_is_full_complete || !vo.is_empty(),
+            true,
+        );
+        if fc_idxs.is_empty() {
+            return false;
+        }
+    }
+    if !vo.is_empty() {
+        vo_idxs = lookup_seq(
+            VOWEL_ROWS,
+            vo,
+            input_is_full_complete || !lc.is_empty(),
+            input_is_full_complete,
+        );
+        if vo_idxs.is_empty() {
+            return false;
+        }
+    }
+    if !lc.is_empty() {
+        lc_idxs = lookup_seq(LAST_CONSONANT_ROWS, lc, input_is_full_complete, true);
+        if lc_idxs.is_empty() {
+            return false;
+        }
+    }
+    if vo_idxs.is_empty() {
+        return !fc_idxs.is_empty();
+    }
+    if !lc_idxs.is_empty() {
+        for &v in &vo_idxs {
+            if let Some(allowed_row) = VC_MATRIX.get(v) {
+                for &allowed in *allowed_row {
+                    if lc_idxs.contains(&allowed) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    true
+}
+
+fn has_valid_tone(composition: &[Transformation], tone: Tone) -> bool {
+    if matches!(tone, Tone::None | Tone::Acute | Tone::Dot) {
+        return true;
+    }
+    let (_, _, lc) = extract_cvc_trans(composition);
+    if lc.is_empty() {
+        return true;
+    }
+    let lc_str = flatten(&lc, FlattenMode::ENGLISH_BARE_LOWER);
+    !matches!(lc_str.as_str(), "c" | "k" | "p" | "t" | "ch")
+}
+
+fn is_valid_composition(composition: &[Transformation], input_is_full_complete: bool) -> bool {
+    if composition.len() <= 1 {
+        return true;
+    }
+    for trans in composition.iter().rev() {
+        if let EffectType::ToneTransformation(tone) = trans.rule.effect_type {
+            if !has_valid_tone(composition, tone) {
+                return false;
+            }
+            break;
+        }
+    }
+    let (fc, vo, lc) = extract_cvc_trans(composition);
+    let mode = FlattenMode::VIETNAMESE_TONELESS_LOWER;
+    is_valid_cvc(
+        &flatten(&fc, mode),
+        &flatten(&vo, mode),
+        &flatten(&lc, mode),
+        input_is_full_complete,
+    )
+}
+
+fn find_tone_target_id(composition: &[Transformation], std_style: bool) -> Option<usize> {
+    if composition.is_empty() {
+        return None;
+    }
+    let (_, vowel, last_consonant) = extract_cvc_trans(composition);
+    let vowels: Vec<&Transformation> = vowel
+        .iter()
+        .filter(|t| t.rule.effect_type == EffectType::Appending)
+        .collect();
+    if vowels.len() == 1 {
+        return Some(vowels[0].id);
+    } else if vowels.len() == 2 && std_style {
+        let mut target = None;
+        for trans in &vowel {
+            if trans.rule.result == 'ơ' || trans.rule.result == 'ê' {
+                target = Some(trans.target.unwrap_or(trans.id));
+            }
+        }
+        if target.is_none() {
+            target = Some(if last_consonant.is_empty() {
+                vowels[0].id
+            } else {
+                vowels[1].id
+            });
+        }
+        return target;
+    } else if vowels.len() == 2 {
+        if !last_consonant.is_empty() {
+            return Some(vowels[1].id);
+        }
+        let vowel_clones: Vec<Transformation> = vowels.iter().map(|&t| t.clone()).collect();
+        let flattened = flatten(&vowel_clones, FlattenMode::ENGLISH_BARE_LOWER);
+        if matches!(flattened.as_str(), "oa" | "oe" | "uy" | "ue" | "uo") {
+            return Some(vowels[1].id);
+        }
+        return Some(vowels[0].id);
+    } else if vowels.len() == 3 {
+        let vowel_clones: Vec<Transformation> = vowels.iter().map(|&t| t.clone()).collect();
+        if flatten(&vowel_clones, FlattenMode::ENGLISH_BARE_LOWER) == "uye" {
+            return Some(vowels[2].id);
+        }
+        return Some(vowels[1].id);
+    }
+    None
+}
+
+fn find_mark_target(
+    composition: &[Transformation],
+    rules: &[Rule],
+    next_id: usize,
+) -> Option<(usize, Rule)> {
+    let cur_str = flatten(composition, FlattenMode::VIETNAMESE);
+    for trans in composition.iter().rev() {
+        for &rule in rules {
+            let EffectType::MarkTransformation(mark) = rule.effect_type else {
+                continue;
+            };
+            if trans.rule.result != rule.effect_on || mark == Mark::None {
+                continue;
+            }
+            let target_id = find_root_target(composition, trans.id);
+            let mut with_eff = composition.to_vec();
+            with_eff.push(Transformation {
+                id: next_id,
+                target: Some(target_id),
+                rule,
+                is_upper_case: false,
+            });
+            if cur_str == flatten(&with_eff, FlattenMode::VIETNAMESE) {
+                continue;
+            }
+            if is_valid_composition(&with_eff, false) {
+                return Some((target_id, rule));
+            }
+        }
+    }
+    None
+}
+
+fn is_tone_free(composition: &[Transformation], target_id: usize) -> bool {
+    !composition.iter().any(|node| {
+        node.target == Some(target_id)
+            && matches!(node.rule.effect_type, EffectType::ToneTransformation(_))
+    })
+}
+
+fn find_last_appending_vowel_id(composition: &[Transformation]) -> Option<usize> {
+    let last_app = composition
+        .iter()
+        .rev()
+        .find(|t| t.rule.effect_type == EffectType::Appending)?;
+    if is_vowel(last_app.rule.effect_on) {
+        Some(last_app.id)
+    } else {
+        None
+    }
+}
+
+fn find_target(
+    composition: &[Transformation],
+    rules: &[Rule],
+    std_style: bool,
+    free_marking: bool,
+    next_id: usize,
+) -> Option<(usize, Rule)> {
+    let cur_str = flatten(composition, FlattenMode::VIETNAMESE);
+    for &rule in rules {
+        let EffectType::ToneTransformation(tone) = rule.effect_type else {
+            continue;
+        };
+        let target_opt = if free_marking {
+            if has_valid_tone(composition, tone) {
+                find_tone_target_id(composition, std_style)
+            } else {
+                None
+            }
+        } else {
+            find_last_appending_vowel_id(composition)
+        };
+        let Some(target_id) = target_opt else {
+            continue;
+        };
+        let mut with_eff = composition.to_vec();
+        with_eff.push(Transformation {
+            id: next_id,
+            target: Some(target_id),
+            rule,
+            is_upper_case: false,
+        });
+        if cur_str == flatten(&with_eff, FlattenMode::VIETNAMESE) {
+            continue;
+        }
+        let target_node = composition.iter().find(|t| t.id == target_id)?;
+        if tone == Tone::None
+            && is_tone_free(composition, target_id)
+            && find_tone_from_char(target_node.rule.result) == Tone::None
+        {
+            return None;
+        }
+        return Some((target_id, rule));
+    }
+    find_mark_target(composition, rules, next_id)
+}
+
+fn matches_uh_o(text: &str) -> bool {
+    text.contains("ưo") || text.contains("ươ")
+}
+
+fn matches_uoh_tail(text: &str) -> bool {
+    for head in ["uơ", "ưo"] {
+        for (idx, _) in text.match_indices(head) {
+            let tail = idx + head.len();
+            if tail < text.len() && text[tail..].chars().next().is_some_and(char::is_alphabetic) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Result of running a sequence of raw ASCII keystrokes through Lotus's Telex `KeyProcessor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LotusSimulation {
+    pub raw_keys: String,
+    /// Exact string in `LotusState::oldPreBuffer_` right before `Space` / word-break punctuation.
+    pub preedit_before_break: String,
+    /// Exact word Lotus commits at `Space` / word-break punctuation (without the trailing boundary char).
+    pub committed_at_break: String,
+    /// Unicode scalar character count of `preedit_before_break` on screen before `Space`.
+    pub screen_chars: usize,
+    /// `true` if `preedit_before_break` still held Vietnamese runes and `mustFallbackToEnglish()`
+    /// triggered a uinput replacement burst ON the `Space` keystroke itself.
+    pub needs_uinput_restore_on_break: bool,
+    /// `true` if `committed_at_break` is in `vietnamese.cm.dict`.
+    pub is_valid_vietnamese: bool,
+    /// `true` if `committed_at_break` contains at least one Vietnamese diacritic/tone rune.
+    pub is_composed_vietnamese: bool,
+}
+
+/// Lotus `W2U` (`w -> ư`) behavior configured in `~/.config/fcitx5/conf/lotus.conf`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum W2uMode {
+    Disabled,
+    #[default]
+    NonStart,
+    Everywhere,
+}
+
+/// Effective `fcitx5-lotus` engine options mirrored by `LotusSimEngine`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViInputMethod {
+    #[default]
+    Telex,
+    SimpleTelex,
+    Vni,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+
+pub struct LotusOptions {
+    pub auto_non_vn_restore: bool,
+    pub dd_free_style: bool,
+    pub spell_check_with_dicts: bool,
+    pub modern_style: bool,
+    pub free_marking: bool,
+    pub w2u: W2uMode,
+    pub bracket_transform: bool,
+    pub input_method: ViInputMethod,
+}
+
+impl Default for LotusOptions {
+    fn default() -> Self {
+        Self {
+            auto_non_vn_restore: true,
+            dd_free_style: true,
+            spell_check_with_dicts: true,
+            modern_style: true,
+            free_marking: true,
+            w2u: W2uMode::NonStart,
+            bracket_transform: false,
+            input_method: ViInputMethod::Telex,
+        }
+    }
+}
+
+impl LotusOptions {
+    /// Parses `fcitx5-lotus`'s INI config (`~/.config/fcitx5/conf/lotus.conf`), falling back to
+    /// upstream `fcitx5-lotus` 6.x defaults for any omitted or commented-out keys.
+    pub fn from_fcitx5_conf_str(raw: &str) -> Self {
+        let mut opts = Self::default();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+                continue;
+            }
+            let Some((k, v)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim().trim_matches('"');
+            let parse_bool = |s: &str| -> Option<bool> {
+                match s.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" => Some(true),
+                    "false" | "0" | "no" | "off" => Some(false),
+                    _ => None,
+                }
+            };
+            match key {
+                "AutoNonVnRestore" => {
+                    if let Some(b) = parse_bool(val) {
+                        opts.auto_non_vn_restore = b;
+                    }
+                }
+                "DdFreeStyle" => {
+                    if let Some(b) = parse_bool(val) {
+                        opts.dd_free_style = b;
+                    }
+                }
+                "SpellCheck" => {
+                    if let Some(b) = parse_bool(val) {
+                        opts.spell_check_with_dicts = b;
+                    }
+                }
+                "ModernStyle" => {
+                    if let Some(b) = parse_bool(val) {
+                        opts.modern_style = b;
+                    }
+                }
+                "FreeMarking" => {
+                    if let Some(b) = parse_bool(val) {
+                        opts.free_marking = b;
+                    }
+                }
+                "W2U" => {
+                    opts.w2u = match val.to_ascii_lowercase().as_str() {
+                        "disabled" | "false" | "off" | "none" => W2uMode::Disabled,
+                        "everywhere" | "always" | "true" => W2uMode::Everywhere,
+                        _ => W2uMode::NonStart,
+                    };
+                }
+                "BracketTransform" => {
+                    opts.bracket_transform = !matches!(
+                        val.to_ascii_lowercase().as_str(),
+                        "disabled" | "false" | "off" | "none" | "0" | "no"
+                    );
+                }
+                "InputMethod" | "Mode" => {
+                    opts.input_method = match val.to_ascii_lowercase().as_str() {
+                        "vni" | "2" => ViInputMethod::Vni,
+                        "simple_telex" | "simple" | "simpletelex" | "1" => ViInputMethod::SimpleTelex,
+                        _ => ViInputMethod::Telex,
+                    };
+                }
+                _ => {}
+            }
+        }
+        opts
+    }
+}
+
+pub(super) struct LotusSimEngine<'a> {
+    pub(super) composition: Vec<Transformation>,
+    pub(super) next_id: usize,
+    pub(super) opts: LotusOptions,
+    pub(super) dict: &'a [Box<str>],
+}
+
+impl<'a> LotusSimEngine<'a> {
+    pub(super) fn with_options(opts: LotusOptions, dict: &'a [Box<str>]) -> Self {
+        Self {
+            composition: Vec::new(),
+            next_id: 1,
+            opts,
+            dict,
+        }
+    }
+
+    #[inline]
+    fn std_style(&self) -> bool {
+        !self.opts.modern_style
+    }
+
+    fn alloc_id(&mut self) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn make_appending(&mut self, key: char, is_upper_case: bool) -> Transformation {
+        Transformation {
+            id: self.alloc_id(),
+            target: None,
+            rule: Rule {
+                key,
+                effect_type: EffectType::Appending,
+                effect_on: key,
+                result: key,
+            },
+            is_upper_case,
+        }
+    }
+
+    fn generate_undo_transformations(&mut self, rules: &[Rule]) -> Vec<Transformation> {
+        let mut out = Vec::new();
+        let cur_str = flatten(&self.composition, FlattenMode::VIETNAMESE_TONELESS_LOWER);
+        let std_style = self.std_style();
+        let free_marking = self.opts.free_marking;
+
+        for &rule in rules {
+            match rule.effect_type {
+                EffectType::ToneTransformation(tone) => {
+                    let target_opt = if free_marking {
+                        if has_valid_tone(&self.composition, tone) {
+                            find_tone_target_id(&self.composition, std_style)
+                        } else {
+                            None
+                        }
+                    } else {
+                        find_last_appending_vowel_id(&self.composition)
+                    };
+                    let Some(target_id) = target_opt else {
+                        continue;
+                    };
+                    out.push(Transformation {
+                        id: self.alloc_id(),
+                        target: Some(target_id),
+                        rule: Rule {
+                            key: '\0',
+                            effect_type: EffectType::ToneTransformation(Tone::None),
+                            effect_on: '\0',
+                            result: '\0',
+                        },
+                        is_upper_case: false,
+                    });
+                }
+                EffectType::MarkTransformation(_) => {
+                    let rev_snapshot = self.composition.clone();
+                    for trans in rev_snapshot.iter().rev() {
+                        if trans.rule.result != rule.effect_on {
+                            continue;
+                        }
+                        let root_id = find_root_target(&self.composition, trans.id);
+                        let undo = Transformation {
+                            id: self.alloc_id(),
+                            target: Some(root_id),
+                            rule: Rule {
+                                key: '\0',
+                                effect_type: EffectType::MarkTransformation(Mark::None),
+                                effect_on: '\0',
+                                result: '\0',
+                            },
+                            is_upper_case: false,
+                        };
+                        let mut with_eff = self.composition.clone();
+                        with_eff.push(undo.clone());
+                        if cur_str == flatten(&with_eff, FlattenMode::VIETNAMESE_TONELESS_LOWER) {
+                            continue;
+                        }
+                        out.push(undo);
+                    }
+                }
+                EffectType::Appending => {}
+            }
+        }
+        out
+    }
+
+    fn refresh_last_tone_target(&mut self, comp: &[Transformation]) -> Vec<Transformation> {
+        if !is_valid_composition(comp, false) {
+            return Vec::new();
+        }
+        let (_, vo, _) = extract_cvc_trans(comp);
+        if vo.is_empty() {
+            return Vec::new();
+        }
+        let Some(last_tone) = comp
+            .iter()
+            .rev()
+            .find(|t| {
+                matches!(t.rule.effect_type, EffectType::ToneTransformation(_))
+                    && t.target.is_some()
+            })
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let new_target = find_tone_target_id(comp, self.std_style());
+        if last_tone.target != new_target {
+            let mut out = Vec::with_capacity(2);
+            out.push(Transformation {
+                id: self.alloc_id(),
+                target: last_tone.target,
+                rule: Rule {
+                    key: '\0',
+                    effect_type: EffectType::ToneTransformation(Tone::None),
+                    effect_on: '\0',
+                    result: '\0',
+                },
+                is_upper_case: false,
+            });
+            let mut override_rule = last_tone.rule;
+            override_rule.key = '\0';
+            out.push(Transformation {
+                id: self.alloc_id(),
+                target: new_target,
+                rule: override_rule,
+                is_upper_case: false,
+            });
+            return out;
+        }
+        Vec::new()
+    }
+
+    fn apply_uow_shortcut(&mut self, comp: &[Transformation]) -> Option<Transformation> {
+        if self.opts.w2u == W2uMode::Disabled {
+            return None;
+        }
+        let str_toneless = flatten(comp, FlattenMode::VIETNAMESE_TONELESS_LOWER);
+        if matches_uoh_tail(&str_toneless) {
+            let rules = applicable_rules('w');
+            if let Some((target_id, mut rule)) = find_target(
+                comp,
+                &rules,
+                self.std_style(),
+                self.opts.free_marking,
+                self.next_id,
+            ) {
+                rule.key = '\0';
+                return Some(Transformation {
+                    id: self.alloc_id(),
+                    target: Some(target_id),
+                    rule,
+                    is_upper_case: false,
+                });
+            }
+        }
+        None
+    }
+
+    pub(super) fn process_key(&mut self, ch: char, english_mode: bool) {
+        let lower_key = ch.to_ascii_lowercase();
+        let is_upper_case = ch.is_uppercase();
+        let is_bracket_key = self.opts.input_method == ViInputMethod::Telex
+            && self.opts.bracket_transform
+            && matches!(ch, '[' | ']' | '{' | '}');
+        let is_rule_key = match self.opts.input_method {
+            ViInputMethod::Vni => ch.is_ascii_digit() || lower_key.is_ascii_alphabetic(),
+            ViInputMethod::Telex | ViInputMethod::SimpleTelex => {
+                lower_key.is_ascii_alphabetic() || is_bracket_key
+            }
+        };
+
+        if english_mode || !is_rule_key {
+            let app = self.make_appending(lower_key, is_upper_case);
+            self.composition.push(app);
+            return;
+        }
+
+        if is_bracket_key {
+            if let Some(last) = self.composition.last() {
+                let open_stroke = matches!(ch, '[' | '{');
+                let close_stroke = matches!(ch, ']' | '}');
+                let open_match = open_stroke
+                    && matches!(last.rule.key, '[' | '{')
+                    && matches!(last.rule.result, 'ơ' | 'Ơ');
+                let close_match = close_stroke
+                    && matches!(last.rule.key, ']' | '}')
+                    && matches!(last.rule.result, 'ư' | 'Ư');
+                if open_match || close_match {
+                    let last_id = last.id;
+                    let undo = Transformation {
+                        id: self.alloc_id(),
+                        target: Some(last_id),
+                        rule: Rule {
+                            key: '\0',
+                            effect_type: EffectType::MarkTransformation(Mark::Raw),
+                            effect_on: '\0',
+                            result: '\0',
+                        },
+                        is_upper_case: false,
+                    };
+                    self.composition.push(undo);
+                    return;
+                }
+            }
+            let (mapped, upper) = match ch {
+                '[' => ('ơ', false),
+                '{' => ('ơ', true),
+                ']' => ('ư', false),
+                '}' => ('ư', true),
+                _ => unreachable!(),
+            };
+            let mut app = self.make_appending(ch, upper);
+            app.rule.result = mapped;
+            app.rule.effect_on = mapped;
+            let mut refresh_src = self.composition.clone();
+            refresh_src.push(app.clone());
+            let refreshed = self.refresh_last_tone_target(&refresh_src);
+            self.composition.push(app);
+            self.composition.extend(refreshed);
+            return;
+        }
+
+        // Even with W2U disabled, `w` still acts as Horn mark transformation in Telex (`ow -> ơ`, `uw -> ư`, `aw -> ă`)!
+        let rules = applicable_rules_for(lower_key, self.opts.input_method);
+        let mut transformations: Vec<Transformation> = Vec::new();
+        let std_style = self.std_style();
+        let free_marking = self.opts.free_marking;
+
+        // Double typing `w + w -> w` when `w` produced `ư`.
+        if let Some(last) = self.composition.last() {
+            if last.rule.effect_type == EffectType::Appending
+                && last.rule.key == lower_key
+                && last.rule.key != last.rule.result
+            {
+                let last_id = last.id;
+                transformations.push(Transformation {
+                    id: self.alloc_id(),
+                    target: Some(last_id),
+                    rule: Rule {
+                        key: '\0',
+                        effect_type: EffectType::MarkTransformation(Mark::Raw),
+                        effect_on: '\0',
+                        result: '\0',
+                    },
+                    is_upper_case: false,
+                });
+            }
+        }
+
+        if transformations.is_empty() {
+            if let Some((target_id, rule)) = find_target(
+                &self.composition,
+                &rules,
+                std_style,
+                free_marking,
+                self.next_id,
+            ) {
+                let trans = Transformation {
+                    id: self.alloc_id(),
+                    target: Some(target_id),
+                    rule,
+                    is_upper_case,
+                };
+                transformations.push(trans);
+                if matches!(rule.effect_type, EffectType::MarkTransformation(_)) {
+                    let mut new_comp = self.composition.clone();
+                    new_comp.extend(transformations.iter().cloned());
+                    if !is_valid_composition(&new_comp, true) {
+                        if let Some((v_target, mut v_rule)) =
+                            find_target(&new_comp, &rules, std_style, free_marking, self.next_id)
+                        {
+                            v_rule.key = '\0';
+                            transformations.push(Transformation {
+                                id: self.alloc_id(),
+                                target: Some(v_target),
+                                rule: v_rule,
+                                is_upper_case: false,
+                            });
+                        }
+                    }
+                }
+            } else {
+                let cur_toneless =
+                    flatten(&self.composition, FlattenMode::VIETNAMESE_TONELESS_LOWER);
+                let mut handled_uho = false;
+                if matches_uh_o(&cur_toneless) {
+                    let (_, vo, _) = extract_cvc_trans(&self.composition);
+                    let vowels: Vec<&Transformation> = vo
+                        .iter()
+                        .filter(|t| t.rule.effect_type == EffectType::Appending)
+                        .collect();
+                    if let Some(v0) = vowels.first() {
+                        let v0_id = v0.id;
+                        let clear_eff = Transformation {
+                            id: self.alloc_id(),
+                            target: Some(v0_id),
+                            rule: Rule {
+                                key: '\0',
+                                effect_type: EffectType::MarkTransformation(Mark::None),
+                                effect_on: '\0',
+                                result: '\0',
+                            },
+                            is_upper_case: false,
+                        };
+                        let mut with_eff = self.composition.clone();
+                        with_eff.push(clear_eff.clone());
+                        if let Some((new_target, new_rule)) =
+                            find_target(&with_eff, &rules, std_style, free_marking, self.next_id)
+                        {
+                            if new_target != v0_id {
+                                transformations.push(clear_eff);
+                                transformations.push(Transformation {
+                                    id: self.alloc_id(),
+                                    target: Some(new_target),
+                                    rule: new_rule,
+                                    is_upper_case,
+                                });
+                                handled_uho = true;
+                            }
+                        }
+                    }
+                }
+
+                if !handled_uho {
+                    let undos = self.generate_undo_transformations(&rules);
+                    if !undos.is_empty() {
+                        transformations.extend(undos);
+                        let app = self.make_appending(lower_key, is_upper_case);
+                        transformations.push(app);
+                    }
+                }
+            }
+        }
+
+        if transformations.is_empty() {
+            let mut app = self.make_appending(lower_key, is_upper_case);
+            let can_apply_w2u = if self.opts.input_method == ViInputMethod::Telex {
+                match self.opts.w2u {
+                    W2uMode::Disabled => false,
+                    W2uMode::NonStart => !self.composition.is_empty(),
+                    W2uMode::Everywhere => true,
+                }
+            } else {
+                false
+            };
+            if can_apply_w2u && lower_key == 'w' {
+                app.rule.result = 'ư';
+                app.rule.effect_on = 'ư';
+            }
+            transformations.push(app);
+        }
+
+        let mut new_comp = self.composition.clone();
+        new_comp.extend(transformations.iter().cloned());
+        if let Some(virt) = self.apply_uow_shortcut(&new_comp) {
+            transformations.push(virt);
+        }
+
+        let mut refresh_src = self.composition.clone();
+        refresh_src.extend(transformations.iter().cloned());
+        let refreshed = self.refresh_last_tone_target(&refresh_src);
+        transformations.extend(refreshed);
+
+        self.composition.extend(transformations);
+    }
+
+    pub(super) fn should_fallback_to_english(&self, check_vn_rune: bool) -> bool {
+        if !self.opts.auto_non_vn_restore {
+            return false;
+        }
+        let vn_seq = flatten(&self.composition, FlattenMode::VIETNAMESE_LOWER);
+        if vn_seq.is_empty() {
+            return false;
+        }
+        if self.opts.dd_free_style
+            && !has_any_vietnamese_vowel(&vn_seq)
+            && (vn_seq.ends_with('d') || vn_seq.contains('đ'))
+        {
+            return false;
+        }
+        if check_vn_rune && !has_any_vietnamese_rune(&vn_seq) {
+            return false;
+        }
+        if self.opts.spell_check_with_dicts && has_dict_prefix_in(self.dict, &vn_seq) {
+            return false;
+        }
+        !is_valid_composition(&self.composition, false)
+    }
+
+    fn must_fallback_to_english(&self) -> bool {
+        if !self.opts.auto_non_vn_restore {
+            return false;
+        }
+        let vn_seq = flatten(&self.composition, FlattenMode::VIETNAMESE_LOWER);
+        if vn_seq.is_empty() {
+            return false;
+        }
+        // `key_processor.cpp:488`: `dd` is preserved even in non-dictionary sequences when `ddFreeStyle` is on!
+        if self.opts.dd_free_style && vn_seq.contains('đ') {
+            return false;
+        }
+        if self.opts.spell_check_with_dicts {
+            return !is_dict_word_in(self.dict, &vn_seq);
+        }
+        !is_valid_composition(&self.composition, true)
+    }
+
+    pub(super) fn preedit_string(&self) -> String {
+        if self.should_fallback_to_english(true) {
+            flatten(&self.composition, FlattenMode::ENGLISH)
+        } else {
+            flatten(&self.composition, FlattenMode::VIETNAMESE)
+        }
+    }
+}
+
+/// Simulates typing `raw_keys` in `fcitx5-lotus` using default Lotus options.
+pub fn simulate_lotus_word(raw_keys: &str) -> LotusSimulation {
+    simulate_lotus_word_with_options(raw_keys, LotusOptions::default())
+}
+
+/// Simulates typing `raw_keys` in `fcitx5-lotus` under explicit `LotusOptions`.
+pub fn simulate_lotus_word_with_options(raw_keys: &str, opts: LotusOptions) -> LotusSimulation {
+    let dict = resolve_default_vi_syllables();
+    simulate_lotus_word_with_dict(raw_keys, opts, &dict)
+}
+
+/// Simulates typing `raw_keys` in `fcitx5-lotus` against an explicit syllable authority slice.
+pub fn simulate_lotus_word_with_dict(
+    raw_keys: &str,
+    opts: LotusOptions,
+    dict: &[Box<str>],
+) -> LotusSimulation {
+    let mut eng = LotusSimEngine::with_options(opts, dict);
+    for ch in raw_keys.chars() {
+        let english_mode = eng.should_fallback_to_english(false);
+        eng.process_key(ch, english_mode);
+    }
+
+    let preedit_before_break = eng.preedit_string();
+    let screen_chars = preedit_before_break.chars().count();
+
+    let (committed_at_break, needs_uinput_restore_on_break) =
+        if has_any_vietnamese_rune(&preedit_before_break) && eng.must_fallback_to_english() {
+            let restored = flatten(&eng.composition, FlattenMode::ENGLISH);
+            let diff = restored != preedit_before_break;
+            (restored, diff)
+        } else {
+            (preedit_before_break.clone(), false)
+        };
+
+    let committed_lower = committed_at_break.to_lowercase();
+    let is_valid_vietnamese = is_dict_word_in(dict, &committed_lower);
+    let is_composed_vietnamese = has_any_vietnamese_rune(&committed_at_break);
+
+    LotusSimulation {
+        raw_keys: raw_keys.to_string(),
+        preedit_before_break,
+        committed_at_break,
+        screen_chars,
+        needs_uinput_restore_on_break,
+        is_valid_vietnamese,
+        is_composed_vietnamese,
+    }
+}
+

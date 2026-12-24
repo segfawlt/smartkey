@@ -2,11 +2,18 @@
 
 ## Workspace Architecture
 
-- `crates/smartkey-core` — Pure-Rust Layer 1 typo scorer (`LatinScorer` / `PackLexicon`, compressed FST + Damerau–Levenshtein + multiset rescue), `.skdict` v3 `PackBuilder` + `LexiconRegistry`, Layer 2 deterministic shadow-buffer learner (`SmartKeySession`), Vietnamese Telex simulator & typo rescue (`vi_telex` with runtime Lotus dict authority), day-partitioned event logger (`event_log`), and comment-preserving `toml_edit` `RuleStore`.
-- `crates/smartkey-ffi` — Panic-safe `extern "C"` ABI (`include/smartkey.h`) statically linked into the Fcitx5 addon and portable to Android `HeliBoard` JNI.
-- `crates/smartkey-cli` — User control CLI (`smartkey`, aliased as `smartkeyctl`) and developer pack/evaluation builder (`smartkey-dev`: `eval`, `build-pack`, `build-lexicon`).
-- `adapters/fcitx5-smartkey` — C++20 `fcitx5` module addon (`Category=Module`) installed user-locally to `~/.local/lib/fcitx5/libsmartkey.so` and `~/.local/share/fcitx5/addon/smartkey.conf`, routing `keyboard-*` layouts by `InputMethodEntry::languageCode()`.
-- `dicts/` — Language pack recipes (`pack.toml`, `rules.toml`, and curated dictionary/slang/shorthand/proper-noun overlays). English & Vietnamese fallback packs embedded (v3) in `crates/smartkey-core/assets/{en_lexicon,vi_lexicon}.skdict`, fully overridable by installed `.skdict` packs; Tier A packs (`es`, `fr`, etc.) built via `smartkey-dev build-pack`. (`data/sources/` is the gitignored upstream fetch cache.)
+- `crates/smartkey-core`: pure-Rust kernel (`src/kernel/`) and language modules (`src/langs/latin/scorer/`, `src/langs/vi/vi_telex/`) for Layer 1 scoring, Layer 2 learning, event logging, and `toml_edit` `RuleStore`.
+- `crates/smartkey-packgen`: offline `.skdict` v3 pack builder, FST compiler, neural/GBDT trainers, and checksum-verified archive extractor.
+- `crates/smartkey-adapter-kit`: shared XDG private directory helpers, app/field classification, and redacted JSONL `FlightRecorder` diagnostics.
+- `crates/smartkey-ffi`: panic-safe `extern "C"` ABI (`include/smartkey.h`) statically linked into native IME adapters.
+- `crates/smartkey-ui`: shared snapshot loader, transactional `StoreOp` runner, labels, and bounded subprocess helpers for TUI and GUI.
+- `crates/smartkey-cli`: control CLI (`smartkey`, alias `smartkeyctl`), Ratatui TUI (`smartkey tui`), and pack/eval builder (`smartkey-dev`).
+- `crates/smartkey-gui`: standalone `iced` desktop companion app (`crates/smartkey-gui/Cargo.toml`).
+- `adapters/fcitx5-smartkey`: C++20 `fcitx5` module addon installed under `~/.local/lib/fcitx5/` and `~/.local/share/fcitx5/addon/smartkey.conf`.
+- `adapters/ibus-smartkey`: experimental C++20 IBus engine adapter for GNOME Wayland/X11 (Latin-only).
+- `adapters/android-fcitx5`: Android `fcitx5-android` plugin adapter built with CMake and `cargo-ndk`.
+- `adapters/windows-smartkey`: experimental Windows TSF adapter crate (`smartkey-tsf`).
+- `dicts/`: language pack recipes and curated overlays; fallback v3 packs live in `crates/smartkey-core/assets/{en_lexicon,vi_lexicon}.skdict`.
 
 ## Build, Test & Verification Commands
 
@@ -49,7 +56,7 @@ After completing and verifying a development iteration on `main` (in the primary
 ## Domain & Packaging Invariants
 
 - **XDG / Fcitx5 Path Contract:** Keep user-local install paths aligned with Fcitx5 `StandardPaths` and XDG (`~/.local/bin/smartkey`, `~/.local/lib/fcitx5/libsmartkey.so`, `~/.local/share/fcitx5/addon/smartkey.conf`, `~/.local/share/smartkey/dicts/{en,vi}.skdict`, `~/.config/smartkey/rules.toml`, `~/.local/state/smartkey/`).
-- **Zero False-Positive Guardrails:** Changes to `crates/smartkey-core/src/scorer.rs`, `casing.rs`, or `vi_telex.rs` must preserve English and Vietnamese valid-word shields (`corpus_eval`, `learning_eval`, `vi_lotus_eval`).
+- **Zero False-Positive Guardrails:** Changes to `crates/smartkey-core/src/langs/latin/scorer/`, `crates/smartkey-core/src/kernel/casing.rs`, or `crates/smartkey-core/src/langs/vi/vi_telex/` must preserve English and Vietnamese valid-word shields (`corpus_eval`, `learning_eval`, `vi_lotus_eval`).
 - **Moving the Repository Checkout:** If the repository folder is moved on disk, delete `adapters/fcitx5-smartkey/build/` once before running `install-local.sh` so CMake regenerates its cached absolute source path.
 
 ## Documentation Hygiene (`docs/`)
