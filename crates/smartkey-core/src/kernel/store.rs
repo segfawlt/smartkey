@@ -922,20 +922,160 @@ pub struct CompiledRules {
     pub snippets: BTreeMap<String, String>,
 }
 
+trait StrPairKey {
+    fn key(&self) -> (&str, &str);
+}
+
+impl StrPairKey for (String, String) {
+    #[inline]
+    fn key(&self) -> (&str, &str) {
+        (self.0.as_str(), self.1.as_str())
+    }
+}
+
+impl StrPairKey for (&str, &str) {
+    #[inline]
+    fn key(&self) -> (&str, &str) {
+        *self
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn StrPairKey + 'a> for (String, String) {
+    #[inline]
+    fn borrow(&self) -> &(dyn StrPairKey + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn StrPairKey + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for dyn StrPairKey + '_ {}
+
+impl PartialOrd for dyn StrPairKey + '_ {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn StrPairKey + '_ {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
+trait StrTripleKey {
+    fn key(&self) -> (&str, &str, &str);
+}
+
+impl StrTripleKey for (String, String, String) {
+    #[inline]
+    fn key(&self) -> (&str, &str, &str) {
+        (self.0.as_str(), self.1.as_str(), self.2.as_str())
+    }
+}
+
+impl StrTripleKey for (&str, &str, &str) {
+    #[inline]
+    fn key(&self) -> (&str, &str, &str) {
+        *self
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn StrTripleKey + 'a> for (String, String, String) {
+    #[inline]
+    fn borrow(&self) -> &(dyn StrTripleKey + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn StrTripleKey + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for dyn StrTripleKey + '_ {}
+
+impl PartialOrd for dyn StrTripleKey + '_ {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn StrTripleKey + '_ {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
+trait OptStrTripleKey {
+    fn key(&self) -> (Option<&str>, &str, &str);
+}
+
+impl OptStrTripleKey for (Option<String>, String, String) {
+    #[inline]
+    fn key(&self) -> (Option<&str>, &str, &str) {
+        (self.0.as_deref(), self.1.as_str(), self.2.as_str())
+    }
+}
+
+impl OptStrTripleKey for (Option<&str>, &str, &str) {
+    #[inline]
+    fn key(&self) -> (Option<&str>, &str, &str) {
+        *self
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn OptStrTripleKey + 'a> for (Option<String>, String, String) {
+    #[inline]
+    fn borrow(&self) -> &(dyn OptStrTripleKey + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn OptStrTripleKey + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for dyn OptStrTripleKey + '_ {}
+
+impl PartialOrd for dyn OptStrTripleKey + '_ {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn OptStrTripleKey + '_ {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
 impl CompiledRules {
     /// Returns true if `(typed_lower, candidate_lower)` is permanently blocked for `lang`
     /// (matching either a language-scoped `Some(lang)` entry or a legacy global `None` entry).
     #[inline]
     pub fn is_blocklisted_for(&self, lang: &str, typed_lower: &str, candidate_lower: &str) -> bool {
-        self.scoped_blocklist.contains(&(
-            None,
-            typed_lower.to_string(),
-            candidate_lower.to_string(),
-        )) || self.scoped_blocklist.contains(&(
-            Some(lang.to_string()),
-            typed_lower.to_string(),
-            candidate_lower.to_string(),
-        ))
+        self.scoped_blocklist
+            .contains(&(None, typed_lower, candidate_lower) as &dyn OptStrTripleKey)
+            || self
+                .scoped_blocklist
+                .contains(&(Some(lang), typed_lower, candidate_lower) as &dyn OptStrTripleKey)
     }
 }
 
@@ -1359,14 +1499,15 @@ fn merge_f32_map_three_way(
     for k in keys {
         let b = base.get(k).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
         let l = local.get(k).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
-        if (l - b).abs() < f32::EPSILON {
-            if !local.contains_key(k) && base.contains_key(k) {
-                out.remove(k);
+        if !local.contains_key(k) && base.contains_key(k) {
+            if let (Some(&bv), Some(&dv)) = (base.get(k), disk.get(k)) {
+                if bv.is_finite() && dv.is_finite() && (dv - bv).abs() <= 1e-6 {
+                    out.remove(k);
+                }
             }
             continue;
         }
-        if !local.contains_key(k) && base.contains_key(k) {
-            out.remove(k);
+        if (l - b).abs() < f32::EPSILON {
             continue;
         }
         let d = disk.get(k).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
@@ -1647,11 +1788,14 @@ struct CoalescedFlushState {
     last_error: Option<String>,
 }
 
+type FlushAttemptResult = std::thread::Result<io::Result<Option<(LearnerState, Option<FileStamp>)>>>;
+
 impl CoalescedFlushState {
     fn finish_flush_generation(
         &mut self,
         target_gen: u64,
-        result: std::thread::Result<io::Result<Option<(LearnerState, Option<FileStamp>)>>>,
+        failed_snapshot: Option<(LearnerState, LearnerState)>,
+        result: FlushAttemptResult,
     ) {
         match result {
             Ok(Ok(Some(merged))) => {
@@ -1664,9 +1808,23 @@ impl CoalescedFlushState {
             Ok(Ok(None)) => {}
             Ok(Err(e)) => {
                 self.last_error = Some(e.to_string());
+                if let Some((fb, fl)) = failed_snapshot {
+                    if let Some((existing_base, _)) = self.pending_snapshot.as_mut() {
+                        *existing_base = fb;
+                    } else {
+                        self.pending_snapshot = Some((fb, fl));
+                    }
+                }
             }
             Err(_) => {
                 self.last_error = Some("flush worker panicked".to_string());
+                if let Some((fb, fl)) = failed_snapshot {
+                    if let Some((existing_base, _)) = self.pending_snapshot.as_mut() {
+                        *existing_base = fb;
+                    } else {
+                        self.pending_snapshot = Some((fb, fl));
+                    }
+                }
             }
         }
         self.in_flight_gen = None;
@@ -1715,7 +1873,10 @@ impl FlushWorker {
                 };
 
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _flock = lock_path.as_deref().and_then(RuleStore::acquire_lock_file_at);
+                    let _flock = match lock_path.as_deref() {
+                        Some(lp) => Some(RuleStore::acquire_lock_file_at_result(lp)?),
+                        None => None,
+                    };
                     let skip_stale = {
                         let (lock, _) = &*worker_shared;
                         let guard = match lock.lock() {
@@ -1730,12 +1891,17 @@ impl FlushWorker {
                     Self::flush_one_unlocked(&state_path, &base, &local).map(Some)
                 }));
 
+                let failed_snapshot = if matches!(&result, Ok(Err(_)) | Err(_)) {
+                    Some((base, local))
+                } else {
+                    None
+                };
                 let (lock, cvar) = &*worker_shared;
                 let mut guard = match lock.lock() {
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                guard.finish_flush_generation(target_gen, result);
+                guard.finish_flush_generation(target_gen, failed_snapshot, result);
                 cvar.notify_all();
             })?;
         Ok(Self {
@@ -1763,7 +1929,9 @@ impl FlushWorker {
                     }
                 }
             }
-            _ => LearnerState::default(),
+            Ok(_) => LearnerState::default(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => LearnerState::default(),
+            Err(e) => return Err(e),
         };
         let merged = merge_learner_state_three_way(base, local, &disk);
         let bytes = serde_json::to_vec(&merged).map_err(io::Error::other)?;
@@ -1880,9 +2048,11 @@ pub struct RuleStore {
     state_path: Option<PathBuf>,
     lock_path: Option<PathBuf>,
     lock_depth: usize,
+    #[cfg(feature = "lang-vi")]
     lotus_conf_path: Option<PathBuf>,
     last_rules_stamp: Option<FileStamp>,
     last_state_stamp: Option<FileStamp>,
+    #[cfg(feature = "lang-vi")]
     last_lotus_conf_stamp: Option<FileStamp>,
     #[cfg(feature = "lang-vi")]
     lotus_options: LotusOptions,
@@ -1948,9 +2118,11 @@ impl RuleStore {
             state_path: None,
             lock_path: None,
             lock_depth: 0,
+            #[cfg(feature = "lang-vi")]
             lotus_conf_path: None,
             last_rules_stamp: None,
             last_state_stamp: None,
+            #[cfg(feature = "lang-vi")]
             last_lotus_conf_stamp: None,
             #[cfg(feature = "lang-vi")]
             lotus_options: LotusOptions::default(),
@@ -1988,9 +2160,11 @@ impl RuleStore {
             state_path: None,
             lock_path: None,
             lock_depth: 0,
+            #[cfg(feature = "lang-vi")]
             lotus_conf_path: None,
             last_rules_stamp: None,
             last_state_stamp: None,
+            #[cfg(feature = "lang-vi")]
             last_lotus_conf_stamp: None,
             #[cfg(feature = "lang-vi")]
             lotus_options: LotusOptions::default(),
@@ -2081,6 +2255,7 @@ impl RuleStore {
 
         // Discover sibling `$XDG_CONFIG_HOME/fcitx5/conf/lotus.conf` relative to `rules_path`
         // (`$XDG_CONFIG_HOME/smartkey/rules.toml`) without reading `$HOME` implicitly.
+        #[cfg(feature = "lang-vi")]
         let lotus_conf_path = rules_path
             .parent()
             .and_then(|p| p.parent())
@@ -2096,6 +2271,7 @@ impl RuleStore {
             _ => (LotusOptions::default(), None),
         };
         #[cfg(not(feature = "lang-vi"))]
+        #[cfg(feature = "lang-vi")]
         let last_lotus_conf_stamp = lotus_conf_path
             .as_deref()
             .filter(|lp| lp.exists())
@@ -2106,9 +2282,11 @@ impl RuleStore {
             state_path: Some(state_path),
             lock_path,
             lock_depth: 0,
+            #[cfg(feature = "lang-vi")]
             lotus_conf_path,
             last_rules_stamp,
             last_state_stamp,
+            #[cfg(feature = "lang-vi")]
             last_lotus_conf_stamp,
             #[cfg(feature = "lang-vi")]
             lotus_options,
@@ -2199,6 +2377,7 @@ impl RuleStore {
         state.migrate_legacy_unfixed_unknowns();
         state.prune_expired_staged(current_epoch_ms(), compiled.learning.staged_ttl_days);
 
+        #[cfg(feature = "lang-vi")]
         let lotus_conf_path = rules_path
             .parent()
             .and_then(|p| p.parent())
@@ -2214,6 +2393,7 @@ impl RuleStore {
             _ => (LotusOptions::default(), None),
         };
         #[cfg(not(feature = "lang-vi"))]
+        #[cfg(feature = "lang-vi")]
         let last_lotus_conf_stamp = lotus_conf_path
             .as_deref()
             .filter(|lp| lp.exists())
@@ -2233,9 +2413,11 @@ impl RuleStore {
             },
             lock_path: None,
             lock_depth: 0,
+            #[cfg(feature = "lang-vi")]
             lotus_conf_path,
             last_rules_stamp: FileStamp::of(&rules_path),
             last_state_stamp: FileStamp::of(&state_path),
+            #[cfg(feature = "lang-vi")]
             last_lotus_conf_stamp,
             #[cfg(feature = "lang-vi")]
             lotus_options,
@@ -3028,24 +3210,20 @@ impl RuleStore {
         atomic_write_bytes(rules_path, preset.initial_toml().as_bytes())
     }
 
-    fn acquire_lock_file_at(lp: &Path) -> Option<fs::File> {
+    fn acquire_lock_file_at_result(lp: &Path) -> io::Result<fs::File> {
         if let Some(parent) = lp.parent().filter(|p| !p.as_os_str().is_empty()) {
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                let mut builder = fs::DirBuilder::new();
-                builder.recursive(true).mode(0o700);
-                builder.create(parent).ok()?;
-            }
+            crate::event_log::ensure_private_owner_dir(parent)?;
             #[cfg(not(unix))]
-            {
-                let _ = fs::create_dir_all(parent);
-            }
+            fs::create_dir_all(parent)?;
         }
         #[cfg(unix)]
         if let Ok(meta) = fs::symlink_metadata(lp) {
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return None;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing non-regular or symlinked lock file: {}", lp.display()),
+                ));
             }
         }
         let mut opts = OpenOptions::new();
@@ -3055,14 +3233,18 @@ impl RuleStore {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600).custom_flags(crate::event_log::unix_o_nofollow());
         }
-        let file = opts.open(lp).ok()?;
+        let file = opts.open(lp)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
-        file.lock().ok()?;
-        Some(file)
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn acquire_lock_file_at(lp: &Path) -> Option<fs::File> {
+        Self::acquire_lock_file_at_result(lp).ok()
     }
 
     fn acquire_file_lock(&self) -> Option<fs::File> {
@@ -3071,6 +3253,37 @@ impl RuleStore {
         }
         let lp = self.lock_path.as_ref()?;
         Self::acquire_lock_file_at(lp)
+    }
+
+    /// Executes `f` under an exclusive advisory file lock on `<config_dir>/.smartkey.lock`,
+    /// returning an `io::Error` if the lock file cannot be safely opened or locked.
+    pub fn try_with_file_lock<T>(&mut self, f: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
+        struct LockDepthGuard<'a> {
+            store: &'a mut RuleStore,
+            _file_guard: Option<fs::File>,
+        }
+        impl Drop for LockDepthGuard<'_> {
+            fn drop(&mut self) {
+                self.store.lock_depth = self.store.lock_depth.saturating_sub(1);
+            }
+        }
+        if self.lock_depth == 0 && self.flush_policy == FlushPolicy::Deferred {
+            let _ = self.flush_now();
+        }
+        let file_guard = if self.lock_depth == 0 {
+            match self.lock_path.as_deref() {
+                Some(lp) => Some(Self::acquire_lock_file_at_result(lp)?),
+                None => None,
+            }
+        } else {
+            None
+        };
+        self.lock_depth += 1;
+        let guard = LockDepthGuard {
+            store: self,
+            _file_guard: file_guard,
+        };
+        f(guard.store)
     }
 
     /// Executes `f` under an exclusive advisory file lock on `<config_dir>/.smartkey.lock`.
@@ -6747,7 +6960,7 @@ impl<'a> LangRuleView<'a> {
         self.store
             .compiled
             .context_corrections
-            .get(&(prev_lower.to_string(), typed_lower.to_string()))
+            .get(&(prev_lower, typed_lower) as &dyn StrPairKey)
             .map(String::as_str)
     }
 
@@ -6841,17 +7054,17 @@ impl UserRuleView for LangRuleView<'_> {
     }
 
     fn is_undo_shielded(&self, lower_word: &str) -> bool {
-        let key = (self.lang.to_string(), lower_word.to_string());
+        let key = &(self.lang, lower_word) as &dyn StrPairKey;
         if self.session_id == 0 {
-            if self.store.session_shielded_words.contains(&key) {
+            if self.store.session_shielded_words.contains(key) {
                 return true;
             }
         } else if let Some(slot) = self.store.session_slots.get(&self.session_id) {
-            if slot.session_shielded_words.contains(&key) {
+            if slot.session_shielded_words.contains(key) {
                 return true;
             }
         }
-        self.store.undo_shielded_words.contains(&key)
+        self.store.undo_shielded_words.contains(key)
     }
 
     fn is_pair_blocked(&self, typed_lower: &str, candidate_lower: &str) -> bool {
@@ -6859,16 +7072,15 @@ impl UserRuleView for LangRuleView<'_> {
             if self
                 .store
                 .session_blocked_pairs
-                .contains(&(typed_lower.to_string(), candidate_lower.to_string()))
+                .contains(&(typed_lower, candidate_lower) as &dyn StrPairKey)
             {
                 return true;
             }
         } else if let Some(slot) = self.store.session_slots.get(&self.session_id) {
-            if slot.session_blocked_pairs.contains(&(
-                self.lang.to_string(),
-                typed_lower.to_string(),
-                candidate_lower.to_string(),
-            )) {
+            if slot
+                .session_blocked_pairs
+                .contains(&(self.lang, typed_lower, candidate_lower) as &dyn StrTripleKey)
+            {
                 return true;
             }
         }
@@ -8423,7 +8635,7 @@ fomr = \"from\"
             assert!(guard.last_error.is_some());
             // When older in-flight g=1 completes Ok(Ok(Some(_))), flushed_gen must reach 2
             // and the error from g=2 must NOT be cleared.
-            guard.finish_flush_generation(1, Ok(Ok(Some((LearnerState::default(), None)))));
+            guard.finish_flush_generation(1, None, Ok(Ok(Some((LearnerState::default(), None)))));
             assert_eq!(guard.flushed_gen, 2);
             assert!(guard.last_error.is_some());
         }

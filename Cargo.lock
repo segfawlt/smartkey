@@ -1487,6 +1487,7 @@ version = "0.4.2"
 dependencies = [
  "fst",
  "levenshtein_automata",
+ "libc",
  "proptest",
  "serde",
  "serde_json",

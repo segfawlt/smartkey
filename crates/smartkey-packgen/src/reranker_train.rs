@@ -100,7 +100,7 @@ fn build_node(
     bound_min: f32,
     bound_max: f32,
     nodes: &mut Vec<FlatNode>,
-) -> u16 {
+) -> Result<u16, String> {
     let mut sum_g = 0.0f64;
     let mut sum_h = 0.0f64;
     for &idx in indices.iter() {
@@ -109,7 +109,8 @@ fn build_node(
     }
     let l2 = input.cfg.l2_reg as f64;
     let parent_leaf = leaf_value(sum_g, sum_h, l2, bound_min, bound_max);
-    let my_idx = nodes.len() as u16;
+    let my_idx = u16::try_from(nodes.len())
+        .map_err(|_| format!("reranker tree node count exceeds u16::MAX ({})", nodes.len()))?;
 
     if depth >= input.cfg.max_depth
         || indices.len() < 4
@@ -121,7 +122,7 @@ fn build_node(
             left_child: 0,
             right_child: 0,
         });
-        return my_idx;
+        return Ok(my_idx);
     }
 
     let parent_obj = quadratic_obj(sum_g, sum_h, l2, parent_leaf);
@@ -186,7 +187,7 @@ fn build_node(
             left_child: 0,
             right_child: 0,
         });
-        return my_idx;
+        return Ok(my_idx);
     };
 
     // Partition `indices` in-place around `best_thresh`.
@@ -204,7 +205,7 @@ fn build_node(
             left_child: 0,
             right_child: 0,
         });
-        return my_idx;
+        return Ok(my_idx);
     }
 
     let mono = FEATURE_MONOTONICITY[f_idx];
@@ -218,24 +219,47 @@ fn build_node(
         (bound_min, bound_max, bound_min, bound_max)
     };
 
+    let feat_i8 = i8::try_from(f_idx)
+        .map_err(|_| format!("feature index {f_idx} exceeds i8::MAX"))?;
     nodes.push(FlatNode {
-        feature_idx: f_idx as i8,
+        feature_idx: feat_i8,
         threshold_or_leaf: best_thresh,
         left_child: 0,
         right_child: 0,
     });
     let (left_slice, right_slice) = indices.split_at_mut(split_at);
-    let left_child = build_node(input, left_slice, depth + 1, l_min, l_max, nodes);
-    let right_child = build_node(input, right_slice, depth + 1, r_min, r_max, nodes);
+    let left_child = build_node(input, left_slice, depth + 1, l_min, l_max, nodes)?;
+    let right_child = build_node(input, right_slice, depth + 1, r_min, r_max, nodes)?;
     nodes[my_idx as usize].left_child = left_child;
     nodes[my_idx as usize].right_child = right_child;
-    my_idx
+    Ok(my_idx)
 }
 
 pub fn train_monotonic_gbdt(
     samples: &[(FeatureVec, bool)],
     cfg: &TrainConfig,
 ) -> Result<(MonotonicGbdt, TrainMetrics), String> {
+    if cfg.max_depth == 0 || cfg.max_depth > MAX_DEPTH {
+        return Err(format!(
+            "invalid reranker max_depth {} (expected 1..={MAX_DEPTH})",
+            cfg.max_depth
+        ));
+    }
+    if cfg.num_trees == 0 {
+        return Err("invalid reranker num_trees 0 (expected >= 1)".to_string());
+    }
+    if !cfg.learning_rate.is_finite() || cfg.learning_rate <= 0.0 {
+        return Err(format!(
+            "invalid reranker learning_rate {} (expected finite > 0.0)",
+            cfg.learning_rate
+        ));
+    }
+    if !cfg.max_leaf_abs.is_finite() || cfg.max_leaf_abs <= 0.0 {
+        return Err(format!(
+            "invalid reranker max_leaf_abs {} (expected finite > 0.0)",
+            cfg.max_leaf_abs
+        ));
+    }
     if samples.is_empty() {
         return Err("cannot train monotonic GBDT with zero samples".to_string());
     }
@@ -288,7 +312,7 @@ pub fn train_monotonic_gbdt(
             -cfg.max_leaf_abs,
             cfg.max_leaf_abs,
             &mut nodes,
-        );
+        )?;
         let tree = MonotonicTree { nodes };
         for (i, (feat, _)) in samples.iter().enumerate() {
             logits[i] += cfg.learning_rate * tree.eval(feat);
@@ -312,10 +336,14 @@ pub fn train_monotonic_gbdt(
         0.0
     };
     let calibrated_base = (base_score + asym_shift).clamp(-4.0, 4.0);
+    let max_depth = u8::try_from(cfg.max_depth)
+        .map_err(|_| format!("max_depth {} exceeds u8::MAX", cfg.max_depth))?;
+    let num_features = u8::try_from(NUM_FEATURES)
+        .map_err(|_| format!("NUM_FEATURES {NUM_FEATURES} exceeds u8::MAX"))?;
     let model = MonotonicGbdt {
         version: RERANKER_VERSION,
-        max_depth: cfg.max_depth as u8,
-        num_features: NUM_FEATURES as u8,
+        max_depth,
+        num_features,
         base_score: calibrated_base,
         learning_rate: cfg.learning_rate,
         trees,

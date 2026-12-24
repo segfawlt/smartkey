@@ -10,9 +10,11 @@ pub use langs::latin::scorer;
 #[cfg(feature = "lang-vi")]
 pub use langs::vi::vi_telex;
 
+pub use casing::project_shorthand_case;
 pub use dict_fetch::{
     create_exclusive_staging_file, download_https_verified_with_sidecar,
-    parse_sha256_checksum_text, sha256_bytes, sha256_hex, stage_local_file_exclusive,
+    parse_sha256_checksum_text, sha256_bytes, sha256_hex, sha256_reader, sha256_reader_hex,
+    stage_local_file_exclusive, Sha256,
 };
 pub use event_log::{
     default_config_dir, default_state_log_dir, parse_trace_filename_days, resolve_home_dir,
@@ -51,7 +53,7 @@ pub use types::{
 #[cfg(feature = "lang-vi")]
 pub use vi_telex::{
     has_any_vietnamese_rune, is_impossible_standalone_vi_syllable, is_vietnamese_dict_word,
-    is_vietnamese_slang_word, lookup_vietnamese_shorthand, project_shorthand_case,
+    is_vietnamese_slang_word, lookup_vietnamese_shorthand,
     rescue_telex_typo, rescue_telex_typo_with_options, resolve_lotus_dict_path,
     simulate_lotus_word, simulate_lotus_word_with_options, LotusOptions, LotusSimulation,
     TelexRescue, ViInputMethod, W2uMode,

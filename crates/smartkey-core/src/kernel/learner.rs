@@ -316,6 +316,7 @@ fn clear_pair_rejection(
 ///   the rest of the session.
 /// - `2x`: Permanently promotes `typed` to `personal_dict` in `rules.toml` (or downgrades uppercase
 ///   `personal_dict` canonical casing on case-only rejections).
+///
 /// Demotes/removes a machine-learned `[corrections]` or `[context_corrections]` rule when its
 /// recorded `undos` strictly exceed its recorded `hits`.
 fn maybe_demote_misfiring_machine_rule(

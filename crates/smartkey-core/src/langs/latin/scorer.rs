@@ -323,11 +323,7 @@ impl LatinScorer {
     }
 
     pub const fn thresholds(aggr: Aggressiveness) -> (f32, f32) {
-        match aggr {
-            Aggressiveness::Conservative => (0.24, 0.09),
-            Aggressiveness::Balanced => (0.14, 0.05),
-            Aggressiveness::Aggressive => (0.06, 0.03),
-        }
+        aggr.thresholds()
     }
 
     /// Collects Step 5 candidate `(cand_lower, FeatureVec)` pairs using the exact runtime
@@ -795,7 +791,7 @@ impl LatinScorer {
                     let projected = {
                         #[cfg(feature = "lang-vi")]
                         {
-                            crate::vi_telex::project_shorthand_case(&core, expanded, cap_initial)
+                            crate::casing::project_shorthand_case(&core, expanded, cap_initial)
                         }
                         #[cfg(not(feature = "lang-vi"))]
                         {

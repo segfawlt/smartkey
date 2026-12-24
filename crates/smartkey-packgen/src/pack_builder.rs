@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fst::MapBuilder;
 use serde::Deserialize;
@@ -10,8 +11,10 @@ use toml_edit::DocumentMut;
 
 use crate::lint::{lint_proper_nouns, PROPER_NOUN_MIN_CASE_GAP};
 use smartkey_core::dict_fetch::{
-    run_curl_to_path, sha256_bytes, sha256_hex, validate_https_url,
+    run_curl_to_path, sha256_bytes, sha256_hex, sha256_reader_hex, validate_https_url,
 };
+#[cfg(unix)]
+use smartkey_core::event_log::unix_o_nofollow;
 use smartkey_core::keyboard::ascii_letter_mask;
 use smartkey_core::lexicon::{
     resolve_vi_syllable_index, serialize_skdict_v3, LanguageRules, PackHeader, PackLexicon,
@@ -393,21 +396,160 @@ fn parse_tar_octal_or_base256(field: &[u8]) -> Result<u64, String> {
     u64::from_str_radix(s, 8).map_err(|e| format!("invalid tar octal size {s:?}: {e}"))
 }
 
+const MAX_EXTRACTED_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
+static STAGE_NONCE: AtomicU64 = AtomicU64::new(1);
+
+struct StagedFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl StagedFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("staged path already disarmed")
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for StagedFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn ensure_not_symlink(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "refusing to overwrite or read symlink path {}",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("failed to stat {}: {e}", path.display())),
+    }
+}
+
+fn create_exclusive_staging_file(
+    dest_file_path: &Path,
+) -> Result<(fs::File, StagedFileGuard), String> {
+    let parent = dest_file_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create staging dir {}: {e}", parent.display()))?;
+    let base_name = dest_file_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("packgen");
+    let pid = std::process::id();
+
+    for _ in 0..64 {
+        let nonce = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+        let stage_path = parent.join(format!(".{base_name}.stage.{pid}.{nonce}"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(unix_o_nofollow());
+        }
+        match opts.open(&stage_path) {
+            Ok(file) => return Ok((file, StagedFileGuard::new(stage_path))),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to create staging file {}: {e}",
+                    stage_path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "failed to allocate unique staging file for {}",
+        dest_file_path.display()
+    ))
+}
+
+fn open_regular_file_nofollow(path: &Path) -> Result<fs::File, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "refusing to read non-regular or symlink path {}",
+            path.display()
+        ));
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(unix_o_nofollow());
+    }
+    opts.open(path)
+        .map_err(|e| format!("failed to open {}: {e}", path.display()))
+}
+
+fn sha256_file_hex(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let file = open_regular_file_nofollow(path)?;
+    let len = file
+        .metadata()
+        .map_err(|e| format!("failed to inspect {}: {e}", path.display()))?
+        .len();
+    if len > max_bytes {
+        return Err(format!(
+            "file {} exceeds max allowed size ({len} > {max_bytes} bytes)",
+            path.display()
+        ));
+    }
+    sha256_reader_hex(file.take(max_bytes.saturating_add(1)))
+        .map_err(|e| format!("failed to hash {}: {e}", path.display()))
+}
+
 fn extract_tar_gz_member(
     tar_gz_path: &Path,
     suffix: &str,
     dest_file_path: &Path,
     src_name: &str,
 ) -> Result<(), String> {
+    extract_tar_gz_member_with_limit(
+        tar_gz_path,
+        suffix,
+        dest_file_path,
+        src_name,
+        MAX_EXTRACTED_SOURCE_BYTES,
+    )
+}
+
+#[doc(hidden)]
+pub fn extract_tar_gz_member_with_limit(
+    tar_gz_path: &Path,
+    suffix: &str,
+    dest_file_path: &Path,
+    src_name: &str,
+    max_bytes: u64,
+) -> Result<(), String> {
     if suffix.is_empty() {
         return Err(format!("source {src_name:?} has empty tar_gz:<suffix>"));
     }
+    ensure_not_symlink(dest_file_path)?;
+
     let mut child = Command::new("gzip")
         .args([
             "-dc",
             "--",
             tar_gz_path.to_str().ok_or("non-UTF-8 tar.gz path")?,
         ])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -453,17 +595,38 @@ fn extract_tar_gz_member(
         };
         let is_regular = typeflag == b'0' || typeflag == 0;
         if is_regular && full_path.ends_with(suffix) {
-            let mut out = match fs::File::create(dest_file_path) {
-                Ok(f) => f,
+            if size > max_bytes {
+                extract_err = Some(format!(
+                    "tar member {full_path:?} in {src_name:?} exceeds max extracted bytes ({size} > {max_bytes})"
+                ));
+                break;
+            }
+            let (mut out, mut guard) = match create_exclusive_staging_file(dest_file_path) {
+                Ok(pair) => pair,
                 Err(e) => {
-                    extract_err = Some(format!("failed to create {}: {e}", dest_file_path.display()));
+                    extract_err = Some(e);
                     break;
                 }
             };
             let mut limited = (&mut stdout).take(size);
             match std::io::copy(&mut limited, &mut out) {
                 Ok(n) if n == size => {
-                    found = true;
+                    if let Err(e) = out.sync_all() {
+                        extract_err = Some(format!(
+                            "failed syncing staged file {}: {e}",
+                            guard.path().display()
+                        ));
+                    } else if let Err(e) = ensure_not_symlink(dest_file_path) {
+                        extract_err = Some(e);
+                    } else if let Err(e) = fs::rename(guard.path(), dest_file_path) {
+                        extract_err = Some(format!(
+                            "failed committing extracted {}: {e}",
+                            dest_file_path.display()
+                        ));
+                    } else {
+                        guard.disarm();
+                        found = true;
+                    }
                 }
                 Ok(n) => {
                     extract_err = Some(format!(
@@ -471,7 +634,9 @@ fn extract_tar_gz_member(
                     ));
                 }
                 Err(e) => {
-                    extract_err = Some(format!("failed extracting {full_path:?} for {src_name:?}: {e}"));
+                    extract_err = Some(format!(
+                        "failed extracting {full_path:?} for {src_name:?}: {e}"
+                    ));
                 }
             }
             break;
@@ -500,10 +665,12 @@ fn extract_tar_gz_member(
         let _ = child.wait();
         return Ok(());
     }
-    let output = child.wait_with_output();
     if let Some(err) = extract_err {
+        let _ = child.kill();
+        let _ = child.wait();
         return Err(err);
     }
+    let output = child.wait_with_output();
     if let Ok(out) = output {
         if !out.status.success() {
             return Err(format!(
@@ -517,6 +684,81 @@ fn extract_tar_gz_member(
     ))
 }
 
+#[doc(hidden)]
+pub fn extract_gzip_with_limit(
+    gz_path: &Path,
+    dest_file_path: &Path,
+    src_name: &str,
+    max_bytes: u64,
+) -> Result<(), String> {
+    ensure_not_symlink(dest_file_path)?;
+    let gz_str = gz_path.to_str().ok_or("non-UTF-8 gz path")?;
+
+    let mut child = Command::new("gzip")
+        .args(["-dc", "--", gz_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn gzip for {src_name:?}: {e}"))?;
+
+    let mut stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("missing gzip stdout for {src_name:?}"));
+        }
+    };
+
+    let (mut out, mut guard) = match create_exclusive_staging_file(dest_file_path) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
+
+    let mut limited = (&mut stdout).take(max_bytes.saturating_add(1));
+    let copied = match std::io::copy(&mut limited, &mut out) {
+        Ok(n) => n,
+        Err(e) => {
+            drop(stdout);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("failed decompressing {src_name:?}: {e}"));
+        }
+    };
+    drop(stdout);
+
+    if copied > max_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "decompressed source {src_name:?} exceeds max extracted bytes ({copied} > {max_bytes})"
+        ));
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting for gzip for {src_name:?}: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "gzip -dc failed for {src_name:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+
+    out.sync_all()
+        .map_err(|e| format!("failed syncing staged file {}: {e}", guard.path().display()))?;
+    ensure_not_symlink(dest_file_path)?;
+    fs::rename(guard.path(), dest_file_path)
+        .map_err(|e| format!("failed committing {}: {e}", dest_file_path.display()))?;
+    guard.disarm();
+    Ok(())
+}
+
 
 fn fetch_source_if_needed(
     src_name: &str,
@@ -525,8 +767,8 @@ fn fetch_source_if_needed(
     expected_sha: &str,
 ) -> Result<(), String> {
     if dest_path.is_file() {
-        if let Ok(existing) = fs::read(dest_path) {
-            if sha256_hex(&existing) == expected_sha {
+        if let Ok(actual) = sha256_file_hex(dest_path, MAX_EXTRACTED_SOURCE_BYTES) {
+            if actual == expected_sha {
                 return Ok(());
             }
         }
@@ -543,8 +785,9 @@ fn fetch_source_if_needed(
 
     let decompress = spec.decompress.as_deref().unwrap_or("none");
     let pid = std::process::id();
+    let nonce = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
     let tmp_dest = dest_path.with_file_name(format!(
-        ".{}.tmp.{pid}",
+        ".{}.tmp.{pid}.{nonce}",
         dest_path
             .file_name()
             .and_then(|s| s.to_str())
@@ -569,7 +812,7 @@ fn fetch_source_if_needed(
                     .unwrap_or_default()
             ));
             let tmp_gz = gz_path.with_file_name(format!(
-                ".{}.tmp.{pid}",
+                ".{}.tmp.{pid}.{nonce}",
                 gz_path
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -580,28 +823,19 @@ fn fetch_source_if_needed(
                 let _ = fs::remove_file(&tmp_gz);
                 return Err(format!("curl failed for {src_name:?}: {e}"));
             }
+            if let Err(e) = ensure_not_symlink(&gz_path) {
+                let _ = fs::remove_file(&tmp_gz);
+                return Err(e);
+            }
             fs::rename(&tmp_gz, &gz_path)
                 .map_err(|e| format!("failed to save {}: {e}", gz_path.display()))?;
 
-            let output = Command::new("gzip")
-                .args(["-dc", "--", gz_path.to_str().ok_or("non-UTF-8 gz path")?])
-                .output()
-                .map_err(|e| format!("failed to run gzip for {src_name:?}: {e}"))?;
-            if !output.status.success() {
-                return Err(format!(
-                    "gzip -dc failed for {src_name:?}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                ));
-            }
-            let mut file = fs::File::create(&tmp_dest)
-                .map_err(|e| format!("failed to create {}: {e}", tmp_dest.display()))?;
-            file.write_all(&output.stdout)
-                .map_err(|e| format!("failed to write {}: {e}", tmp_dest.display()))?;
+            extract_gzip_with_limit(&gz_path, &tmp_dest, src_name, MAX_EXTRACTED_SOURCE_BYTES)?;
         }
         tar_mode if tar_mode.starts_with("tar_gz:") => {
             let suffix = &tar_mode["tar_gz:".len()..];
             let tmp_tar_gz = dest_path.with_file_name(format!(
-                ".{}.tmp.{pid}.tar.gz",
+                ".{}.tmp.{pid}.{nonce}.tar.gz",
                 dest_path
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -623,9 +857,16 @@ fn fetch_source_if_needed(
         }
     }
 
-    let extracted = fs::read(&tmp_dest)
-        .map_err(|e| format!("failed to verify extracted {}: {e}", tmp_dest.display()))?;
-    let actual_hex = sha256_hex(&extracted);
+    let actual_hex = match sha256_file_hex(&tmp_dest, MAX_EXTRACTED_SOURCE_BYTES) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_dest);
+            return Err(format!(
+                "failed to verify extracted {}: {e}",
+                tmp_dest.display()
+            ));
+        }
+    };
     if actual_hex != expected_sha {
         let _ = fs::remove_file(&tmp_dest);
         return Err(format!(
@@ -633,6 +874,10 @@ fn fetch_source_if_needed(
         ));
     }
 
+    if let Err(e) = ensure_not_symlink(dest_path) {
+        let _ = fs::remove_file(&tmp_dest);
+        return Err(e);
+    }
     fs::rename(&tmp_dest, dest_path)
         .map_err(|e| format!("failed to commit {}: {e}", dest_path.display()))?;
     Ok(())
@@ -1404,7 +1649,9 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
                 flags,
                 word_id: wid,
             };
-            words_builder.insert(w.as_bytes(), meta.pack()).unwrap();
+            words_builder
+                .insert(w.as_bytes(), meta.pack())
+                .map_err(|e| format!("failed to insert word {w:?} into FST: {e}"))?;
 
             let max_f = m.freq0.max(m.freq1);
             if (m.flags & FLAG_OFFENSIVE) == 0
@@ -1416,7 +1663,9 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
                 smash_entries.push((ascii_letter_mask(w), w.len() as u8, max_f, w.clone()));
             }
         }
-        words_fst_bytes = words_builder.into_inner().unwrap();
+        words_fst_bytes = words_builder
+            .into_inner()
+            .map_err(|e| format!("failed to finalize words FST: {e}"))?;
     }
 
     // Build `KNOWN_TYPOS`
@@ -1472,9 +1721,13 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
             let len = joined_targets.len() as u64;
             typo_pool.extend_from_slice(joined_targets.as_bytes());
             let packed = offset | (len << 32);
-            typos_builder.insert(typo.as_bytes(), packed).unwrap();
+            typos_builder
+                .insert(typo.as_bytes(), packed)
+                .map_err(|e| format!("failed to insert typo {typo:?} into FST: {e}"))?;
         }
-        typos_fst_bytes = typos_builder.into_inner().unwrap();
+        typos_fst_bytes = typos_builder
+            .into_inner()
+            .map_err(|e| format!("failed to finalize typos FST: {e}"))?;
     }
 
     // Build `BIGRAMS`

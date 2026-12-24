@@ -16,7 +16,9 @@ use crate::lexicon::{LexiconError, PackLexicon, PackTier};
 #[cfg(feature = "lang-latin")]
 use crate::scorer::LatinScorer;
 use crate::store::{FlushPolicy, RuleStore, UndoResolution};
-use crate::traits::{EvalContext, LanguageScorer, UserRuleView};
+#[cfg(feature = "lang-latin")]
+use crate::traits::LanguageScorer;
+use crate::traits::{EvalContext, UserRuleView};
 use crate::types::{
     AppProfile, Candidate, EvalOutcome, Explanation, InputOrigin, LangId, MatchKind, UndoMode,
 };
@@ -78,7 +80,6 @@ mod vi_telex {
         _dict: &[Box<str>],
     ) -> Option<TelexRescue> { None }
     pub fn is_impossible_standalone_vi_syllable(_s: &str) -> bool { false }
-    pub fn project_shorthand_case(_raw: &str, expansion: &str, _cap_initial: bool) -> String { expansion.to_string() }
     pub fn has_vietnamese_mark(_s: &str) -> bool { false }
     pub fn has_any_vietnamese_rune(_s: &str) -> bool { false }
     pub fn backspace_telex_keys(
@@ -309,15 +310,20 @@ impl LexiconRegistry {
         self.packs.keys().map(String::as_str)
     }
 
+    #[cfg(feature = "lang-latin")]
     pub fn data_languages(&self) -> Vec<String> {
         self.packs
             .iter()
-            .filter_map(|(_lang, pack)| match pack {
-                #[cfg(feature = "lang-latin")]
-                LoadedPack::Data(_) => Some(_lang.clone()),
+            .filter_map(|(lang, pack)| match pack {
+                LoadedPack::Data(_) => Some(lang.clone()),
                 LoadedPack::Bridge(_) => None,
             })
             .collect()
+    }
+
+    #[cfg(not(feature = "lang-latin"))]
+    pub fn data_languages(&self) -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -945,7 +951,7 @@ impl SmartKeyEngine {
                             && !ctx.suppress_sentence_cap
                             && config.auto_capitalize_sentence;
                         return EvalOutcome::Autocorrect {
-                            replacement: vi_telex::project_shorthand_case(
+                            replacement: crate::casing::project_shorthand_case(
                                 token,
                                 expansion,
                                 cap_initial,
@@ -1178,6 +1184,7 @@ impl SmartKeyEngine {
         ctx: &EvalContext<'_>,
         config: &crate::types::ScorerConfig,
     ) -> Explanation {
+        #[cfg(feature = "lang-latin")]
         let rules = self
             .store
             .view_for_session(lang, self.store.active_session_id());
@@ -1348,10 +1355,12 @@ impl SessionOutput {
 
 #[derive(Debug, Clone)]
 struct ContiguousPrevWord {
+    #[cfg(feature = "lang-latin")]
     raw_typed: String,
     on_screen: String,
     prev_before: Option<String>,
     space_count: usize,
+    #[cfg(feature = "lang-latin")]
     at_sentence_start: bool,
 }
 
@@ -1715,7 +1724,7 @@ impl Clone for SmartKeySession {
             lotus_composing: self.lotus_composing,
             last_key_ms: self.last_key_ms,
             deferred: self.deferred.clone(),
-            kinematics: self.kinematics.clone(),
+            kinematics: self.kinematics,
             last_contiguous: self.last_contiguous.clone(),
             mobile_auto_cap_sentence: self.mobile_auto_cap_sentence,
             mobile_double_space_period: self.mobile_double_space_period,
@@ -3907,6 +3916,7 @@ impl SmartKeySession {
                             .store
                             .resolve_pending_undo_log(&raw_typed, &rejected, res);
                     }
+                    #[cfg(feature = "lang-latin")]
                     let prev_at_sentence_start =
                         self.at_sentence_start && !self.suppress_sentence_cap;
                     if !buf.is_empty() {
@@ -3918,10 +3928,12 @@ impl SmartKeySession {
                         && self.lang.as_str() != "vi"
                     {
                         self.last_contiguous = Some(ContiguousPrevWord {
+                            #[cfg(feature = "lang-latin")]
                             raw_typed: buf.clone(),
                             on_screen: buf.clone(),
                             prev_before: prev_word_before.clone(),
                             space_count: 1,
+                            #[cfg(feature = "lang-latin")]
                             at_sentence_start: prev_at_sentence_start,
                         });
                     } else {
@@ -4041,6 +4053,7 @@ impl SmartKeySession {
                             }
                         }
                     }
+                    #[cfg(feature = "lang-latin")]
                     let prev_at_sentence_start =
                         self.at_sentence_start && !self.suppress_sentence_cap;
                     if !buf.is_empty() {
@@ -4052,10 +4065,12 @@ impl SmartKeySession {
                         && self.lang.as_str() != "vi"
                     {
                         self.last_contiguous = Some(ContiguousPrevWord {
+                            #[cfg(feature = "lang-latin")]
                             raw_typed: buf.clone(),
                             on_screen: buf.clone(),
                             prev_before: prev_word_before.clone(),
                             space_count: 1,
+                            #[cfg(feature = "lang-latin")]
                             at_sentence_start: prev_at_sentence_start,
                         });
                     } else {
@@ -4114,6 +4129,7 @@ impl SmartKeySession {
                                 learn_events.push(ev);
                             }
                         }
+                        #[cfg(feature = "lang-latin")]
                         let prev_at_sentence_start =
                             self.at_sentence_start && !self.suppress_sentence_cap;
                         if !buf_w2.is_empty() {
@@ -4124,10 +4140,12 @@ impl SmartKeySession {
                         if ch == ' ' && !buf_w2.is_empty() {
                             let pair_prev = Some((new_w1.clone(), prev_word_before));
                             self.last_contiguous = Some(ContiguousPrevWord {
+                                #[cfg(feature = "lang-latin")]
                                 raw_typed: buf_w2.clone(),
                                 on_screen: buf_w2.clone(),
                                 prev_before: Some(new_w1.clone()),
                                 space_count: 1,
+                                #[cfg(feature = "lang-latin")]
                                 at_sentence_start: prev_at_sentence_start,
                             });
                             self.mode = Mode::AfterWord {
@@ -4175,16 +4193,19 @@ impl SmartKeySession {
                             if !matches!(ev, LearnEvent::None) {
                                 learn_events.push(ev);
                             }
+                            #[cfg(feature = "lang-latin")]
                             let prev_at_sentence_start =
                                 self.at_sentence_start && !self.suppress_sentence_cap;
                             self.stage_pending_recent_word(engine, &buf_w1);
                             engine.store.bump_committed_word_seq();
                             self.update_context_after_commit(engine, &buf_w1, None, true);
                             self.last_contiguous = Some(ContiguousPrevWord {
+                                #[cfg(feature = "lang-latin")]
                                 raw_typed: buf_w1.clone(),
                                 on_screen: buf_w1.clone(),
                                 prev_before: prev_word_before.clone(),
                                 space_count: 1,
+                                #[cfg(feature = "lang-latin")]
                                 at_sentence_start: prev_at_sentence_start,
                             });
                             self.mode = Mode::AfterWord {
@@ -4355,6 +4376,7 @@ impl SmartKeySession {
                     let was_empty = trailing_boundaries.is_empty();
                     trailing_boundaries.push(ch);
                     if was_empty {
+                        #[cfg(feature = "lang-latin")]
                         let prev_at_sentence_start =
                             self.at_sentence_start && !self.suppress_sentence_cap;
                         // Under `UndoMode::Step`, 1st BackSpace popped `' '` without popping `applied`
@@ -4372,10 +4394,12 @@ impl SmartKeySession {
                             && !raw_typed.chars().any(char::is_whitespace)
                         {
                             self.last_contiguous = Some(ContiguousPrevWord {
+                                #[cfg(feature = "lang-latin")]
                                 raw_typed: raw_typed.clone(),
                                 on_screen: applied.clone(),
                                 prev_before: prev_word_before.clone(),
                                 space_count: 1,
+                                #[cfg(feature = "lang-latin")]
                                 at_sentence_start: prev_at_sentence_start,
                             });
                         }
@@ -4848,10 +4872,12 @@ impl SmartKeySession {
                 && self.lang.as_str() != "vi"
             {
                 self.last_contiguous = Some(ContiguousPrevWord {
+                    #[cfg(feature = "lang-latin")]
                     raw_typed: final_word.clone(),
                     on_screen: final_word.clone(),
                     prev_before: prev_before.clone(),
                     space_count: 1,
+                    #[cfg(feature = "lang-latin")]
                     at_sentence_start: prev_at_sentence_start,
                 });
             } else {
@@ -5206,10 +5232,12 @@ impl SmartKeySession {
                     && !replacement.chars().any(char::is_whitespace)
                 {
                     self.last_contiguous = Some(ContiguousPrevWord {
+                        #[cfg(feature = "lang-latin")]
                         raw_typed: undo_raw_typed.clone(),
                         on_screen: replacement.clone(),
                         prev_before: prev_before.clone(),
                         space_count: 1,
+                        #[cfg(feature = "lang-latin")]
                         at_sentence_start: prev_at_sentence_start,
                     });
                 } else {
@@ -5500,10 +5528,12 @@ impl SmartKeySession {
                     && self.lang.as_str() != "vi"
                 {
                     self.last_contiguous = Some(ContiguousPrevWord {
+                        #[cfg(feature = "lang-latin")]
                         raw_typed: on_screen_final.clone(),
                         on_screen: on_screen_final.clone(),
                         prev_before: prev_before.clone(),
                         space_count: 1,
+                        #[cfg(feature = "lang-latin")]
                         at_sentence_start: prev_at_sentence_start,
                     });
                 } else {

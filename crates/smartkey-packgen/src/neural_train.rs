@@ -449,16 +449,27 @@ struct ConvBlockGrads<'a> {
     gamma: &'a mut [f32; EMBED_DIM],
 }
 
-fn backward_block_train(
-    block: &TrainConvBlock,
-    cache: &BlockFwdCache,
+struct BackwardBlockCtx<'a> {
+    block: &'a TrainConvBlock,
+    cache: &'a BlockFwdCache,
     dilation: usize,
+    d_out: &'a [f32; EMBED_DIM],
+    grads: ConvBlockGrads<'a>,
+}
+
+fn backward_block_train(
+    ctx: BackwardBlockCtx<'_>,
     read_in: impl Fn(isize) -> Option<[f32; EMBED_DIM]>,
-    d_out: &[f32; EMBED_DIM],
-    grads: ConvBlockGrads<'_>,
     mut add_d_in: impl FnMut(isize, &[f32; EMBED_DIM]),
     d_res_in: &mut [f32; EMBED_DIM],
 ) {
+    let BackwardBlockCtx {
+        block,
+        cache,
+        dilation,
+        d_out,
+        grads,
+    } = ctx;
     let mut d_normed = [0.0f32; EMBED_DIM];
     let mut mean_dn = 0.0f32;
     for c in 0..EMBED_DIM {
@@ -844,7 +855,9 @@ fn run_trial(
         }
     }
 
-    let b0_last = b0_caches[2].as_ref().expect("m - 1 >= 0").out;
+    let Some(b0_last) = b0_caches[2].as_ref().map(|c| c.out) else {
+        return 0.0;
+    };
     let b1_cache = forward_block_train(
         &model.blocks[1],
         BLOCK_DILATIONS[1],
@@ -969,9 +982,19 @@ fn run_trial(
             let _ = b0_grad;
             let g1 = &mut b1_grad[0];
             backward_block_train(
-                &model.blocks[1],
-                &b1_cache,
-                BLOCK_DILATIONS[1],
+                BackwardBlockCtx {
+                    block: &model.blocks[1],
+                    cache: &b1_cache,
+                    dilation: BLOCK_DILATIONS[1],
+                    d_out: &d_b1_out,
+                    grads: ConvBlockGrads {
+                        dw_w: &mut g1.dw_w,
+                        dw_b: &mut g1.dw_b,
+                        pw_w: &mut g1.pw_w,
+                        pw_b: &mut g1.pw_b,
+                        gamma: &mut g1.gamma,
+                    },
+                },
                 |pos| {
                     if pos == targets[0] {
                         b0_caches[0].as_ref().map(|c| c.out)
@@ -982,14 +1005,6 @@ fn run_trial(
                     } else {
                         None
                     }
-                },
-                &d_b1_out,
-                ConvBlockGrads {
-                    dw_w: &mut g1.dw_w,
-                    dw_b: &mut g1.dw_b,
-                    pw_w: &mut g1.pw_w,
-                    pw_b: &mut g1.pw_b,
-                    gamma: &mut g1.gamma,
                 },
                 |pos, d_inp| {
                     let slot = if pos == targets[0] {
@@ -1017,18 +1032,20 @@ fn run_trial(
                 let t0_u = t0 as usize;
                 let mut d_res_in = [0.0f32; EMBED_DIM];
                 backward_block_train(
-                    &model.blocks[0],
-                    c0,
-                    BLOCK_DILATIONS[0],
-                    |pos| if pos >= 0 { Some(x[pos as usize]) } else { None },
-                    &d_b0_out[idx],
-                    ConvBlockGrads {
-                        dw_w: &mut g0.dw_w,
-                        dw_b: &mut g0.dw_b,
-                        pw_w: &mut g0.pw_w,
-                        pw_b: &mut g0.pw_b,
-                        gamma: &mut g0.gamma,
+                    BackwardBlockCtx {
+                        block: &model.blocks[0],
+                        cache: c0,
+                        dilation: BLOCK_DILATIONS[0],
+                        d_out: &d_b0_out[idx],
+                        grads: ConvBlockGrads {
+                            dw_w: &mut g0.dw_w,
+                            dw_b: &mut g0.dw_b,
+                            pw_w: &mut g0.pw_w,
+                            pw_b: &mut g0.pw_b,
+                            gamma: &mut g0.gamma,
+                        },
                     },
+                    |pos| if pos >= 0 { Some(x[pos as usize]) } else { None },
                     |pos, d_inp| {
                         let p = pos as usize;
                         for c in 0..EMBED_DIM {

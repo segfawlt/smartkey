@@ -6,8 +6,8 @@ use proptest::prelude::*;
 use serde::Deserialize;
 use smartkey_core::{
     apply_key_to_buffer, AppProfile, Candidate, DiagnosticEvent, EvalContext, EvalOutcome,
-    EventLog, KeyInput, LangId, LanguageScorer, LatinScorer, LearnEvent, MatchKind, PackLexicon,
-    Preset, RuleStore, ScorerConfig, SessionAction, SkipReason, SmartKeyEngine, SmartKeySession,
+    EventLog, KeyInput, LangId, LearnEvent, MatchKind, PackLexicon,
+    Preset, RuleStore, SessionAction, SkipReason, SmartKeyEngine, SmartKeySession,
     SpaceHabitKind, UndoResolution, UserRuleView,
 };
 
@@ -3962,8 +3962,10 @@ fn test_rf4_deferred_flush_three_way_external_merge_and_nan_immunity() {
     let rules_path = dir.join("rules.toml");
     let state_path = dir.join("learner_state.json");
 
-    let mut bad_state = LearnerState::default();
-    bad_state.motor_total_n = f32::NAN;
+    let mut bad_state = LearnerState {
+        motor_total_n: f32::NAN,
+        ..Default::default()
+    };
     bad_state.motor_matrix.insert("a->s".to_string(), f32::NAN);
     bad_state
         .motor_matrix

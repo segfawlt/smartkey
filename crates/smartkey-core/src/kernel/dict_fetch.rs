@@ -21,22 +21,34 @@ const SHA256_K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-/// Pure-Rust FIPS 180-4 SHA-256 digest (`32` bytes).
-pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
-    let mut state = SHA256_H0;
+/// Incremental pure-Rust FIPS 180-4 SHA-256 hasher.
+#[derive(Clone)]
+pub struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
 
-    let bit_len = (bytes.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(bytes.len() + 72);
-    padded.extend_from_slice(bytes);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
     }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
+}
 
-    for chunk in padded.as_chunks::<64>().0 {
+impl Sha256 {
+    pub const fn new() -> Self {
+        Self {
+            state: SHA256_H0,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
         let mut w = [0u32; 64];
-        for (i, &word_bytes) in chunk.as_chunks::<4>().0.iter().enumerate() {
+        for (i, &word_bytes) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes(word_bytes);
         }
         for i in 16..64 {
@@ -48,7 +60,7 @@ pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
                 .wrapping_add(s1);
         }
 
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -81,86 +93,107 @@ pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
         state[7] = state[7].wrapping_add(h);
     }
 
-    let mut out = [0u8; 32];
-    for (i, word) in state.iter().enumerate() {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress_block(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        let (blocks, rem) = data.as_chunks::<64>();
+        for block in blocks {
+            Self::compress_block(&mut self.state, block);
+        }
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
     }
-    out
+
+    pub fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            Self::compress_block(&mut self.state, &self.buf);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress_block(&mut self.state, &self.buf);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    pub fn finalize_hex(self) -> String {
+        let digest = self.finalize();
+        let mut s = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    }
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 digest (`32` bytes).
+pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize()
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 lowercase hex digest (`64` hex chars).
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = sha256_bytes(bytes);
-    let mut s = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut s, "{b:02x}");
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize_hex()
+}
+
+/// Computes the SHA-256 digest of a stream in fixed `64 KiB` chunks without buffering the payload.
+pub fn sha256_reader<R: Read>(mut reader: R) -> io::Result<[u8; 32]> {
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
     }
-    s
+    Ok(h.finalize())
+}
+
+/// Computes the lowercase hex SHA-256 digest of a stream in fixed `64 KiB` chunks.
+pub fn sha256_reader_hex<R: Read>(mut reader: R) -> io::Result<String> {
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize_hex())
 }
 
 #[cfg(unix)]
 use crate::event_log::unix_o_nofollow;
 
 #[cfg(unix)]
-const fn unix_o_nonblock() -> i32 {
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "mips32r6",
-            target_arch = "mips64r6"
-        )
-    ))]
-    {
-        0x0080
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "sparc", target_arch = "sparc64")
-    ))]
-    {
-        0x4000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "mips32r6",
-            target_arch = "mips64r6",
-            target_arch = "sparc",
-            target_arch = "sparc64"
-        ))
-    ))]
-    {
-        0o4000
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0004
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    {
-        0
-    }
+fn unix_o_nonblock() -> i32 {
+    libc::O_NONBLOCK
 }
 
 struct StagedFileGuard {
@@ -242,6 +275,9 @@ pub fn create_exclusive_staging_file(dir: &Path, prefix: &str) -> io::Result<(fs
             "invalid staging file prefix",
         ));
     }
+    #[cfg(unix)]
+    crate::event_log::ensure_private_owner_dir(dir)?;
+    #[cfg(not(unix))]
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -252,21 +288,7 @@ pub fn create_exclusive_staging_file(dir: &Path, prefix: &str) -> io::Result<(fs
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder.create(dir)?;
-            let meta = fs::symlink_metadata(dir)?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("refusing non-directory or symlinked staging dir: {}", dir.display()),
-                ));
-            }
+            fs::create_dir_all(dir)?;
         }
         Err(err) => return Err(err),
     }
@@ -363,7 +385,10 @@ pub fn validate_https_url(url: &str) -> Result<&str, String> {
     let rest = url
         .strip_prefix("https://")
         .ok_or_else(|| format!("refusing non-HTTPS URL: {url} (use https://)"))?;
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if rest.contains(['?', '#', '@']) {
+        return Err(format!("refusing URL with query, fragment, or userinfo: {url}"));
+    }
+    let host = rest.split('/').next().unwrap_or("");
     if host.is_empty() {
         return Err(format!("refusing URL with empty host: {url}"));
     }
@@ -372,7 +397,14 @@ pub fn validate_https_url(url: &str) -> Result<&str, String> {
 
 pub fn run_curl_to_path(url: &str, out_path: &Path, max_time_secs: &str) -> Result<(), String> {
     let valid_url = validate_https_url(url)?;
-    let status = Command::new("curl")
+    let curl_bin = if Path::new("/usr/bin/curl").is_file() {
+        "/usr/bin/curl"
+    } else if Path::new("/bin/curl").is_file() {
+        "/bin/curl"
+    } else {
+        return Err("curl binary not found at /usr/bin/curl or /bin/curl".to_string());
+    };
+    let status = Command::new(curl_bin)
         .args([
             "-fsSL",
             "--proto",
@@ -384,6 +416,8 @@ pub fn run_curl_to_path(url: &str, out_path: &Path, max_time_secs: &str) -> Resu
             "3",
             "--max-time",
             max_time_secs,
+            "--max-filesize",
+            "536870912",
             "-o",
         ])
         .arg(out_path.as_os_str())
@@ -432,17 +466,17 @@ pub fn download_https_verified_with_sidecar(
     run_curl_to_path(valid_url, payload_guard.path(), "180")?;
 
     let payload_file = open_regular_file_nofollow(payload_guard.path())?;
-    let mut bytes = Vec::new();
-    payload_file
-        .take(MAX_LOCAL_PACK_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("failed to read downloaded file for verification: {e}"))?;
-    if (bytes.len() as u64) > MAX_LOCAL_PACK_BYTES {
+    let payload_len = payload_file
+        .metadata()
+        .map_err(|e| format!("failed to stat downloaded file: {e}"))?
+        .len();
+    if payload_len > MAX_LOCAL_PACK_BYTES {
         return Err(format!(
             "downloaded file exceeds maximum allowed size ({MAX_LOCAL_PACK_BYTES} bytes)"
         ));
     }
-    let actual_sha = sha256_hex(&bytes);
+    let actual_sha = sha256_reader_hex(payload_file.take(MAX_LOCAL_PACK_BYTES + 1))
+        .map_err(|e| format!("failed to hash downloaded file for verification: {e}"))?;
     if actual_sha != expected_sha {
         return Err(format!(
             "SHA-256 mismatch for {valid_url}: expected {expected_sha}, got {actual_sha}"
@@ -451,3 +485,27 @@ pub fn download_https_verified_with_sidecar(
     Ok(payload_guard.disarm())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_https_url_rejects_query_fragment_and_userinfo() {
+        assert!(validate_https_url("https://example.com/packs/en.skdict").is_ok());
+        assert!(validate_https_url("https://example.com/packs/en.skdict?token=1").is_err());
+        assert!(validate_https_url("https://example.com/packs/en.skdict#frag").is_err());
+        assert!(validate_https_url("https://user:pass@example.com/packs/en.skdict").is_err());
+    }
+
+    #[test]
+    fn streaming_sha256_matches_oneshot_across_chunk_boundaries() {
+        let data: Vec<u8> = (0..130_000usize).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        let expected = sha256_hex(&data);
+        let mut h = Sha256::new();
+        for chunk in data.chunks(55) {
+            h.update(chunk);
+        }
+        assert_eq!(h.finalize_hex(), expected);
+        assert_eq!(sha256_reader_hex(&data[..]).unwrap(), expected);
+    }
+}

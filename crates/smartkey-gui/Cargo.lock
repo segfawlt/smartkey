@@ -2840,6 +2840,7 @@ version = "0.4.2"
 dependencies = [
  "fst",
  "levenshtein_automata",
+ "libc",
  "serde",
  "serde_json",
  "toml_edit 0.22.27",

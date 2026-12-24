@@ -565,3 +565,28 @@ pub fn project_case(target: &str, capitalize_initial: bool) -> String {
     out.push_str(chars.as_str());
     out
 }
+
+/// Projects user/sentence capitalization onto a canonical shorthand expansion (`Ko -> Không`, `Pls -> Please`,
+/// `idk -> I don't know`, `vn -> Việt Nam`) without lowercasing proper nouns inside the expansion.
+pub fn project_shorthand_case(
+    raw_typed: &str,
+    canonical_expansion: &str,
+    force_cap_initial: bool,
+) -> String {
+    let mut typed_chars = raw_typed.chars().filter(|c| c.is_alphabetic());
+    let first_alpha = typed_chars.next();
+    let cap_first = force_cap_initial || first_alpha.is_some_and(|c| c.is_uppercase());
+    if !cap_first {
+        return canonical_expansion.to_string();
+    }
+    let mut exp_chars = canonical_expansion.chars();
+    let Some(first) = exp_chars.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(canonical_expansion.len() + 4);
+    for uc in first.to_uppercase() {
+        out.push(uc);
+    }
+    out.extend(exp_chars);
+    out
+}

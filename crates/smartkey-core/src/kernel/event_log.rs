@@ -65,85 +65,61 @@ impl Default for DiagnosticsConfig {
     }
 }
 
-/// Pure-Rust `O_NOFOLLOW` constants across supported Unix architectures (zero `libc` crate).
+/// Returns `libc::O_NOFOLLOW` on Unix (or `0` on non-Unix).
 #[cfg(unix)]
-pub(crate) const fn unix_o_nofollow() -> i32 {
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    {
-        0o100000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "mips", target_arch = "mips64")
-    ))]
-    {
-        0o400000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "s390x",
-            target_arch = "loongarch64"
-        )
-    ))]
-    {
-        0o400000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "s390x",
-            target_arch = "loongarch64"
-        ))
-    ))]
-    {
-        0o400000
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0100
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    {
-        0
+pub fn unix_o_nofollow() -> i32 {
+    libc::O_NOFOLLOW
+}
+
+#[cfg(not(unix))]
+pub fn unix_o_nofollow() -> i32 {
+    0
+}
+
+#[cfg(unix)]
+pub(crate) fn current_euid() -> u32 {
+    // SAFETY: `geteuid` has no preconditions and never fails.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(unix)]
+pub(crate) fn ensure_private_owner_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing non-directory or symlinked dir: {}", dir.display()),
+                ));
+            }
+            if meta.uid() != current_euid() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing directory not owned by current user: {}", dir.display()),
+                ));
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(dir)?;
+            let meta = fs::symlink_metadata(dir)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != current_euid() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("created directory failed ownership/type check: {}", dir.display()),
+                ));
+            }
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            Ok(())
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -181,8 +157,9 @@ fn ensure_uid_temp_home(base_tmp: &Path, uid: u32) -> Option<PathBuf> {
 /// unset `$HOME` never diverge on `cwd`-relative `.smartkey` paths.
 pub fn resolve_home_dir() -> Option<PathBuf> {
     if let Some(home) = std::env::var_os("HOME") {
-        if !home.is_empty() && home.to_string_lossy().trim() != "" {
-            return Some(PathBuf::from(home));
+        let p = PathBuf::from(&home);
+        if !home.is_empty() && home.to_string_lossy().trim() != "" && p.is_absolute() {
+            return Some(p);
         }
     }
     #[cfg(windows)]
@@ -241,14 +218,16 @@ pub fn resolve_home_dir() -> Option<PathBuf> {
 pub fn default_config_dir() -> PathBuf {
     if let Ok(custom) = std::env::var("SMARTKEY_CONFIG_DIR") {
         let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+        let p = PathBuf::from(trimmed);
+        if !trimmed.is_empty() && p.is_absolute() {
+            return p;
         }
     }
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("smartkey");
+        let p = PathBuf::from(trimmed);
+        if !trimmed.is_empty() && p.is_absolute() {
+            return p.join("smartkey");
         }
     }
     #[cfg(windows)]
@@ -275,8 +254,9 @@ pub fn default_config_dir() -> PathBuf {
 pub fn default_state_log_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
         let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("smartkey/logs");
+        let p = PathBuf::from(trimmed);
+        if !trimmed.is_empty() && p.is_absolute() {
+            return p.join("smartkey/logs");
         }
     }
     #[cfg(windows)]
@@ -501,7 +481,7 @@ impl EventLog {
         #[cfg(unix)]
         let dev_ino = {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            file.set_permissions(fs::Permissions::from_mode(0o600)).ok()?;
             let meta = file.metadata().ok()?;
             (meta.dev(), meta.ino())
         };
@@ -563,13 +543,8 @@ impl EventLog {
 
         let date = date_string(ts_ms);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true).mode(0o700);
-            if builder.create(&dir).is_err() {
-                return;
-            }
+        if ensure_private_owner_dir(&dir).is_err() {
+            return;
         }
         #[cfg(not(unix))]
         if fs::create_dir_all(&dir).is_err() {
@@ -586,18 +561,17 @@ impl EventLog {
         };
         Self::stamp_envelope(&mut obj, ts_ms, self.app.as_deref(), lang);
 
-        let Ok(line) = serde_json::to_string(&Value::Object(obj)) else {
+        let Ok(mut line) = serde_json::to_string(&Value::Object(obj)) else {
             return;
         };
+        line.push('\n');
 
         let path = dir.join(format!("events-{date}.jsonl"));
         if !self.ensure_writer_valid(&path, &date) {
             return;
         }
         if let Some(cw) = self.cached_writer.as_mut() {
-            if cw.writer.write_all(line.as_bytes()).is_ok()
-                && cw.writer.write_all(b"\n").is_ok()
-            {
+            if cw.writer.write_all(line.as_bytes()).is_ok() {
                 let _ = cw.writer.flush();
             } else {
                 self.drop_cached_writer();
@@ -725,9 +699,36 @@ impl EventLog {
         }
         files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
+        const MAX_EVENT_FILE_BYTES: u64 = 32 * 1024 * 1024;
         let mut records = Vec::new();
         for (_, path) in files {
-            let Ok(content) = fs::read_to_string(&path) else {
+            use std::io::Read as _;
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(unix_o_nofollow());
+            }
+            let Ok(file) = opts.open(&path) else {
+                continue;
+            };
+            let Ok(meta) = file.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let mut buf = Vec::new();
+            if file
+                .take(MAX_EVENT_FILE_BYTES + 1)
+                .read_to_end(&mut buf)
+                .is_err()
+                || (buf.len() as u64) > MAX_EVENT_FILE_BYTES
+            {
+                continue;
+            }
+            let Ok(content) = String::from_utf8(buf) else {
                 continue;
             };
             for line in content.lines() {

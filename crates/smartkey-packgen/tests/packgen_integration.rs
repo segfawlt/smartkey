@@ -767,3 +767,149 @@ fn offensive_words_never_graduate_or_autocorrect_via_fuzzy_or_space_split() {
     assert!(!store.compiled().personal_dict.contains("badword"));
 }
 
+#[test]
+fn streaming_extract_rejects_oversized_member_and_symlink_dest() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    use smartkey_packgen::pack_builder::{
+        extract_gzip_with_limit, extract_tar_gz_member_with_limit,
+    };
+
+    let nonce = REG_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "smartkey_extract_bounds_{}_{nonce}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    let payload = vec![b'A'; 2048];
+    let gz_path = tmp_dir.join("payload.gz");
+    let mut gz_child = Command::new("gzip")
+        .arg("-c")
+        .stdin(Stdio::piped())
+        .stdout(fs::File::create(&gz_path).unwrap())
+        .spawn()
+        .expect("spawn gzip");
+    gz_child.stdin.as_mut().unwrap().write_all(&payload).unwrap();
+    assert!(gz_child.wait().unwrap().success());
+
+    let mut tar_bytes = Vec::new();
+    let mut hdr = [0u8; 512];
+    let name = b"sub/data.txt";
+    hdr[..name.len()].copy_from_slice(name);
+    hdr[100..108].copy_from_slice(b"0000644\0");
+    hdr[108..116].copy_from_slice(b"0000000\0");
+    hdr[116..124].copy_from_slice(b"0000000\0");
+    let size_oct = format!("{:011o}\0", payload.len());
+    hdr[124..136].copy_from_slice(size_oct.as_bytes());
+    hdr[136..148].copy_from_slice(b"00000000000\0");
+    hdr[148..156].copy_from_slice(b"        ");
+    hdr[156] = b'0';
+    hdr[257..263].copy_from_slice(b"ustar\0");
+    hdr[263..265].copy_from_slice(b"00");
+    let chksum: u32 = hdr.iter().map(|&b| b as u32).sum();
+    let chksum_str = format!("{chksum:06o}\0 ");
+    hdr[148..156].copy_from_slice(chksum_str.as_bytes());
+    tar_bytes.extend_from_slice(&hdr);
+    tar_bytes.extend_from_slice(&payload);
+    let rem = payload.len() % 512;
+    if rem != 0 {
+        tar_bytes.resize(tar_bytes.len() + (512 - rem), 0);
+    }
+    tar_bytes.resize(tar_bytes.len() + 1024, 0);
+
+    let tar_gz_path = tmp_dir.join("archive.tar.gz");
+    let mut tgz_child = Command::new("gzip")
+        .arg("-c")
+        .stdin(Stdio::piped())
+        .stdout(fs::File::create(&tar_gz_path).unwrap())
+        .spawn()
+        .expect("spawn gzip for tar");
+    tgz_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(&tar_bytes)
+        .unwrap();
+    assert!(tgz_child.wait().unwrap().success());
+
+    let out_dir = tmp_dir.join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let gz_dest = out_dir.join("gz_over.txt");
+    let err = extract_gzip_with_limit(&gz_path, &gz_dest, "gz_over", 1024)
+        .expect_err("oversized .gz must be rejected");
+    assert!(err.contains("exceeds max extracted bytes"), "got: {err}");
+    assert!(!gz_dest.exists());
+
+    let tar_dest = out_dir.join("tar_over.txt");
+    let err = extract_tar_gz_member_with_limit(&tar_gz_path, "data.txt", &tar_dest, "tar_over", 1024)
+        .expect_err("oversized tar.gz member must be rejected");
+    assert!(err.contains("exceeds max extracted bytes"), "got: {err}");
+    assert!(!tar_dest.exists());
+
+    #[cfg(unix)]
+    {
+        let sentinel = tmp_dir.join("sentinel.txt");
+        fs::write(&sentinel, b"DO_NOT_OVERWRITE").unwrap();
+
+        let gz_link = out_dir.join("gz_link.txt");
+        std::os::unix::fs::symlink(&sentinel, &gz_link).unwrap();
+        let err = extract_gzip_with_limit(&gz_path, &gz_link, "gz_link", 4096)
+            .expect_err("symlink dest for .gz must be rejected");
+        assert!(err.contains("symlink"), "got: {err}");
+        assert_eq!(fs::read(&sentinel).unwrap(), b"DO_NOT_OVERWRITE");
+
+        let tar_link = out_dir.join("tar_link.txt");
+        std::os::unix::fs::symlink(&sentinel, &tar_link).unwrap();
+        let err =
+            extract_tar_gz_member_with_limit(&tar_gz_path, "data.txt", &tar_link, "tar_link", 4096)
+                .expect_err("symlink dest for tar.gz must be rejected");
+        assert!(err.contains("symlink"), "got: {err}");
+        assert_eq!(fs::read(&sentinel).unwrap(), b"DO_NOT_OVERWRITE");
+
+        let missing_target = tmp_dir.join("never_created.txt");
+        let gz_dangling = out_dir.join("gz_dangling.txt");
+        std::os::unix::fs::symlink(&missing_target, &gz_dangling).unwrap();
+        let err = extract_gzip_with_limit(&gz_path, &gz_dangling, "gz_dangling", 4096)
+            .expect_err("dangling symlink dest for .gz must be rejected");
+        assert!(err.contains("symlink"), "got: {err}");
+        assert!(!missing_target.exists());
+
+        let tar_dangling = out_dir.join("tar_dangling.txt");
+        std::os::unix::fs::symlink(&missing_target, &tar_dangling).unwrap();
+        let err = extract_tar_gz_member_with_limit(
+            &tar_gz_path,
+            "data.txt",
+            &tar_dangling,
+            "tar_dangling",
+            4096,
+        )
+        .expect_err("dangling symlink dest for tar.gz must be rejected");
+        assert!(err.contains("symlink"), "got: {err}");
+        assert!(!missing_target.exists());
+
+        let _ = fs::remove_file(&gz_link);
+        let _ = fs::remove_file(&tar_link);
+        let _ = fs::remove_file(&gz_dangling);
+        let _ = fs::remove_file(&tar_dangling);
+    }
+
+    let leftovers: Vec<_> = fs::read_dir(&out_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(leftovers.is_empty(), "leaked staging files: {leftovers:?}");
+
+    let gz_ok = out_dir.join("gz_ok.txt");
+    extract_gzip_with_limit(&gz_path, &gz_ok, "gz_ok", 4096).unwrap();
+    assert_eq!(fs::read(&gz_ok).unwrap(), payload);
+
+    let tar_ok = out_dir.join("tar_ok.txt");
+    extract_tar_gz_member_with_limit(&tar_gz_path, "data.txt", &tar_ok, "tar_ok", 4096).unwrap();
+    assert_eq!(fs::read(&tar_ok).unwrap(), payload);
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

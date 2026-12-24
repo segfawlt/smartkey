@@ -142,25 +142,38 @@ impl Deref for ViSyllables {
 }
 
 fn cached_env_lotus_dict(path: &Path) -> Option<Arc<[Box<str>]>> {
-    type EnvLotusCache = Option<((PathBuf, Option<std::time::SystemTime>, u64), Arc<[Box<str>]>)>;
+    use std::time::{Duration, Instant};
+
+    const ENV_LOTUS_TTL: Duration = Duration::from_millis(1000);
+    type EnvLotusKey = (PathBuf, Option<std::time::SystemTime>, u64);
+    type EnvLotusCache = Option<(EnvLotusKey, Instant, Arc<[Box<str>]>)>;
     static ENV_LOTUS: OnceLock<std::sync::Mutex<EnvLotusCache>> = OnceLock::new();
 
+    let cache = ENV_LOTUS.get_or_init(|| std::sync::Mutex::new(None));
+    let now = Instant::now();
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_key, cached_at, cached_words)) = guard.as_ref() {
+            if cached_key.0 == path && now.duration_since(*cached_at) < ENV_LOTUS_TTL {
+                return Some(Arc::clone(cached_words));
+            }
+        }
+    }
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
     }
     let key = (path.to_path_buf(), meta.modified().ok(), meta.len());
-    let cache = ENV_LOTUS.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((cached_key, cached_words)) = guard.as_ref() {
+    if let Ok(mut guard) = cache.lock() {
+        if let Some((cached_key, cached_at, cached_words)) = guard.as_mut() {
             if *cached_key == key {
+                *cached_at = now;
                 return Some(Arc::clone(cached_words));
             }
         }
     }
     let words: Arc<[Box<str>]> = Arc::from(load_lotus_dict_from_path(path)?);
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((key, Arc::clone(&words)));
+        *guard = Some((key, now, Arc::clone(&words)));
     }
     Some(words)
 }
@@ -259,30 +272,7 @@ const LAST_CONSONANT_ROWS: &[&[&str]] = &[
 
 const VC_MATRIX: &[&[usize]] = &[&[0, 2], &[0, 1, 2], &[1, 2], &[1, 2], &[], &[], &[3], &[4]];
 
-/// Projects user/sentence capitalization onto a canonical shorthand expansion (`Ko -> Không`, `Pls -> Please`,
-/// `idk -> I don't know`, `vn -> Việt Nam`) without lowercasing proper nouns inside the expansion.
-pub fn project_shorthand_case(
-    raw_typed: &str,
-    canonical_expansion: &str,
-    force_cap_initial: bool,
-) -> String {
-    let mut typed_chars = raw_typed.chars().filter(|c| c.is_alphabetic());
-    let first_alpha = typed_chars.next();
-    let cap_first = force_cap_initial || first_alpha.is_some_and(|c| c.is_uppercase());
-    if !cap_first {
-        return canonical_expansion.to_string();
-    }
-    let mut exp_chars = canonical_expansion.chars();
-    let Some(first) = exp_chars.next() else {
-        return String::new();
-    };
-    let mut out = String::with_capacity(canonical_expansion.len() + 4);
-    for uc in first.to_uppercase() {
-        out.push(uc);
-    }
-    out.extend(exp_chars);
-    out
-}
+pub use crate::casing::project_shorthand_case;
 
 /// Checks whether `word_lower` is a word or prefix of any word in the active Lotus / Vietnamese dictionary
 /// (1:1 with `lotus::Dictionary::hasWordOrPrefix`).
@@ -543,13 +533,12 @@ fn telex_rules() -> &'static Vec<Rule> {
 fn vni_rules() -> &'static Vec<Rule> {
     static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
     RULES.get_or_init(|| {
-        let mut rules = Vec::new();
-        rules.push(Rule {
+        let mut rules = vec![Rule {
             key: '0',
             effect_type: EffectType::ToneTransformation(Tone::None),
             effect_on: '\0',
             result: '\0',
-        });
+        }];
         rules.push(Rule {
             key: '1',
             effect_type: EffectType::ToneTransformation(Tone::Acute),
@@ -2820,6 +2809,7 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &hit));
 
         std::fs::write(&dict_path, "an\nem\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1050));
         let second = cached_env_lotus_dict(&dict_path).unwrap();
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(

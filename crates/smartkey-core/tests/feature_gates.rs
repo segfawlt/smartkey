@@ -14,8 +14,11 @@ fn unavailable_vocab_oracle_fails_closed() {
 #[cfg(feature = "lang-latin")]
 #[test]
 fn latin_feature_exposes_scorer_module() {
-    let _ = smartkey_core::scorer::LatinScorer::thresholds(
+    let (min_score, min_margin) = smartkey_core::scorer::LatinScorer::thresholds(
         smartkey_core::types::Aggressiveness::Balanced,
+    );
+    assert!(
+        min_score.is_finite() && min_margin.is_finite() && min_score > min_margin && min_margin > 0.0
     );
 }
 

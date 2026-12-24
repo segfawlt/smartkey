@@ -25,6 +25,17 @@ pub enum Aggressiveness {
     Aggressive,
 }
 
+impl Aggressiveness {
+    /// Returns `(min_score, min_margin)` thresholds matching `LatinScorer::thresholds`.
+    pub const fn thresholds(self) -> (f32, f32) {
+        match self {
+            Self::Conservative => (0.24, 0.09),
+            Self::Balanced => (0.14, 0.05),
+            Self::Aggressive => (0.06, 0.03),
+        }
+    }
+}
+
 /// Post-autocorrect `BackSpace` behavior (`rules.toml`: `settings.undo_mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
