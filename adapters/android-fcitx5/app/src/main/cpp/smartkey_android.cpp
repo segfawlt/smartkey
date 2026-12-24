@@ -57,10 +57,38 @@ std::string encodeUtf8(uint32_t cp) {
 
 uint32_t utf8CharCount(std::string_view s) {
     uint32_t count = 0;
-    for (unsigned char b : s) {
-        if ((b & 0xC0) != 0x80) {
-            ++count;
+    size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char b = static_cast<unsigned char>(s[i]);
+        size_t len = 1;
+        if (b < 0x80) {
+            len = 1;
+        } else if ((b & 0xE0) == 0xC0) {
+            len = 2;
+        } else if ((b & 0xF0) == 0xE0) {
+            len = 3;
+        } else if ((b & 0xF8) == 0xF0) {
+            len = 4;
+        } else {
+            ++i;
+            continue;
         }
+        if (i + len > s.size()) {
+            break;
+        }
+        bool valid = true;
+        for (size_t k = 1; k < len; ++k) {
+            if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) {
+                valid = false;
+                break;
+            }
+        }
+        if (!valid) {
+            ++i;
+            continue;
+        }
+        ++count;
+        i += len;
     }
     return count;
 }
@@ -316,7 +344,17 @@ SmartKeyAndroidEngine::SmartKeyAndroidEngine(Instance *instance)
     const auto cfgDir = resolveConfigDir();
     std::filesystem::create_directories(cfgDir, ec);
     const auto dataDir = resolveUserDataDir();
-    const auto logDir = dataDir / "logs";
+    std::filesystem::path logDir = dataDir / "logs";
+    if (const char *xdgState = std::getenv("XDG_STATE_HOME");
+        xdgState != nullptr && xdgState[0] != '\0') {
+        if (char *resolved = smartkey_resolve_xdg_dir(SMARTKEY_XDG_STATE, true)) {
+            std::filesystem::path stateDir(resolved);
+            smartkey_string_free(resolved);
+            if (!stateDir.empty()) {
+                logDir = stateDir / "logs";
+            }
+        }
+    }
     std::filesystem::create_directories(logDir, ec);
 
     const std::string dictDirs = buildDictSearchDirs();
@@ -329,6 +367,7 @@ SmartKeyAndroidEngine::SmartKeyAndroidEngine(Instance *instance)
         FCITX_ERROR() << "SmartKey Android failed to initialize engine (dicts=" << dictDirs
                       << ", rules=" << rulesPath << ")";
     } else {
+        smartkey_engine_set_flush_policy(engine_, SMARTKEY_FLUSH_DEFERRED);
         smartkey_engine_set_log_dir(engine_, logDir.c_str());
         syncEnabledFromEngine();
         applyEngineOptions();
@@ -343,6 +382,9 @@ SmartKeyAndroidEngine::SmartKeyAndroidEngine(Instance *instance)
 }
 
 SmartKeyAndroidEngine::~SmartKeyAndroidEngine() {
+    if (factory_.registered()) {
+        factory_.unregister();
+    }
     if (engine_ != nullptr) {
         smartkey_engine_free(engine_);
         engine_ = nullptr;
@@ -463,31 +505,39 @@ void SmartKeyAndroidEngine::setConfig(const RawConfig &config) {
 }
 
 uint8_t SmartKeyAndroidEngine::classifyContextProfile(const InputContext *ic) const {
-    if (ic == nullptr) {
-        return SMARTKEY_PROFILE_PROSE;
-    }
-    const auto flags = ic->capabilityFlags();
-    if (flags.testAny(CapabilityFlags{
-            CapabilityFlag::Password,
-            CapabilityFlag::Sensitive,
-            CapabilityFlag::Email,
-            CapabilityFlag::Url,
-            CapabilityFlag::Number,
-            CapabilityFlag::Digit,
-            CapabilityFlag::Dialable,
-            CapabilityFlag::NoSpellCheck,
-            CapabilityFlag::Terminal,
-            CapabilityFlag::Name,
-            CapabilityFlag::Date,
-            CapabilityFlag::Time,
-            CapabilityFlag::Disable})) {
+    if (ic == nullptr || engine_ == nullptr) {
         return SMARTKEY_PROFILE_BYPASS;
     }
-    if (engine_ == nullptr) {
-        return SMARTKEY_PROFILE_PROSE;
+    const auto flags = ic->capabilityFlags();
+    uint32_t hints = SMARTKEY_FIELD_HINT_NONE;
+    if (flags.testAny(CapabilityFlags{CapabilityFlag::Password, CapabilityFlag::Sensitive})) {
+        hints |= SMARTKEY_FIELD_HINT_PASSWORD;
     }
-    const char *reason = nullptr;
-    return smartkey_engine_classify_app(engine_, ic->program().c_str(), &reason);
+    if (flags.test(CapabilityFlag::Email)) {
+        hints |= SMARTKEY_FIELD_HINT_EMAIL;
+    }
+    if (flags.test(CapabilityFlag::Url)) {
+        hints |= SMARTKEY_FIELD_HINT_URL;
+    }
+    if (flags.testAny(CapabilityFlags{
+            CapabilityFlag::Number, CapabilityFlag::Digit,
+            CapabilityFlag::Dialable, CapabilityFlag::Disable})) {
+        hints |= SMARTKEY_FIELD_HINT_NUMBER;
+    }
+    if (flags.test(CapabilityFlag::NoSpellCheck)) {
+        hints |= SMARTKEY_FIELD_HINT_NO_SPELLCHECK;
+    }
+    if (flags.test(CapabilityFlag::Terminal)) {
+        hints |= SMARTKEY_FIELD_HINT_TERMINAL;
+    }
+    if (flags.test(CapabilityFlag::Name)) {
+        hints |= SMARTKEY_FIELD_HINT_PERSONAL_NAME;
+    }
+    if (flags.testAny(CapabilityFlags{CapabilityFlag::Date, CapabilityFlag::Time})) {
+        hints |= SMARTKEY_FIELD_HINT_DATE_OR_TIME;
+    }
+    return smartkey_engine_classify_field_and_app(
+        engine_, hints, ic->program().c_str(), nullptr);
 }
 
 void SmartKeyAndroidEngine::syncSessionContext(InputContext *ic, SmartKeyAndroidState *state,
@@ -495,6 +545,7 @@ void SmartKeyAndroidEngine::syncSessionContext(InputContext *ic, SmartKeyAndroid
     if (ic == nullptr || state == nullptr || state->session() == nullptr) {
         return;
     }
+    state->setEngineRef(engine_);
     const std::string effectiveLang = langCode.empty() ? std::string("en") : langCode;
     if (state->lastLang != effectiveLang) {
         smartkey_session_set_lang(state->session(), effectiveLang.c_str());
@@ -540,6 +591,11 @@ void SmartKeyAndroidEngine::commitPendingPreedit(InputContext *ic, SmartKeyAndro
     }
     state->activePreedit.clear();
     ic->commitString(text);
+    if (state->session() != nullptr && engine_ != nullptr) {
+        SmartKeyAction unused{};
+        smartkey_session_process_key(
+            state->session(), engine_, SMARTKEY_KEY_FOCUS_LOST, 0, currentEpochMs(), &unused);
+    }
     ic->inputPanel().reset();
     ic->updatePreedit();
     ic->updateUserInterface(UserInterfaceComponent::InputPanel);
@@ -709,40 +765,70 @@ void SmartKeyAndroidEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &ev
 
         const std::string prevPreedit = state->activePreedit;
         const std::string flushBeforeKey = readSessionFlush(state->session(), engine_);
-        const uint32_t preeditChars = utf8CharCount(prevPreedit);
-        SmartKeyAction action{};
-        if (!smartkey_session_process_key(
-                state->session(), engine_, keyKind, cp, nowMs, &action)) {
-            return;
+        SmartKeyHostCaps hostCaps{};
+        hostCaps.supports_preedit =
+            ic->capabilityFlags().test(CapabilityFlag::Preedit);
+        hostCaps.supports_surrounding_text =
+            ic->capabilityFlags().test(CapabilityFlag::SurroundingText);
+
+        std::string preCursorUtf8;
+        if (hostCaps.supports_surrounding_text && ic->surroundingText().isValid()) {
+            const auto &sur = ic->surroundingText();
+            const std::string &full = sur.text();
+            const uint32_t cur = sur.cursor();
+            if (cur <= utf8CharCount(full)) {
+                preCursorUtf8 = utf8PrefixChars(full, cur);
+            }
         }
 
-        if (action.kind == SMARTKEY_ACTION_REPLACE) {
+        SmartKeyTurnResult turn = smartkey_session_step_turn(
+            state->session(),
+            engine_,
+            keyKind,
+            cp,
+            nowMs,
+            hostCaps,
+            preCursorUtf8.empty() ? nullptr : preCursorUtf8.c_str(),
+            prevPreedit.empty() ? nullptr : prevPreedit.c_str());
+
+        if (turn.kind == SMARTKEY_TURN_REPLACE_COMMITTED) {
             state->activePreedit.clear();
             event.filterAndAccept();
-            const std::string insertStr =
-                (action.insert_utf8 != nullptr && action.insert_byte_len > 0)
-                    ? std::string(action.insert_utf8, action.insert_byte_len)
-                    : std::string{};
-
-            if (action.delete_chars == preeditChars) {
-                ic->commitString(insertStr);
-            } else if (action.delete_chars < preeditChars) {
-                const uint32_t keepChars = preeditChars - action.delete_chars;
-                ic->commitString(utf8PrefixChars(prevPreedit, keepChars) + insertStr);
-            } else {
-                const uint32_t extraDelete = action.delete_chars - preeditChars;
+            const std::string replacement =
+                turn.text != nullptr ? std::string(turn.text) : std::string{};
+            const uint32_t del = turn.delete_chars;
+            smartkey_turn_result_free(turn);
+            if (del > 0) {
                 ic->inputPanel().reset();
                 ic->updatePreedit();
-                deleteSurroundingScalarChars(ic, extraDelete, prevPreedit);
-                if (!insertStr.empty()) {
-                    ic->commitString(insertStr);
-                }
+                deleteSurroundingScalarChars(ic, del, prevPreedit);
+            }
+            if (!replacement.empty()) {
+                ic->commitString(replacement);
             }
             ic->inputPanel().reset();
             ic->updatePreedit();
             ic->updateUserInterface(UserInterfaceComponent::InputPanel);
             return;
         }
+
+        if (turn.kind == SMARTKEY_TURN_CLEAR_PREEDIT_AND_COMMIT) {
+            state->activePreedit.clear();
+            const std::string committed =
+                turn.text != nullptr ? std::string(turn.text) : std::string{};
+            const bool forwardTrigger = turn.forward_trigger;
+            smartkey_turn_result_free(turn);
+            ic->commitString(committed);
+            ic->inputPanel().reset();
+            ic->updatePreedit();
+            ic->updateUserInterface(UserInterfaceComponent::InputPanel);
+            if (!forwardTrigger) {
+                event.filterAndAccept();
+            }
+            return;
+        }
+
+        smartkey_turn_result_free(turn);
 
         if (cp != '`') {
             std::string nextPreedit = readSessionPreedit(state->session(), engine_);

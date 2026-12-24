@@ -1,9 +1,10 @@
+use smartkey_adapter_kit::{verify_pre_cursor_utf16_len, FieldHintFlags};
 use smartkey_ffi::{
     smartkey_engine_classify_app, smartkey_engine_is_english_word, smartkey_engine_is_vi_dict_word,
     smartkey_session_debug_snapshot, smartkey_session_process_key, SmartKeyAction,
     SmartKeyEngineHandle, SmartKeySessionHandle, SmartKeySessionSnapshot, SMARTKEY_ACTION_REPLACE,
     SMARTKEY_KEY_BACKSPACE, SMARTKEY_KEY_CHAR, SMARTKEY_KEY_CTRL_BACKSPACE, SMARTKEY_KEY_ENTER,
-    SMARTKEY_KEY_NAV_OR_CLICK, SMARTKEY_KEY_TAB, SMARTKEY_PROFILE_BYPASS, SMARTKEY_PROFILE_PROSE,
+    SMARTKEY_KEY_NAV_OR_CLICK, SMARTKEY_KEY_TAB, SMARTKEY_PROFILE_BYPASS,
 };
 use std::ffi::{CStr, CString};
 
@@ -43,8 +44,19 @@ pub const VK_PACKET: u16 = 0xE7;
 pub const IS_URL: i32 = 1;
 pub const IS_EMAIL_USERNAME: i32 = 4;
 pub const IS_EMAIL_SMTPEMAILADDRESS: i32 = 5;
+pub const IS_PERSONALFULLNAME: i32 = 7;
+pub const IS_PERSONALNAMEPREFIX: i32 = 8;
+pub const IS_PERSONALGIVENNAME: i32 = 9;
+pub const IS_PERSONALMIDDLENAME: i32 = 10;
+pub const IS_PERSONALSURNAME: i32 = 11;
+pub const IS_PERSONALNAMESUFFIX: i32 = 12;
 pub const IS_CURRENCY_AMOUNTANDSYMBOL: i32 = 20;
 pub const IS_CURRENCY_AMOUNT: i32 = 21;
+pub const IS_DATE_MONTH: i32 = 22;
+pub const IS_DATE_DAY: i32 = 23;
+pub const IS_DATE_YEAR: i32 = 24;
+pub const IS_DATE_MONTHNAME: i32 = 25;
+pub const IS_DATE_DAYNAME: i32 = 26;
 pub const IS_DIGITS: i32 = 28;
 pub const IS_NUMBER: i32 = 29;
 pub const IS_PASSWORD: i32 = 31;
@@ -52,6 +64,13 @@ pub const IS_TELEPHONE_FULLTELEPHONENUMBER: i32 = 32;
 pub const IS_TELEPHONE_COUNTRYCODE: i32 = 33;
 pub const IS_TELEPHONE_AREACODE: i32 = 34;
 pub const IS_TELEPHONE_LOCALNUMBER: i32 = 35;
+pub const IS_TIME: i32 = 37;
+pub const IS_TIME_HOUR: i32 = 38;
+pub const IS_TIME_MINORSEC: i32 = 39;
+pub const IS_ALPHANUMERIC_HALFWIDTH: i32 = 40;
+pub const IS_SEARCH: i32 = 50;
+pub const IS_CHAT: i32 = 58;
+pub const IS_NAMEORPHONENUMBER: i32 = 59;
 pub const IS_LOGINNAME: i32 = 60;
 pub const IS_PRIVATE: i32 = 61;
 pub const IS_NUMERIC_PASSWORD: i32 = 63;
@@ -254,6 +273,63 @@ pub fn is_boundary_char(ch: char) -> bool {
     )
 }
 
+pub fn input_scopes_to_field_hints(secure_mode: bool, input_scopes: &[i32]) -> FieldHintFlags {
+    let mut hints = FieldHintFlags::NONE;
+    if secure_mode {
+        hints = hints.with(FieldHintFlags::PASSWORD);
+    }
+    for &scope in input_scopes {
+        match scope {
+            IS_PASSWORD | IS_PRIVATE | IS_NUMERIC_PASSWORD => {
+                hints = hints.with(FieldHintFlags::PASSWORD);
+            }
+            IS_NUMERIC_PIN | IS_ALPHANUMERIC_PIN | IS_ALPHANUMERIC_PIN_SET => {
+                hints = hints.with(FieldHintFlags::PIN);
+            }
+            IS_URL => {
+                hints = hints.with(FieldHintFlags::URL);
+            }
+            IS_EMAIL_USERNAME | IS_EMAIL_SMTPEMAILADDRESS | IS_LOGINNAME => {
+                hints = hints.with(FieldHintFlags::EMAIL);
+            }
+            IS_PERSONALFULLNAME
+            | IS_PERSONALNAMEPREFIX
+            | IS_PERSONALGIVENNAME
+            | IS_PERSONALMIDDLENAME
+            | IS_PERSONALSURNAME
+            | IS_PERSONALNAMESUFFIX
+            | IS_NAMEORPHONENUMBER => {
+                hints = hints.with(FieldHintFlags::PERSONAL_NAME);
+            }
+            IS_DATE_MONTH | IS_DATE_DAY | IS_DATE_YEAR | IS_DATE_MONTHNAME | IS_DATE_DAYNAME
+            | IS_TIME | IS_TIME_HOUR | IS_TIME_MINORSEC => {
+                hints = hints.with(FieldHintFlags::DATE_OR_TIME);
+            }
+            IS_ALPHANUMERIC_HALFWIDTH => {
+                hints = hints.with(FieldHintFlags::NO_SPELLCHECK);
+            }
+            IS_DIGITS
+            | IS_NUMBER
+            | IS_CURRENCY_AMOUNTANDSYMBOL
+            | IS_CURRENCY_AMOUNT
+            | IS_TELEPHONE_FULLTELEPHONENUMBER
+            | IS_TELEPHONE_COUNTRYCODE
+            | IS_TELEPHONE_AREACODE
+            | IS_TELEPHONE_LOCALNUMBER => {
+                hints = hints.with(FieldHintFlags::NUMBER);
+            }
+            IS_SEARCH => {
+                hints = hints.with(FieldHintFlags::SEARCH);
+            }
+            IS_CHAT => {
+                hints = hints.with(FieldHintFlags::CHAT);
+            }
+            _ => {}
+        }
+    }
+    hints
+}
+
 pub fn classify_tsf_context<F>(
     secure_mode: bool,
     input_scopes: &[i32],
@@ -265,34 +341,28 @@ where
     if secure_mode {
         return (SMARTKEY_PROFILE_BYPASS, "capability:secure_mode");
     }
-    for &scope in input_scopes {
-        match scope {
-            IS_PASSWORD
-            | IS_PRIVATE
-            | IS_NUMERIC_PASSWORD
-            | IS_NUMERIC_PIN
-            | IS_ALPHANUMERIC_PIN
-            | IS_ALPHANUMERIC_PIN_SET => {
-                return (SMARTKEY_PROFILE_BYPASS, "capability:password");
-            }
-            IS_URL => {
-                return (SMARTKEY_PROFILE_BYPASS, "capability:url");
-            }
-            IS_EMAIL_USERNAME | IS_EMAIL_SMTPEMAILADDRESS | IS_LOGINNAME => {
-                return (SMARTKEY_PROFILE_BYPASS, "capability:email");
-            }
-            IS_DIGITS
-            | IS_NUMBER
-            | IS_CURRENCY_AMOUNTANDSYMBOL
-            | IS_CURRENCY_AMOUNT
-            | IS_TELEPHONE_FULLTELEPHONENUMBER
-            | IS_TELEPHONE_COUNTRYCODE
-            | IS_TELEPHONE_AREACODE
-            | IS_TELEPHONE_LOCALNUMBER => {
-                return (SMARTKEY_PROFILE_BYPASS, "capability:numeric_or_disabled");
-            }
-            _ => {}
-        }
+    let hints = input_scopes_to_field_hints(false, input_scopes);
+    if hints.forces_bypass() {
+        let reason = if hints.contains(FieldHintFlags::PASSWORD)
+            || hints.contains(FieldHintFlags::PIN)
+        {
+            "capability:password"
+        } else if hints.contains(FieldHintFlags::URL) {
+            "capability:url"
+        } else if hints.contains(FieldHintFlags::EMAIL) {
+            "capability:email"
+        } else if hints.contains(FieldHintFlags::NUMBER) {
+            "capability:numeric_or_disabled"
+        } else if hints.contains(FieldHintFlags::PERSONAL_NAME)
+            || hints.contains(FieldHintFlags::DATE_OR_TIME)
+        {
+            "capability:name_or_datetime"
+        } else if hints.contains(FieldHintFlags::NO_SPELLCHECK) {
+            "capability:no_spellcheck"
+        } else {
+            "capability:bypass_hint"
+        };
+        return (SMARTKEY_PROFILE_BYPASS, reason);
     }
     classify_app()
 }
@@ -305,17 +375,17 @@ pub unsafe fn classify_app_via_ffi(
     app_utf8: &str,
 ) -> (u8, &'static str) {
     if engine.is_null() {
-        return (SMARTKEY_PROFILE_PROSE, "prose");
+        return (SMARTKEY_PROFILE_BYPASS, "bypass");
     }
     let Ok(c_app) = CString::new(app_utf8) else {
-        return (SMARTKEY_PROFILE_PROSE, "prose");
+        return (SMARTKEY_PROFILE_BYPASS, "bypass");
     };
     let mut reason_ptr: *const std::ffi::c_char = std::ptr::null();
     let prof = smartkey_engine_classify_app(engine, c_app.as_ptr(), &mut reason_ptr);
     let reason = if reason_ptr.is_null() {
-        "prose"
+        "bypass"
     } else {
-        CStr::from_ptr(reason_ptr).to_str().unwrap_or("prose")
+        CStr::from_ptr(reason_ptr).to_str().unwrap_or("bypass")
     };
     let static_reason = match reason {
         "user-app-override" => "user-app-override",
@@ -323,6 +393,7 @@ pub unsafe fn classify_app_via_ffi(
         "program-list" => "program-list",
         "browser" => "browser",
         "chat" => "chat",
+        "bypass" => "bypass",
         _ => "prose",
     };
     (prof, static_reason)
@@ -393,32 +464,7 @@ pub fn verify_pre_cursor_utf16(
     delete_chars: u32,
     expected_suffix: Option<&str>,
 ) -> Option<usize> {
-    if delete_chars == 0 {
-        return Some(0);
-    }
-    let need = delete_chars as usize;
-    let mut scalars: Vec<char> = Vec::with_capacity(pre_utf16.len());
-    for decoded in char::decode_utf16(pre_utf16.iter().copied()) {
-        let ch = decoded.ok()?;
-        scalars.push(ch);
-    }
-    if scalars.len() < need {
-        return None;
-    }
-    let tail = &scalars[scalars.len() - need..];
-    if tail.iter().any(|&c| matches!(c, '\r' | '\n' | '\t')) {
-        return None;
-    }
-    if let Some(expected) = expected_suffix {
-        if !expected.is_empty() {
-            let expected_chars: Vec<char> = expected.chars().collect();
-            if tail != expected_chars.as_slice() {
-                return None;
-            }
-        }
-    }
-    let utf16_len: usize = tail.iter().map(|c| c.len_utf16()).sum();
-    Some(utf16_len)
+    verify_pre_cursor_utf16_len(pre_utf16, delete_chars, expected_suffix)
 }
 
 #[derive(Debug, Default)]
@@ -499,12 +545,12 @@ impl TsfKeyTracker {
         self.en_only_word_streak = 0;
     }
 
-    fn note_word_boundary(&mut self, bridge: &mut impl SessionBridge) -> bool {
+    fn note_word_boundary(&mut self, bridge: &mut impl SessionBridge, now_ms: u64) -> bool {
         let word = std::mem::take(&mut self.current_word);
         let tainted = self.word_tainted;
         self.word_tainted = false;
         if tainted {
-            let _ = bridge.process_key(SMARTKEY_KEY_NAV_OR_CLICK, 0, 0);
+            let _ = bridge.process_key(SMARTKEY_KEY_NAV_OR_CLICK, 0, now_ms);
             return false;
         }
         if word.is_empty() {
@@ -513,7 +559,7 @@ impl TsfKeyTracker {
         let is_vi = bridge.is_vi_dict_word(&word);
         if self.vi_mode_likely && is_vi {
             self.en_only_word_streak = 0;
-            let _ = bridge.process_key(SMARTKEY_KEY_NAV_OR_CLICK, 0, 0);
+            let _ = bridge.process_key(SMARTKEY_KEY_NAV_OR_CLICK, 0, now_ms);
             return false;
         }
         if self.vi_mode_likely
@@ -602,7 +648,7 @@ impl TsfKeyTracker {
                 if key_kind == SMARTKEY_KEY_CHAR {
                     if let Some(ch) = char::from_u32(codepoint) {
                         if is_boundary_char(ch) {
-                            if !self.note_word_boundary(bridge) {
+                            if !self.note_word_boundary(bridge, ev.now_ms) {
                                 return None;
                             }
                         } else if self.word_tainted {
@@ -622,7 +668,7 @@ impl TsfKeyTracker {
                     SMARTKEY_KEY_ENTER | SMARTKEY_KEY_TAB | SMARTKEY_KEY_NAV_OR_CLICK
                 ) {
                     if matches!(key_kind, SMARTKEY_KEY_ENTER | SMARTKEY_KEY_TAB) {
-                        if !self.note_word_boundary(bridge) {
+                        if !self.note_word_boundary(bridge, ev.now_ms) {
                             return None;
                         }
                     } else {
@@ -677,7 +723,7 @@ mod tests {
     use super::*;
     use smartkey_ffi::{
         smartkey_engine_free, smartkey_engine_new, smartkey_session_free, smartkey_session_new,
-        SMARTKEY_PRESET_BALANCED, SMARTKEY_PROFILE_BROWSER,
+        SMARTKEY_PRESET_BALANCED, SMARTKEY_PROFILE_BROWSER, SMARTKEY_PROFILE_PROSE,
     };
 
     fn ev_char(ch: char, now_ms: u64) -> KeyEventInput {
@@ -892,5 +938,66 @@ mod tests {
             classify_tsf_context(false, &[], || (SMARTKEY_PROFILE_BROWSER, "browser")),
             (SMARTKEY_PROFILE_BROWSER, "browser")
         );
+    }
+
+    #[test]
+    fn rf5_now_ms_forwarding_and_field_hint_bypass() {
+        struct RecordingBridge {
+            calls: Vec<(u8, u32, u64)>,
+        }
+        impl SessionBridge for RecordingBridge {
+            fn snapshot(&self) -> SnapshotInfo {
+                SnapshotInfo::default()
+            }
+            fn process_key(&mut self, key_kind: u8, codepoint: u32, now_ms: u64) -> EngineAction {
+                self.calls.push((key_kind, codepoint, now_ms));
+                EngineAction::PassThrough
+            }
+            fn is_english_word(&self, _word: &str) -> bool {
+                false
+            }
+            fn is_vi_dict_word(&self, word: &str) -> bool {
+                word == "anh"
+            }
+        }
+
+        let mut tracker = TsfKeyTracker::new();
+        let mut bridge = RecordingBridge { calls: Vec::new() };
+        let injected = KeyEventInput {
+            vkey: VK_PACKET,
+            scan_code: 'ệ' as u16,
+            unicode_char: Some('ệ'),
+            ctrl: false,
+            alt: false,
+            shift: false,
+            win: false,
+            is_injected: true,
+            now_ms: 1000,
+        };
+        let _ = tracker.on_test_key_down(&mut bridge, injected);
+        bridge.calls.clear();
+
+        let _ = tracker.on_test_key_down(&mut bridge, ev_char(' ', 1234));
+        assert_eq!(bridge.calls, vec![(SMARTKEY_KEY_NAV_OR_CLICK, 0, 1234)]);
+
+        for (i, ch) in ['a', 'n', 'h'].into_iter().enumerate() {
+            let _ = tracker.on_test_key_down(&mut bridge, ev_char(ch, 2000 + i as u64 * 10));
+        }
+        bridge.calls.clear();
+        let _ = tracker.on_test_key_down(&mut bridge, ev_char(' ', 2500));
+        assert_eq!(bridge.calls, vec![(SMARTKEY_KEY_NAV_OR_CLICK, 0, 2500)]);
+
+        let (prof, reason) = unsafe { classify_app_via_ffi(std::ptr::null(), "notepad") };
+        assert_eq!(prof, SMARTKEY_PROFILE_BYPASS);
+        assert_eq!(reason, "bypass");
+
+        for scope in [IS_PERSONALFULLNAME, IS_NAMEORPHONENUMBER, IS_DATE_MONTH, IS_TIME, IS_ALPHANUMERIC_HALFWIDTH] {
+            let (p, _) = classify_tsf_context(false, &[scope], || (SMARTKEY_PROFILE_PROSE, "prose"));
+            assert_eq!(p, SMARTKEY_PROFILE_BYPASS, "scope {scope} must bypass");
+        }
+        assert!(FieldHintFlags::TERMINAL.forces_bypass());
+        assert!(FieldHintFlags::PERSONAL_NAME.forces_bypass());
+        assert!(FieldHintFlags::DATE_OR_TIME.forces_bypass());
+        assert!(FieldHintFlags::from_bits_preserve(1 << 31).forces_bypass());
     }
 }

@@ -2846,9 +2846,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "smartkey-adapter-kit"
+version = "0.4.2"
+dependencies = [
+ "serde",
+ "serde_json",
+ "smartkey-core",
+]
+
+[[package]]
 name = "smartkey-ffi"
 version = "0.4.2"
 dependencies = [
+ "smartkey-adapter-kit",
  "smartkey-core",
 ]
 
@@ -2866,6 +2876,7 @@ name = "smartkey-tsf"
 version = "0.4.2"
 dependencies = [
  "serde_json",
+ "smartkey-adapter-kit",
  "smartkey-core",
  "smartkey-ffi",
  "windows 0.61.3",

@@ -245,30 +245,49 @@ inline std::string extractClientAppName(std::string_view rawClient) {
     return std::string(stripped);
 }
 
-/// Returns true when IBus `set_content_type(purpose, hints)` indicates a field
-/// where autocorrect must stay completely hands-off.
-inline bool isBypassContentType(uint32_t purpose, uint32_t hints) {
+inline uint32_t contentTypeToFieldHints(uint32_t purpose, uint32_t hints) {
+    uint32_t out = SMARTKEY_FIELD_HINT_NONE;
     switch (purpose) {
     case IBUS_INPUT_PURPOSE_PASSWORD:
+        out |= SMARTKEY_FIELD_HINT_PASSWORD;
+        break;
     case IBUS_INPUT_PURPOSE_PIN:
+        out |= SMARTKEY_FIELD_HINT_PIN;
+        break;
     case IBUS_INPUT_PURPOSE_URL:
+        out |= SMARTKEY_FIELD_HINT_URL;
+        break;
     case IBUS_INPUT_PURPOSE_EMAIL:
+        out |= SMARTKEY_FIELD_HINT_EMAIL;
+        break;
+    case IBUS_INPUT_PURPOSE_NAME:
+        out |= SMARTKEY_FIELD_HINT_PERSONAL_NAME;
+        break;
     case IBUS_INPUT_PURPOSE_NUMBER:
     case IBUS_INPUT_PURPOSE_DIGITS:
     case IBUS_INPUT_PURPOSE_PHONE:
+        out |= SMARTKEY_FIELD_HINT_NUMBER;
+        break;
     case IBUS_INPUT_PURPOSE_TERMINAL:
-        return true;
+        out |= SMARTKEY_FIELD_HINT_TERMINAL;
+        break;
     default:
         break;
     }
 
     if ((hints & IBUS_INPUT_HINT_NO_SPELLCHECK) != 0) {
-        return true;
+        out |= SMARTKEY_FIELD_HINT_NO_SPELLCHECK;
     }
     if ((hints & IBUS_INPUT_HINT_PRIVATE) != 0) {
-        return true;
+        out |= SMARTKEY_FIELD_HINT_PASSWORD;
     }
-    return false;
+    return out;
+}
+
+/// Returns true when IBus `set_content_type(purpose, hints)` indicates a field
+/// where autocorrect must stay completely hands-off.
+inline bool isBypassContentType(uint32_t purpose, uint32_t hints) {
+    return contentTypeToFieldHints(purpose, hints) != SMARTKEY_FIELD_HINT_NONE;
 }
 
 inline bool isIBusModifierKeyval(uint32_t keyval) {

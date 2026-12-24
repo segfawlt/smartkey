@@ -217,6 +217,14 @@ std::filesystem::path resolveHomeDir() {
 }
 
 std::filesystem::path resolveConfigDir() {
+    if (char *resolved = smartkey_resolve_xdg_dir(SMARTKEY_XDG_CONFIG, true);
+        resolved != nullptr) {
+        std::filesystem::path out(resolved);
+        smartkey_string_free(resolved);
+        if (!out.empty()) {
+            return out;
+        }
+    }
     if (const char *xdg = std::getenv("XDG_CONFIG_HOME");
         xdg != nullptr && xdg[0] != '\0') {
         return std::filesystem::path(xdg) / "smartkey";
@@ -229,6 +237,14 @@ std::filesystem::path resolveConfigDir() {
 }
 
 std::filesystem::path resolveStateLogDir() {
+    if (char *resolved = smartkey_resolve_xdg_dir(SMARTKEY_XDG_STATE, true);
+        resolved != nullptr) {
+        std::filesystem::path out(resolved);
+        smartkey_string_free(resolved);
+        if (!out.empty()) {
+            return out / "logs";
+        }
+    }
     if (const char *xdg = std::getenv("XDG_STATE_HOME");
         xdg != nullptr && xdg[0] != '\0') {
         return std::filesystem::path(xdg) / "smartkey" / "logs";
@@ -533,7 +549,11 @@ void showNotificationTip(Instance *instance, const std::string &tag,
 
 SmartKeyAddon::SmartKeyAddon(Instance *instance)
     : instance_(instance),
-      factory_([](InputContext &) { return new SmartKeyState(); }) {
+      factory_([this](InputContext &) {
+          auto *state = new SmartKeyState();
+          state->setEngineRef(engine_);
+          return state;
+      }) {
     {
         SmartKeyIniConfig iniCfg{};
         readAsIni(iniCfg, "conf/smartkey.conf");
@@ -558,6 +578,7 @@ SmartKeyAddon::SmartKeyAddon(Instance *instance)
         FCITX_ERROR() << "SmartKey failed to initialize engine at " << rulesPath;
         return;
     }
+    smartkey_engine_set_flush_policy(engine_, SMARTKEY_FLUSH_DEFERRED);
     if (!logDirPath.empty()) {
         const auto logDir = logDirPath.string();
         smartkey_engine_set_log_dir(engine_, logDir.c_str());
@@ -732,7 +753,7 @@ void SmartKeyAddon::reloadConfig() {
     if (!reloadedViaContext) {
         if (auto *tmp = smartkey_session_new()) {
             smartkey_session_reset(tmp, engine_);
-            smartkey_session_free(tmp);
+            smartkey_session_free_with_engine(tmp, engine_);
         }
     }
 }
@@ -1021,35 +1042,59 @@ uint8_t SmartKeyAddon::classifyProfile(InputContext *ic,
 
     const std::string_view rawProg = ic->program();
 
-    if (engine_ != nullptr) {
-        const std::string appStr(appName);
-        const char *ffiReason = "prose";
-        const uint8_t prof =
+    if (engine_ == nullptr) {
+        setReason("bypass");
+        return SMARTKEY_PROFILE_BYPASS;
+    }
+
+    uint32_t fieldHints = SMARTKEY_FIELD_HINT_NONE;
+    if (flags.test(CapabilityFlag::PasswordOrSensitive)) {
+        fieldHints |= SMARTKEY_FIELD_HINT_PASSWORD;
+    }
+    if (flags.test(CapabilityFlag::Terminal)) {
+        fieldHints |= SMARTKEY_FIELD_HINT_TERMINAL;
+    }
+    if (flags.test(CapabilityFlag::Url)) {
+        fieldHints |= SMARTKEY_FIELD_HINT_URL;
+    }
+    if (flags.test(CapabilityFlag::Email)) {
+        fieldHints |= SMARTKEY_FIELD_HINT_EMAIL;
+    }
+    if (flags.testAny(CapabilityFlags{
+            CapabilityFlag::Digit, CapabilityFlag::Number,
+            CapabilityFlag::Dialable, CapabilityFlag::Disable})) {
+        fieldHints |= SMARTKEY_FIELD_HINT_NUMBER;
+    }
+    if (flags.test(CapabilityFlag::NoSpellCheck)) {
+        fieldHints |= SMARTKEY_FIELD_HINT_NO_SPELLCHECK;
+    }
+    if (flags.test(CapabilityFlag::Name)) {
+        fieldHints |= SMARTKEY_FIELD_HINT_PERSONAL_NAME;
+    }
+    if (flags.testAny(CapabilityFlags{CapabilityFlag::Date, CapabilityFlag::Time})) {
+        fieldHints |= SMARTKEY_FIELD_HINT_DATE_OR_TIME;
+    }
+
+    const std::string appStr(appName);
+    const std::string progStr(rawProg);
+    const uint8_t unifiedProf = smartkey_engine_classify_field_and_app(
+        engine_, fieldHints, appStr.c_str(), progStr.c_str());
+    if (unifiedProf == SMARTKEY_PROFILE_BYPASS) {
+        const char *ffiReason = "bypass";
+        const uint8_t appProf =
             smartkey_engine_classify_app(engine_, appStr.c_str(), &ffiReason);
-        setReason(ffiReason != nullptr ? ffiReason : "prose");
-        return prof;
+        if (appProf == SMARTKEY_PROFILE_BYPASS && ffiReason != nullptr) {
+            setReason(ffiReason);
+        } else {
+            setReason("field_hint_bypass");
+        }
+        return SMARTKEY_PROFILE_BYPASS;
     }
 
-    if (rawProg.empty()) {
-        setReason("prose");
-        return SMARTKEY_PROFILE_PROSE;
-    }
-
-    const uint8_t prof = classifyProgramName(rawProg);
-    switch (prof) {
-    case SMARTKEY_PROFILE_BYPASS:
-        setReason("program-list");
-        break;
-    case SMARTKEY_PROFILE_BROWSER:
-        setReason("browser");
-        break;
-    case SMARTKEY_PROFILE_CHAT:
-        setReason("chat");
-        break;
-    default:
-        setReason("prose");
-        break;
-    }
+    const char *ffiReason = "prose";
+    const uint8_t prof =
+        smartkey_engine_classify_app(engine_, appStr.c_str(), &ffiReason);
+    setReason(ffiReason != nullptr ? ffiReason : "prose");
     return prof;
 }
 

@@ -293,3 +293,165 @@ int main() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn rf5_ffi_v2_fail_closed_and_additive_surface() {
+    unsafe {
+        let mut reason_ptr: *const std::ffi::c_char = ptr::null();
+        let app = CString::new("libreoffice").unwrap();
+        assert_eq!(
+            smartkey_engine_classify_app(ptr::null(), app.as_ptr(), &mut reason_ptr),
+            SMARTKEY_PROFILE_BYPASS
+        );
+        assert_eq!(
+            smartkey_engine_classify_field_and_app(
+                ptr::null(),
+                SMARTKEY_FIELD_HINT_NONE,
+                app.as_ptr(),
+                ptr::null()
+            ),
+            SMARTKEY_PROFILE_BYPASS
+        );
+
+        let eng = smartkey_engine_new(ptr::null(), ptr::null(), SMARTKEY_PRESET_BALANCED);
+        assert!(!eng.is_null());
+        let sess = smartkey_session_new();
+        assert!(!sess.is_null());
+
+        assert_eq!(
+            smartkey_engine_classify_field_and_app(eng, 1u32 << 31, app.as_ptr(), ptr::null()),
+            SMARTKEY_PROFILE_BYPASS
+        );
+        for hint in [
+            SMARTKEY_FIELD_HINT_PASSWORD,
+            SMARTKEY_FIELD_HINT_PIN,
+            SMARTKEY_FIELD_HINT_OTP,
+            SMARTKEY_FIELD_HINT_CREDIT_CARD,
+            SMARTKEY_FIELD_HINT_EMAIL,
+            SMARTKEY_FIELD_HINT_URL,
+            SMARTKEY_FIELD_HINT_TERMINAL,
+            SMARTKEY_FIELD_HINT_NO_SPELLCHECK,
+            SMARTKEY_FIELD_HINT_NO_AUTOCORRECT,
+            SMARTKEY_FIELD_HINT_PERSONAL_NAME,
+            SMARTKEY_FIELD_HINT_DATE_OR_TIME,
+            SMARTKEY_FIELD_HINT_NUMBER,
+        ] {
+            assert_eq!(
+                smartkey_engine_classify_field_and_app(eng, hint, app.as_ptr(), ptr::null()),
+                SMARTKEY_PROFILE_BYPASS
+            );
+        }
+
+        smartkey_session_set_profile(sess, 255);
+        let mut act = SmartKeyAction::default();
+        for ch in "teh ".chars() {
+            assert!(smartkey_session_process_key(
+                sess,
+                eng,
+                SMARTKEY_KEY_CHAR,
+                ch as u32,
+                100,
+                &mut act
+            ));
+            assert_eq!(act.kind, SMARTKEY_ACTION_PASS_THROUGH);
+        }
+
+        smartkey_session_set_profile(sess, SMARTKEY_PROFILE_PROSE);
+        smartkey_engine_set_flush_policy(eng, SMARTKEY_FLUSH_DEFERRED);
+        assert!(smartkey_engine_flush_now(eng));
+
+        let key = CString::new("settings.dialect").unwrap();
+        let val = CString::new("en_GB").unwrap();
+        assert!(smartkey_engine_set_setting_kv(eng, key.as_ptr(), val.as_ptr()));
+        let got = smartkey_engine_get_setting_kv(eng, key.as_ptr());
+        assert!(!got.is_null());
+        assert_eq!(CStr::from_ptr(got).to_str().unwrap(), "en_GB");
+        smartkey_string_free(got);
+
+        assert!(smartkey_resolve_xdg_dir(99, false).is_null());
+        let xdg_state = smartkey_resolve_xdg_dir(SMARTKEY_XDG_STATE, false);
+        assert!(!xdg_state.is_null());
+        assert!(!CStr::from_ptr(xdg_state).to_str().unwrap().is_empty());
+        smartkey_string_free(xdg_state);
+
+        let log_dir =
+            std::env::temp_dir().join(format!("smartkey_ffi_rec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&log_dir);
+        let c_log_dir = CString::new(log_dir.to_str().unwrap()).unwrap();
+        let rec = smartkey_flight_recorder_new(c_log_dir.as_ptr());
+        assert!(!rec.is_null());
+        let ev_kind = CString::new("key").unwrap();
+        let ev_detail = CString::new("rf5").unwrap();
+        assert!(smartkey_flight_recorder_record(
+            rec,
+            ev_kind.as_ptr(),
+            1,
+            app.as_ptr(),
+            SMARTKEY_PROFILE_PROSE,
+            b'a' as u32,
+            ev_detail.as_ptr()
+        ));
+        smartkey_flight_recorder_free(rec);
+        let _ = fs::remove_dir_all(&log_dir);
+
+        smartkey_session_reset(sess, eng);
+        for ch in "teh".chars() {
+            assert!(smartkey_session_process_key(
+                sess,
+                eng,
+                SMARTKEY_KEY_CHAR,
+                ch as u32,
+                1000,
+                &mut act
+            ));
+        }
+        assert!(smartkey_session_process_key(
+            sess,
+            eng,
+            SMARTKEY_KEY_NAV_OR_CLICK,
+            0,
+            0,
+            &mut act
+        ));
+        smartkey_session_reset(sess, eng);
+        let caps = SmartKeyHostCaps {
+            supports_preedit: true,
+            supports_surrounding_text: true,
+        };
+        for ch in "teh".chars() {
+            let res = smartkey_session_step_turn(
+                sess,
+                eng,
+                SMARTKEY_KEY_CHAR,
+                ch as u32,
+                2000,
+                caps,
+                ptr::null(),
+                ptr::null(),
+            );
+            smartkey_turn_result_free(res);
+        }
+        let active = CString::new("teh").unwrap();
+        let pre = CString::new("hello ").unwrap();
+        let turn = smartkey_session_step_turn(
+            sess,
+            eng,
+            SMARTKEY_KEY_CHAR,
+            b' ' as u32,
+            2010,
+            caps,
+            pre.as_ptr(),
+            active.as_ptr(),
+        );
+        assert_eq!(turn.kind, SMARTKEY_TURN_REPLACE_COMMITTED);
+        assert_eq!(turn.delete_chars, 0);
+        assert!(!turn.text.is_null());
+        assert_eq!(CStr::from_ptr(turn.text).to_str().unwrap(), "the ");
+        smartkey_turn_result_free(turn);
+
+        smartkey_session_free_with_engine(sess, eng);
+        let sess2 = smartkey_session_new();
+        smartkey_session_free_with_engine(sess2, ptr::null_mut());
+        smartkey_engine_free(eng);
+    }
+}

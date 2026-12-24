@@ -91,7 +91,7 @@ public:
     SmartKeyAndroidState() : session_(smartkey_session_new()) {}
     ~SmartKeyAndroidState() override {
         if (session_ != nullptr) {
-            smartkey_session_free(session_);
+            smartkey_session_free_with_engine(session_, engineRef_);
             session_ = nullptr;
         }
     }
@@ -99,15 +99,17 @@ public:
     SmartKeyAndroidState(const SmartKeyAndroidState &) = delete;
     SmartKeyAndroidState &operator=(const SmartKeyAndroidState &) = delete;
 
+    void setEngineRef(SmartKeyEngineHandle *engine) { engineRef_ = engine; }
     [[nodiscard]] SmartKeySessionHandle *session() const { return session_; }
 
     std::string activePreedit;
     std::string lastApp;
     std::string lastLang;
-    uint8_t lastProfile = SMARTKEY_PROFILE_PROSE;
+    uint8_t lastProfile = SMARTKEY_PROFILE_BYPASS;
 
 private:
     SmartKeySessionHandle *session_ = nullptr;
+    SmartKeyEngineHandle *engineRef_ = nullptr;
 };
 
 class SmartKeyAndroidEngine final : public InputMethodEngineV3 {

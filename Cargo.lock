@@ -1457,6 +1457,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
+name = "smartkey-adapter-kit"
+version = "0.4.2"
+dependencies = [
+ "serde",
+ "serde_json",
+ "smartkey-core",
+]
+
+[[package]]
 name = "smartkey-cli"
 version = "0.4.2"
 dependencies = [
@@ -1466,6 +1475,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smartkey-core",
+ "smartkey-packgen",
  "smartkey-tsf",
  "smartkey-ui",
  "windows",
@@ -1487,7 +1497,19 @@ dependencies = [
 name = "smartkey-ffi"
 version = "0.4.2"
 dependencies = [
+ "smartkey-adapter-kit",
  "smartkey-core",
+]
+
+[[package]]
+name = "smartkey-packgen"
+version = "0.4.2"
+dependencies = [
+ "fst",
+ "serde",
+ "serde_json",
+ "smartkey-core",
+ "toml_edit 0.22.27",
 ]
 
 [[package]]
@@ -1495,6 +1517,7 @@ name = "smartkey-tsf"
 version = "0.4.2"
 dependencies = [
  "serde_json",
+ "smartkey-adapter-kit",
  "smartkey-core",
  "smartkey-ffi",
  "windows",

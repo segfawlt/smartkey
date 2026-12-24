@@ -6,11 +6,17 @@ use std::path::PathBuf;
 use std::ptr;
 use std::slice;
 
-use smartkey_core::{
-    Aggressiveness, AppProfile, Dialect, EventLogLevel, KeyInput, LangId, LatinScorer, LearnEvent,
-    LearningMode, LotusOptions, PackLexicon, PassiveLearningScope, Preset, RuleStore,
-    SessionAction, SmartKeyEngine, SmartKeySession, UndoMode, UserRuleView, W2uMode,
+use smartkey_adapter_kit::{
+    classify_field_and_app, ensure_private_dir, step_turn, AdapterTurn, FieldHintFlags,
+    FlightRecorder, HostCapabilities, SmartKeyPaths,
 };
+use smartkey_core::{
+    Aggressiveness, AppProfile, Dialect, EventLogLevel, FlushPolicy, KeyInput, LangId, LatinScorer,
+    LearnEvent, LearningMode, PackLexicon, PassiveLearningScope, Preset, RuleStore, SessionAction,
+    SmartKeyEngine, SmartKeySession, UndoMode, UserRuleView, SETTINGS_SCHEMA,
+};
+#[cfg(feature = "lang-vi")]
+use smartkey_core::{LotusOptions, W2uMode};
 
 pub const SMARTKEY_PRESET_BALANCED: u8 = 0;
 pub const SMARTKEY_PRESET_CHAT_CASUAL: u8 = 1;
@@ -179,7 +185,8 @@ fn decode_profile(profile: u8) -> AppProfile {
         SMARTKEY_PROFILE_BYPASS => AppProfile::Bypass,
         SMARTKEY_PROFILE_BROWSER => AppProfile::Browser,
         SMARTKEY_PROFILE_CHAT => AppProfile::Chat,
-        _ => AppProfile::Prose,
+        SMARTKEY_PROFILE_PROSE => AppProfile::Prose,
+        _ => AppProfile::Bypass,
     }
 }
 
@@ -518,6 +525,14 @@ fn validate_settings(s: &SmartKeySettings) -> Result<(), ()> {
     Ok(())
 }
 
+fn canonical_setting_key(key: &'static str) -> &'static str {
+    SETTINGS_SCHEMA
+        .iter()
+        .find(|d| d.canonical == key || d.aliases.contains(&key))
+        .map(|d| d.canonical)
+        .unwrap_or(key)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn smartkey_engine_get_settings(
     engine: *mut SmartKeyEngineHandle,
@@ -541,7 +556,9 @@ pub unsafe extern "C" fn smartkey_engine_apply_settings(
     if settings.is_null() {
         return false;
     }
-    let next = *settings;
+    let Ok(next) = catch_unwind(AssertUnwindSafe(|| *settings)) else {
+        return false;
+    };
     if validate_settings(&next).is_err() {
         return false;
     }
@@ -551,9 +568,12 @@ pub unsafe extern "C" fn smartkey_engine_apply_settings(
         let cur = snapshot_settings(eng.store());
         let mut updates: Vec<(&'static str, String)> = Vec::new();
 
+        let push_kv = |out: &mut Vec<(&'static str, String)>, key: &'static str, val: String| {
+            out.push((canonical_setting_key(key), val));
+        };
         let push_bool = |out: &mut Vec<(&'static str, String)>, key: &'static str, old: bool, val: bool| {
             if old != val {
-                out.push((key, val.to_string()));
+                push_kv(out, key, val.to_string());
             }
         };
 
@@ -565,7 +585,7 @@ pub unsafe extern "C" fn smartkey_engine_apply_settings(
                 SMARTKEY_AGGRESSIVENESS_AGGRESSIVE => "aggressive",
                 _ => return false,
             };
-            updates.push(("settings.aggressiveness", v.to_string()));
+            push_kv(&mut updates, "settings.aggressiveness", v.to_string());
         }
         if cur.dialect != next.dialect {
             let v = match next.dialect {
@@ -574,7 +594,7 @@ pub unsafe extern "C" fn smartkey_engine_apply_settings(
                 SMARTKEY_DIALECT_EN_GB => "en_GB",
                 _ => return false,
             };
-            updates.push(("settings.dialect", v.to_string()));
+            push_kv(&mut updates, "settings.dialect", v.to_string());
         }
         push_bool(
             &mut updates,
@@ -625,10 +645,10 @@ pub unsafe extern "C" fn smartkey_engine_apply_settings(
                 SMARTKEY_UNDO_OFF => "off",
                 _ => return false,
             };
-            updates.push(("settings.undo_mode", v.to_string()));
+            push_kv(&mut updates, "settings.undo_mode", v.to_string());
         }
         if cur.undo_window_ms != next.undo_window_ms {
-            updates.push(("settings.undo_window_ms", next.undo_window_ms.to_string()));
+            push_kv(&mut updates, "settings.undo_window_ms", next.undo_window_ms.to_string());
         }
         push_bool(&mut updates, "plugins.vi_lotus", cur.vi_lotus, next.vi_lotus);
         if cur.unknown_app_policy != next.unknown_app_policy {
@@ -640,7 +660,7 @@ pub unsafe extern "C" fn smartkey_engine_apply_settings(
                 SMARTKEY_UNKNOWN_APP_PROSE => "prose",
                 _ => return false,
             };
-            updates.push(("app_profiles.unknown_app_policy", v.to_string()));
+            push_kv(&mut updates, "app_profiles.unknown_app_policy", v.to_string());
         }
         push_bool(&mut updates, "diagnostics.event_log", cur.event_log, next.event_log);
         if cur.log_level != next.log_level {
@@ -649,16 +669,17 @@ pub unsafe extern "C" fn smartkey_engine_apply_settings(
                 SMARTKEY_LOG_LEVEL_ALL => "all",
                 _ => return false,
             };
-            updates.push(("diagnostics.log_level", v.to_string()));
+            push_kv(&mut updates, "diagnostics.log_level", v.to_string());
         }
         if cur.keep_days != next.keep_days {
-            updates.push(("diagnostics.keep_days", next.keep_days.to_string()));
+            push_kv(&mut updates, "diagnostics.keep_days", next.keep_days.to_string());
         }
         if cur.near_miss_band_pct != next.near_miss_band_pct {
-            updates.push((
+            push_kv(
+                &mut updates,
                 "diagnostics.near_miss_band",
                 format!("{:.2}", f64::from(next.near_miss_band_pct) / 100.0),
-            ));
+            );
         }
         push_bool(&mut updates, "diagnostics.trace_log", cur.trace_log, next.trace_log);
         push_bool(
@@ -674,7 +695,7 @@ pub unsafe extern "C" fn smartkey_engine_apply_settings(
                 SMARTKEY_LEARNING_OFF => "off",
                 _ => return false,
             };
-            updates.push(("learning.mode", v.to_string()));
+            push_kv(&mut updates, "learning.mode", v.to_string());
         }
         if cur.unknown_words_scope != next.unknown_words_scope {
             let v = match next.unknown_words_scope {
@@ -683,22 +704,23 @@ pub unsafe extern "C" fn smartkey_engine_apply_settings(
                 SMARTKEY_PASSIVE_SCOPE_PROSE_ONLY => "prose_only",
                 _ => return false,
             };
-            updates.push(("learning.unknown_words_scope", v.to_string()));
+            push_kv(&mut updates, "learning.unknown_words_scope", v.to_string());
         }
         if cur.fix_threshold != next.fix_threshold {
-            updates.push(("learning.fix_threshold", next.fix_threshold.to_string()));
+            push_kv(&mut updates, "learning.fix_threshold", next.fix_threshold.to_string());
         }
         if cur.unknown_threshold != next.unknown_threshold {
-            updates.push((
+            push_kv(
+                &mut updates,
                 "learning.unknown_threshold",
                 next.unknown_threshold.to_string(),
-            ));
+            );
         }
         if cur.block_threshold != next.block_threshold {
-            updates.push(("learning.block_threshold", next.block_threshold.to_string()));
+            push_kv(&mut updates, "learning.block_threshold", next.block_threshold.to_string());
         }
         if cur.staged_ttl_days != next.staged_ttl_days {
-            updates.push(("learning.staged_ttl_days", next.staged_ttl_days.to_string()));
+            push_kv(&mut updates, "learning.staged_ttl_days", next.staged_ttl_days.to_string());
         }
 
         if updates.is_empty() {
@@ -896,7 +918,9 @@ pub unsafe extern "C" fn smartkey_session_debug_snapshot(
     if out_snapshot.is_null() {
         return false;
     }
-    *out_snapshot = SmartKeySessionSnapshot::default();
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        *out_snapshot = SmartKeySessionSnapshot::default();
+    }));
     with_session_ref(session, false, |sess| {
         let snap = sess.debug_snapshot();
         let (buf_utf8, buf_byte_len) = borrowed_str_parts(snap.active_buf);
@@ -924,6 +948,7 @@ fn static_reason_cstr(reason: &str) -> *const c_char {
         "program-list" => c"program-list".as_ptr(),
         "browser" => c"browser".as_ptr(),
         "chat" => c"chat".as_ptr(),
+        "bypass" => c"bypass".as_ptr(),
         _ => c"prose".as_ptr(),
     }
 }
@@ -954,21 +979,24 @@ pub unsafe extern "C" fn smartkey_engine_classify_app(
     app_utf8: *const c_char,
     out_reason_utf8: *mut *const c_char,
 ) -> u8 {
-    if !out_reason_utf8.is_null() {
-        *out_reason_utf8 = c"prose".as_ptr();
-    }
-    let app = if app_utf8.is_null() {
-        ""
-    } else {
-        CStr::from_ptr(app_utf8).to_str().unwrap_or("")
-    };
-    with_engine_ref(engine, SMARTKEY_PROFILE_PROSE, |eng| {
-        let (prof, reason) = eng.store().compiled().app_profiles.classify_app(app);
+    catch_unwind(AssertUnwindSafe(|| {
         if !out_reason_utf8.is_null() {
-            *out_reason_utf8 = static_reason_cstr(reason);
+            *out_reason_utf8 = c"bypass".as_ptr();
         }
-        encode_profile(prof)
-    })
+        let app = if app_utf8.is_null() {
+            ""
+        } else {
+            CStr::from_ptr(app_utf8).to_str().unwrap_or("")
+        };
+        with_engine_ref(engine, SMARTKEY_PROFILE_BYPASS, |eng| {
+            let (prof, reason) = eng.store().compiled().app_profiles.classify_app(app);
+            if !out_reason_utf8.is_null() {
+                *out_reason_utf8 = static_reason_cstr(reason);
+            }
+            encode_profile(prof)
+        })
+    }))
+    .unwrap_or(SMARTKEY_PROFILE_BYPASS)
 }
 
 #[no_mangle]
@@ -1452,6 +1480,7 @@ pub unsafe extern "C" fn smartkey_engine_set_vi_options(
     w2u_mode: u8,
     bracket_transform: bool,
 ) {
+    #[cfg(feature = "lang-vi")]
     with_engine_mut(engine, (), |eng| {
         let w2u = match w2u_mode {
             SMARTKEY_W2U_DISABLED => W2uMode::Disabled,
@@ -1466,8 +1495,20 @@ pub unsafe extern "C" fn smartkey_engine_set_vi_options(
             free_marking,
             w2u,
             bracket_transform,
+            input_method: eng.store().lotus_options().input_method,
         }));
     });
+    #[cfg(not(feature = "lang-vi"))]
+    let _ = (
+        engine,
+        auto_non_vn_restore,
+        dd_free_style,
+        spell_check_with_dicts,
+        modern_style,
+        free_marking,
+        w2u_mode,
+        bracket_transform,
+    );
 }
 
 #[no_mangle]
@@ -1487,13 +1528,13 @@ pub unsafe extern "C" fn smartkey_session_get_composing_preedit(
     out_buf: *mut c_char,
     out_cap: usize,
 ) -> u32 {
-    if !out_buf.is_null() && out_cap > 0 {
-        *out_buf = 0;
-    }
-    if session.is_null() || engine.is_null() || (*session).poisoned || (*engine).poisoned {
-        return 0;
-    }
     catch_unwind(AssertUnwindSafe(|| {
+        if !out_buf.is_null() && out_cap > 0 {
+            *out_buf = 0;
+        }
+        if session.is_null() || engine.is_null() || (*session).poisoned || (*engine).poisoned {
+            return 0;
+        }
         let text = (*session).inner.composing_preedit(&(*engine).inner);
         write_optional_utf8_cstr(text, out_buf, out_cap)
     }))
@@ -1507,17 +1548,368 @@ pub unsafe extern "C" fn smartkey_session_get_composing_flush(
     out_buf: *mut c_char,
     out_cap: usize,
 ) -> u32 {
-    if !out_buf.is_null() && out_cap > 0 {
-        *out_buf = 0;
-    }
-    if session.is_null() || engine.is_null() || (*session).poisoned || (*engine).poisoned {
-        return 0;
-    }
     catch_unwind(AssertUnwindSafe(|| {
+        if !out_buf.is_null() && out_cap > 0 {
+            *out_buf = 0;
+        }
+        if session.is_null() || engine.is_null() || (*session).poisoned || (*engine).poisoned {
+            return 0;
+        }
         let text = (*session).inner.composing_flush_text(&(*engine).inner);
         write_optional_utf8_cstr(text, out_buf, out_cap)
     }))
     .unwrap_or(0)
+}
+
+pub const SMARTKEY_FLUSH_IMMEDIATE: u8 = 0;
+pub const SMARTKEY_FLUSH_DEFERRED: u8 = 1;
+
+pub const SMARTKEY_FIELD_HINT_NONE: u32 = FieldHintFlags::NONE.0;
+pub const SMARTKEY_FIELD_HINT_PASSWORD: u32 = FieldHintFlags::PASSWORD.0;
+pub const SMARTKEY_FIELD_HINT_PIN: u32 = FieldHintFlags::PIN.0;
+pub const SMARTKEY_FIELD_HINT_OTP: u32 = FieldHintFlags::OTP.0;
+pub const SMARTKEY_FIELD_HINT_CREDIT_CARD: u32 = FieldHintFlags::CREDIT_CARD.0;
+pub const SMARTKEY_FIELD_HINT_EMAIL: u32 = FieldHintFlags::EMAIL.0;
+pub const SMARTKEY_FIELD_HINT_URL: u32 = FieldHintFlags::URL.0;
+pub const SMARTKEY_FIELD_HINT_SEARCH: u32 = FieldHintFlags::SEARCH.0;
+pub const SMARTKEY_FIELD_HINT_TERMINAL: u32 = FieldHintFlags::TERMINAL.0;
+pub const SMARTKEY_FIELD_HINT_CODE: u32 = FieldHintFlags::CODE.0;
+pub const SMARTKEY_FIELD_HINT_NO_SPELLCHECK: u32 = FieldHintFlags::NO_SPELLCHECK.0;
+pub const SMARTKEY_FIELD_HINT_NO_AUTOCORRECT: u32 = FieldHintFlags::NO_AUTOCORRECT.0;
+pub const SMARTKEY_FIELD_HINT_CHAT: u32 = FieldHintFlags::CHAT.0;
+pub const SMARTKEY_FIELD_HINT_PROSE: u32 = FieldHintFlags::PROSE.0;
+pub const SMARTKEY_FIELD_HINT_PERSONAL_NAME: u32 = FieldHintFlags::PERSONAL_NAME.0;
+pub const SMARTKEY_FIELD_HINT_DATE_OR_TIME: u32 = FieldHintFlags::DATE_OR_TIME.0;
+pub const SMARTKEY_FIELD_HINT_NUMBER: u32 = FieldHintFlags::NUMBER.0;
+
+pub const SMARTKEY_XDG_CONFIG: u8 = 0;
+pub const SMARTKEY_XDG_STATE: u8 = 1;
+pub const SMARTKEY_XDG_DATA: u8 = 2;
+
+pub const SMARTKEY_TURN_FORWARD_KEY: u8 = 0;
+pub const SMARTKEY_TURN_CONSUME_NOOP: u8 = 1;
+pub const SMARTKEY_TURN_UPDATE_PREEDIT: u8 = 2;
+pub const SMARTKEY_TURN_CLEAR_PREEDIT_AND_COMMIT: u8 = 3;
+pub const SMARTKEY_TURN_REPLACE_COMMITTED: u8 = 4;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SmartKeyHostCaps {
+    pub supports_preedit: bool,
+    pub supports_surrounding_text: bool,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct SmartKeyTurnResult {
+    pub kind: u8,
+    pub delete_chars: u32,
+    pub text: *mut c_char,
+    pub forward_trigger: bool,
+}
+
+impl Default for SmartKeyTurnResult {
+    fn default() -> Self {
+        Self {
+            kind: SMARTKEY_TURN_FORWARD_KEY,
+            delete_chars: 0,
+            text: ptr::null_mut(),
+            forward_trigger: false,
+        }
+    }
+}
+
+/// Opaque single-threaded owner-only diagnostic flight recorder handle.
+pub struct SmartKeyFlightRecorderHandle {
+    inner: FlightRecorder,
+    _not_send_sync: std::marker::PhantomData<*mut ()>,
+}
+
+fn string_into_raw_c(s: String) -> *mut c_char {
+    match CString::new(s) {
+        Ok(cs) => cs.into_raw(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn smartkey_engine_set_flush_policy(
+    engine: *mut SmartKeyEngineHandle,
+    policy: u8,
+) {
+    with_engine_mut(engine, (), |eng| {
+        let p = match policy {
+            SMARTKEY_FLUSH_DEFERRED => FlushPolicy::Deferred,
+            _ => FlushPolicy::Immediate,
+        };
+        eng.store_mut().set_flush_policy(p);
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn smartkey_engine_flush_now(engine: *mut SmartKeyEngineHandle) -> bool {
+    with_engine_mut(engine, false, |eng| eng.store_mut().flush_now().is_ok())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn smartkey_session_free_with_engine(
+    session: *mut SmartKeySessionHandle,
+    engine: *mut SmartKeyEngineHandle,
+) {
+    if session.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let boxed = Box::from_raw(session);
+        if !engine.is_null() && !(*engine).poisoned {
+            (*engine).inner.store_mut().release_session(boxed.inner.session_id());
+        }
+        drop(boxed);
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn smartkey_string_free(s: *mut c_char) {
+    if !s.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            drop(CString::from_raw(s));
+        }));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn smartkey_engine_get_setting_kv(
+    engine: *const SmartKeyEngineHandle,
+    key_utf8: *const c_char,
+) -> *mut c_char {
+    with_engine_ref(engine, ptr::null_mut(), |eng| {
+        let Some(key) = opt_cstr(key_utf8) else {
+            return ptr::null_mut();
+        };
+        match eng.store().get_setting(key) {
+            Some(val) => string_into_raw_c(val),
+            None => ptr::null_mut(),
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn smartkey_engine_set_setting_kv(
+    engine: *mut SmartKeyEngineHandle,
+    key_utf8: *const c_char,
+    value_utf8: *const c_char,
+) -> bool {
+    with_engine_mut(engine, false, |eng| {
+        let Some(key) = opt_cstr(key_utf8) else {
+            return false;
+        };
+        if value_utf8.is_null() {
+            return false;
+        }
+        let Ok(value) = CStr::from_ptr(value_utf8).to_str() else {
+            return false;
+        };
+        eng.store_mut().set_setting(key, value).is_ok()
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn smartkey_engine_classify_field_and_app(
+    engine: *const SmartKeyEngineHandle,
+    field_hints: u32,
+    app_id_utf8: *const c_char,
+    window_title_utf8: *const c_char,
+) -> u8 {
+    let hints = FieldHintFlags::from_bits_preserve(field_hints);
+    if hints.forces_bypass() {
+        return SMARTKEY_PROFILE_BYPASS;
+    }
+    with_engine_ref(engine, SMARTKEY_PROFILE_BYPASS, |eng| {
+        let app_id = opt_cstr(app_id_utf8);
+        let window_title = opt_cstr(window_title_utf8);
+        encode_profile(classify_field_and_app(
+            hints,
+            app_id,
+            window_title,
+            Some(eng.store()),
+        ))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn smartkey_resolve_xdg_dir(kind: u8, ensure_private: bool) -> *mut c_char {
+    catch_unwind(|| {
+        let path = match kind {
+            SMARTKEY_XDG_CONFIG => SmartKeyPaths::resolve_config_dir(),
+            SMARTKEY_XDG_STATE => SmartKeyPaths::resolve_state_dir(),
+            SMARTKEY_XDG_DATA => SmartKeyPaths::resolve_data_dir(),
+            _ => return ptr::null_mut(),
+        };
+        if ensure_private && ensure_private_dir(&path).is_err() {
+            return ptr::null_mut();
+        }
+        match path.to_str() {
+            Some(s) => string_into_raw_c(s.to_string()),
+            None => ptr::null_mut(),
+        }
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn smartkey_flight_recorder_new(
+    log_dir_utf8: *const c_char,
+) -> *mut SmartKeyFlightRecorderHandle {
+    catch_unwind(|| {
+        let Some(dir) = opt_cstr(log_dir_utf8) else {
+            return ptr::null_mut();
+        };
+        Box::into_raw(Box::new(SmartKeyFlightRecorderHandle {
+            inner: FlightRecorder::new(PathBuf::from(dir)),
+            _not_send_sync: std::marker::PhantomData,
+        }))
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn smartkey_flight_recorder_record(
+    recorder: *mut SmartKeyFlightRecorderHandle,
+    event_kind_utf8: *const c_char,
+    ic_id: u32,
+    app_utf8: *const c_char,
+    profile: u8,
+    codepoint: u32,
+    detail_utf8: *const c_char,
+) -> bool {
+    if recorder.is_null() {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let kind = opt_cstr(event_kind_utf8).unwrap_or("event");
+        let app = opt_cstr(app_utf8).unwrap_or("");
+        let detail = opt_cstr(detail_utf8).unwrap_or("");
+        let prof_label = match decode_profile(profile) {
+            AppProfile::Bypass => "bypass",
+            AppProfile::Browser => "browser",
+            AppProfile::Chat => "chat",
+            AppProfile::Prose => "prose",
+        };
+        (*recorder)
+            .inner
+            .record_event(smartkey_adapter_kit::FlightEvent {
+                ctx_id: ic_id as u64,
+                app,
+                frontend: "ffi",
+                im: prof_label,
+                ev: kind,
+                out: "ok",
+                code: Some(codepoint),
+                ch: None,
+                del: None,
+                txt: None,
+                s0: detail,
+                s1: None,
+            });
+        true
+    }))
+    .unwrap_or(false)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn smartkey_flight_recorder_free(
+    recorder: *mut SmartKeyFlightRecorderHandle,
+) {
+    if !recorder.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            drop(Box::from_raw(recorder));
+        }));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn smartkey_session_step_turn(
+    session: *mut SmartKeySessionHandle,
+    engine: *mut SmartKeyEngineHandle,
+    key_kind: u8,
+    codepoint: u32,
+    now_ms: u64,
+    caps: SmartKeyHostCaps,
+    pre_cursor_utf8: *const c_char,
+    active_preedit_utf8: *const c_char,
+) -> SmartKeyTurnResult {
+    with_session_and_engine_mut(session, engine, SmartKeyTurnResult::default(), |sess, eng| {
+        let key = match key_kind {
+            SMARTKEY_KEY_CHAR => {
+                let Some(ch) = char::from_u32(codepoint) else {
+                    return SmartKeyTurnResult::default();
+                };
+                KeyInput::Char(ch)
+            }
+            SMARTKEY_KEY_BACKSPACE => KeyInput::BackSpace,
+            SMARTKEY_KEY_CTRL_BACKSPACE => KeyInput::CtrlBackSpace,
+            SMARTKEY_KEY_ENTER => KeyInput::Enter,
+            SMARTKEY_KEY_TAB => KeyInput::Tab,
+            SMARTKEY_KEY_NAV_OR_CLICK => KeyInput::NavOrClick,
+            SMARTKEY_KEY_FOCUS_LOST => KeyInput::FocusLost,
+            _ => return SmartKeyTurnResult::default(),
+        };
+        let pre_cursor = opt_cstr(pre_cursor_utf8);
+        let mut active_preedit = opt_cstr(active_preedit_utf8)
+            .unwrap_or("")
+            .to_string();
+        let turn = step_turn(
+            &mut active_preedit,
+            &mut sess.inner,
+            eng,
+            key,
+            now_ms,
+            HostCapabilities {
+                supports_preedit: caps.supports_preedit,
+                supports_surrounding_text: caps.supports_surrounding_text,
+            },
+            pre_cursor,
+        );
+        match turn {
+            AdapterTurn::ForwardKey => SmartKeyTurnResult::default(),
+            AdapterTurn::ConsumeNoop => SmartKeyTurnResult {
+                kind: SMARTKEY_TURN_CONSUME_NOOP,
+                delete_chars: 0,
+                text: ptr::null_mut(),
+                forward_trigger: false,
+            },
+            AdapterTurn::UpdatePreedit { text } => SmartKeyTurnResult {
+                kind: SMARTKEY_TURN_UPDATE_PREEDIT,
+                delete_chars: 0,
+                text: string_into_raw_c(text),
+                forward_trigger: false,
+            },
+            AdapterTurn::ClearPreeditAndCommit {
+                committed,
+                forward_trigger,
+            } => SmartKeyTurnResult {
+                kind: SMARTKEY_TURN_CLEAR_PREEDIT_AND_COMMIT,
+                delete_chars: 0,
+                text: string_into_raw_c(committed),
+                forward_trigger,
+            },
+            AdapterTurn::ReplaceCommitted {
+                delete_chars,
+                replacement,
+                forward_trigger,
+            } => SmartKeyTurnResult {
+                kind: SMARTKEY_TURN_REPLACE_COMMITTED,
+                delete_chars: delete_chars.min(u32::MAX as usize) as u32,
+                text: string_into_raw_c(replacement),
+                forward_trigger,
+            },
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn smartkey_turn_result_free(result: SmartKeyTurnResult) {
+    smartkey_string_free(result.text);
 }
 
 #[cfg(test)]

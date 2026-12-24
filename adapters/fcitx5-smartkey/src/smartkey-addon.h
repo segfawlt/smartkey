@@ -1315,7 +1315,7 @@ public:
         cancelPendingDelayedCommit();
         cancelPacedKeys();
         if (session_ != nullptr) {
-            smartkey_session_free(session_);
+            smartkey_session_free_with_engine(session_, engineRef_);
             session_ = nullptr;
         }
     }
@@ -1323,6 +1323,7 @@ public:
     SmartKeyState(const SmartKeyState &) = delete;
     SmartKeyState &operator=(const SmartKeyState &) = delete;
 
+    void setEngineRef(SmartKeyEngineHandle *engine) { engineRef_ = engine; }
     SmartKeySessionHandle *session() const { return session_; }
     uint32_t icId() const { return icId_; }
 
@@ -1499,6 +1500,7 @@ public:
 
 private:
     SmartKeySessionHandle *session_ = nullptr;
+    SmartKeyEngineHandle *engineRef_ = nullptr;
     uint32_t icId_ = 0;
     LotusBridgeTracker lotus_{};
     LotusSameBatchPacer lotusPacer_{};

@@ -1,6 +1,5 @@
 pub mod guids;
 pub mod state;
-pub mod trace;
 
 #[cfg(windows)]
 pub mod register;

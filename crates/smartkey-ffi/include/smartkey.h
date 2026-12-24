@@ -392,6 +392,133 @@ uint32_t smartkey_session_get_composing_flush(
     size_t out_cap
 );
 
+/* Persistence flush policy for `smartkey_engine_set_flush_policy` */
+#define SMARTKEY_FLUSH_IMMEDIATE 0
+#define SMARTKEY_FLUSH_DEFERRED  1
+
+void smartkey_engine_set_flush_policy(
+    SmartKeyEngineHandle* engine,
+    uint8_t policy
+);
+
+bool smartkey_engine_flush_now(SmartKeyEngineHandle* engine);
+
+/* Releases `session`'s overlay ID on `engine` (if non-NULL) before freeing `session`. */
+void smartkey_session_free_with_engine(
+    SmartKeySessionHandle* session,
+    SmartKeyEngineHandle* engine
+);
+
+/* Frees a heap-allocated NUL-terminated UTF-8 string returned by FFI v2 getters. */
+void smartkey_string_free(char* s);
+
+char* smartkey_engine_get_setting_kv(
+    const SmartKeyEngineHandle* engine,
+    const char* key_utf8
+);
+
+bool smartkey_engine_set_setting_kv(
+    SmartKeyEngineHandle* engine,
+    const char* key_utf8,
+    const char* value_utf8
+);
+
+/* Field hint bit flags matching `smartkey_adapter_kit::FieldHintFlags` */
+#define SMARTKEY_FIELD_HINT_NONE           0u
+#define SMARTKEY_FIELD_HINT_PASSWORD       (1u << 0)
+#define SMARTKEY_FIELD_HINT_PIN            (1u << 1)
+#define SMARTKEY_FIELD_HINT_OTP            (1u << 2)
+#define SMARTKEY_FIELD_HINT_CREDIT_CARD    (1u << 3)
+#define SMARTKEY_FIELD_HINT_EMAIL          (1u << 4)
+#define SMARTKEY_FIELD_HINT_URL            (1u << 5)
+#define SMARTKEY_FIELD_HINT_SEARCH         (1u << 6)
+#define SMARTKEY_FIELD_HINT_TERMINAL       (1u << 7)
+#define SMARTKEY_FIELD_HINT_CODE           (1u << 8)
+#define SMARTKEY_FIELD_HINT_NO_SPELLCHECK  (1u << 9)
+#define SMARTKEY_FIELD_HINT_NO_AUTOCORRECT (1u << 10)
+#define SMARTKEY_FIELD_HINT_CHAT           (1u << 11)
+#define SMARTKEY_FIELD_HINT_PROSE          (1u << 12)
+#define SMARTKEY_FIELD_HINT_PERSONAL_NAME  (1u << 13)
+#define SMARTKEY_FIELD_HINT_DATE_OR_TIME   (1u << 14)
+#define SMARTKEY_FIELD_HINT_NUMBER         (1u << 15)
+
+/*
+ * Classifies field hints and app/window identity via `smartkey_adapter_kit::classify_field_and_app`.
+ * Fails closed to `SMARTKEY_PROFILE_BYPASS` on NULL/poisoned engine, sensitive hints, or unknown bits.
+ */
+uint8_t smartkey_engine_classify_field_and_app(
+    const SmartKeyEngineHandle* engine,
+    uint32_t field_hints,
+    const char* app_id_utf8,
+    const char* window_title_utf8
+);
+
+/* Hardened XDG directory kinds for `smartkey_resolve_xdg_dir` */
+#define SMARTKEY_XDG_CONFIG 0
+#define SMARTKEY_XDG_STATE  1
+#define SMARTKEY_XDG_DATA   2
+
+/*
+ * Resolves a SmartKey XDG directory (`smartkey_adapter_kit::SmartKeyPaths`).
+ * When `ensure_private` is true, creates/tightens the directory to owner-only `0700`
+ * and rejects symlinks/foreign owners by returning `NULL`.
+ * Free non-NULL return values with `smartkey_string_free`.
+ */
+char* smartkey_resolve_xdg_dir(uint8_t kind, bool ensure_private);
+
+/* Owner-only rotated diagnostic flight recorder handle */
+typedef struct SmartKeyFlightRecorderHandle SmartKeyFlightRecorderHandle;
+
+SmartKeyFlightRecorderHandle* smartkey_flight_recorder_new(const char* log_dir_utf8);
+
+bool smartkey_flight_recorder_record(
+    SmartKeyFlightRecorderHandle* recorder,
+    const char* event_kind_utf8,
+    uint32_t ic_id,
+    const char* app_utf8,
+    uint8_t profile,
+    uint32_t codepoint,
+    const char* detail_utf8
+);
+
+void smartkey_flight_recorder_free(SmartKeyFlightRecorderHandle* recorder);
+
+/* Atomic host turn runner */
+typedef struct SmartKeyHostCaps {
+    bool supports_preedit;
+    bool supports_surrounding_text;
+} SmartKeyHostCaps;
+
+#define SMARTKEY_TURN_FORWARD_KEY              0
+#define SMARTKEY_TURN_CONSUME_NOOP             1
+#define SMARTKEY_TURN_UPDATE_PREEDIT           2
+#define SMARTKEY_TURN_CLEAR_PREEDIT_AND_COMMIT 3
+#define SMARTKEY_TURN_REPLACE_COMMITTED        4
+
+typedef struct SmartKeyTurnResult {
+    uint8_t kind;
+    uint32_t delete_chars;
+    char* text;
+    bool forward_trigger;
+} SmartKeyTurnResult;
+
+/*
+ * Executes one keystroke turn atomically via `smartkey_adapter_kit::step_turn`.
+ * Free the returned result's owned `text` buffer with `smartkey_turn_result_free`.
+ */
+SmartKeyTurnResult smartkey_session_step_turn(
+    SmartKeySessionHandle* session,
+    SmartKeyEngineHandle* engine,
+    uint8_t key_kind,
+    uint32_t codepoint,
+    uint64_t now_ms,
+    SmartKeyHostCaps caps,
+    const char* pre_cursor_utf8,
+    const char* active_preedit_utf8
+);
+
+void smartkey_turn_result_free(SmartKeyTurnResult result);
+
 #ifdef __cplusplus
 }
 #endif

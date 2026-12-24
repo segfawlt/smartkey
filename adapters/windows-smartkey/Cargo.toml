@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 serde_json.workspace = true
 smartkey-core = { path = "../../crates/smartkey-core" }
 smartkey-ffi = { path = "../../crates/smartkey-ffi" }
+smartkey-adapter-kit = { path = "../../crates/smartkey-adapter-kit" }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [

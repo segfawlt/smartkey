@@ -5,16 +5,18 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use smartkey_adapter_kit::{format_snapshot_compact, FlightRecorder};
 use smartkey_core::{default_config_dir, default_state_log_dir, normalize_program_id};
 use smartkey_ffi::{
     smartkey_engine_free, smartkey_engine_is_enabled, smartkey_engine_is_trace_enabled,
     smartkey_engine_log_app_event, smartkey_engine_new, smartkey_engine_new_readonly,
-    smartkey_engine_set_log_dir, smartkey_session_free, smartkey_session_new,
+    smartkey_engine_set_flush_policy, smartkey_engine_set_log_dir,
+    smartkey_session_free_with_engine, smartkey_session_new,
     smartkey_session_reconcile_surrounding, smartkey_session_reset,
     smartkey_session_reset_for_lang_switch, smartkey_session_set_app, smartkey_session_set_lang,
     smartkey_session_set_profile, SmartKeyEngineHandle, SmartKeySessionHandle,
-    SMARTKEY_KEY_FOCUS_LOST, SMARTKEY_PRESET_BALANCED, SMARTKEY_PROFILE_BYPASS,
-    SMARTKEY_PROFILE_PROSE,
+    SMARTKEY_FLUSH_DEFERRED, SMARTKEY_KEY_FOCUS_LOST, SMARTKEY_PRESET_BALANCED,
+    SMARTKEY_PROFILE_BYPASS,
 };
 use windows::core::{implement, BOOL, IUnknownImpl, Interface, Ref, GUID};
 use windows::Win32::Foundation::{E_FAIL, LPARAM, WPARAM};
@@ -47,7 +49,6 @@ use crate::state::{
     classify_app_via_ffi, classify_tsf_context, verify_pre_cursor_utf16, FfiSessionBridge,
     KeyEventInput, PendingReplace, SessionBridge, TsfKeyTracker, VK_LWIN, VK_PACKET, VK_RWIN,
 };
-use crate::trace::{format_snapshot_compact, TraceLogger};
 
 struct ServiceInner {
     thread_mgr: Option<ITfThreadMgr>,
@@ -61,7 +62,7 @@ struct ServiceInner {
     engine: *mut SmartKeyEngineHandle,
     session: *mut SmartKeySessionHandle,
     tracker: TsfKeyTracker,
-    trace: Option<TraceLogger>,
+    trace: Option<FlightRecorder>,
     start: Instant,
     current_app: String,
     current_profile: u8,
@@ -91,7 +92,7 @@ impl Default for ServiceInner {
             trace: None,
             start: Instant::now(),
             current_app: String::new(),
-            current_profile: SMARTKEY_PROFILE_PROSE,
+            current_profile: SMARTKEY_PROFILE_BYPASS,
             last_logged_profile: None,
             pending_high_surrogate: None,
             readonly_mode: false,
@@ -104,7 +105,7 @@ impl Default for ServiceInner {
 impl Drop for ServiceInner {
     fn drop(&mut self) {
         if !self.session.is_null() {
-            unsafe { smartkey_session_free(self.session) };
+            unsafe { smartkey_session_free_with_engine(self.session, self.engine) };
             self.session = std::ptr::null_mut();
         }
         if !self.engine.is_null() {
@@ -222,6 +223,7 @@ fn init_engine_for_process(immersive: bool) -> (*mut SmartKeyEngineHandle, bool,
                 smartkey_engine_new(cr.as_ptr(), cs.as_ptr(), SMARTKEY_PRESET_BALANCED)
             };
             if !eng.is_null() {
+                unsafe { smartkey_engine_set_flush_policy(eng, SMARTKEY_FLUSH_DEFERRED) };
                 if let Ok(cl) = CString::new(log_dir.to_string_lossy().as_bytes()) {
                     unsafe { smartkey_engine_set_log_dir(eng, cl.as_ptr()) };
                 }
@@ -668,7 +670,7 @@ impl ITfTextInputProcessor_Impl for SmartKeyTextService_Impl {
                         unsafe { smartkey_session_reset_for_lang_switch(g.session, g.engine) };
                     }
                     if !g.session.is_null() {
-                        unsafe { smartkey_session_free(g.session) };
+                        unsafe { smartkey_session_free_with_engine(g.session, g.engine) };
                         g.session = std::ptr::null_mut();
                     }
                     if !g.engine.is_null() {
@@ -713,7 +715,17 @@ impl ITfTextInputProcessorEx_Impl for SmartKeyTextService_Impl {
     ) -> windows_core::Result<()> {
         catch_unwind(AssertUnwindSafe(|| -> windows_core::Result<()> {
             let tm = ptim.ok()?.clone();
-            let (immersive, _secure) = is_immersive_or_secure(&tm);
+            let (immersive, secure) = is_immersive_or_secure(&tm);
+            if secure {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.thread_mgr = Some(tm);
+                    g.tid = tid;
+                    g.current_profile = SMARTKEY_PROFILE_BYPASS;
+                    g.readonly_mode = true;
+                }
+                self.tid_fast.store(tid, Ordering::SeqCst);
+                return Ok(());
+            }
             let (eng, readonly_mode, log_dir_opt) = init_engine_for_process(immersive);
             let sess = smartkey_session_new();
             if !sess.is_null() {
@@ -729,7 +741,7 @@ impl ITfTextInputProcessorEx_Impl for SmartKeyTextService_Impl {
                 g.session = sess;
                 g.readonly_mode = readonly_mode;
                 g.lang_switch_active = false;
-                g.trace = log_dir_opt.map(TraceLogger::new);
+                g.trace = log_dir_opt.map(FlightRecorder::new);
             }
             self.tid_fast.store(tid, Ordering::SeqCst);
 
@@ -937,18 +949,20 @@ impl ITfKeyEventSink_Impl for SmartKeyTextService_Impl {
                 let ctx_id = g.ctx_counter;
                 let app = g.current_app.clone();
                 if let Some(tr) = g.trace.as_mut() {
-                    tr.record_event(
+                    tr.record_event(smartkey_adapter_kit::FlightEvent {
                         ctx_id,
-                        &app,
-                        "test_key",
-                        if result { "eat" } else { "pass" },
-                        Some(ev.vkey),
-                        ch.as_deref(),
-                        None,
-                        None,
-                        &s1,
-                        None,
-                    );
+                        app: &app,
+                        frontend: "tsf",
+                        im: "en",
+                        ev: "test_key",
+                        out: if result { "eat" } else { "pass" },
+                        code: Some(ev.vkey as u32),
+                        ch: ch.as_deref(),
+                        del: None,
+                        txt: None,
+                        s0: &s1,
+                        s1: None,
+                    });
                 }
             }
             result
@@ -1045,18 +1059,20 @@ impl ITfKeyEventSink_Impl for SmartKeyTextService_Impl {
                         let ctx_id = g.ctx_counter;
                         let app = g.current_app.clone();
                         if let Some(tr) = g.trace.as_mut() {
-                            tr.record_event(
+                            tr.record_event(smartkey_adapter_kit::FlightEvent {
                                 ctx_id,
-                                &app,
-                                "replace",
-                                "aborted",
-                                Some(pending.vkey),
-                                None,
-                                Some(pending.delete_chars),
-                                Some(&pending.insert),
-                                "aborted",
-                                None,
-                            );
+                                app: &app,
+                                frontend: "tsf",
+                                im: "en",
+                                ev: "replace",
+                                out: "aborted",
+                                code: Some(pending.vkey as u32),
+                                ch: None,
+                                del: Some(pending.delete_chars),
+                                txt: Some(&pending.insert),
+                                s0: "aborted",
+                                s1: None,
+                            });
                         }
                     }
                 }
@@ -1068,18 +1084,20 @@ impl ITfKeyEventSink_Impl for SmartKeyTextService_Impl {
                     let ctx_id = g.ctx_counter;
                     let app = g.current_app.clone();
                     if let Some(tr) = g.trace.as_mut() {
-                        tr.record_event(
+                        tr.record_event(smartkey_adapter_kit::FlightEvent {
                             ctx_id,
-                            &app,
-                            "replace",
-                            "set_text",
-                            Some(pending.vkey),
-                            None,
-                            Some(pending.delete_chars),
-                            Some(&pending.insert),
-                            "replaced",
-                            None,
-                        );
+                            app: &app,
+                            frontend: "tsf",
+                            im: "en",
+                            ev: "replace",
+                            out: "set_text",
+                            code: Some(pending.vkey as u32),
+                            ch: None,
+                            del: Some(pending.delete_chars),
+                            txt: Some(&pending.insert),
+                            s0: "replaced",
+                            s1: None,
+                        });
                     }
                 }
             }

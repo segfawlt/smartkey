@@ -56,6 +56,14 @@ std::filesystem::path resolveHomeDir() {
 }
 
 std::filesystem::path resolveConfigDir() {
+    if (char *resolved = smartkey_resolve_xdg_dir(SMARTKEY_XDG_CONFIG, true);
+        resolved != nullptr) {
+        std::filesystem::path out(resolved);
+        smartkey_string_free(resolved);
+        if (!out.empty()) {
+            return out;
+        }
+    }
     if (const char *xdg = std::getenv("XDG_CONFIG_HOME");
         xdg != nullptr && xdg[0] != '\0') {
         return std::filesystem::path(xdg) / "smartkey";
@@ -72,6 +80,14 @@ std::filesystem::path resolveUserDataDir() {
 }
 
 std::filesystem::path resolveStateLogDir() {
+    if (char *resolved = smartkey_resolve_xdg_dir(SMARTKEY_XDG_STATE, true);
+        resolved != nullptr) {
+        std::filesystem::path out(resolved);
+        smartkey_string_free(resolved);
+        if (!out.empty()) {
+            return out / "logs";
+        }
+    }
     if (const char *xdg = std::getenv("XDG_STATE_HOME");
         xdg != nullptr && xdg[0] != '\0') {
         return std::filesystem::path(xdg) / "smartkey" / "logs";
@@ -230,7 +246,7 @@ struct EngineCppState {
     uint32_t clientCapabilities = 0;
     uint32_t inputPurpose = IBUS_INPUT_PURPOSE_FREE_FORM;
     uint32_t inputHints = IBUS_INPUT_HINT_NONE;
-    uint8_t effectiveProfile = SMARTKEY_PROFILE_PROSE;
+    uint8_t effectiveProfile = SMARTKEY_PROFILE_BYPASS;
     uint8_t lastLoggedProfile = 0xFF;
     std::string lastLoggedReason;
     bool selfCommitting = false;
@@ -309,14 +325,15 @@ void recomputeEffectiveProfile(SmartKeyIBusEngine *self) {
     EngineCppState *st = self->cpp;
     auto &rt = SmartKeyIBusRuntime::instance();
 
-    uint8_t profile = SMARTKEY_PROFILE_PROSE;
-    const char *reason = "prose";
+    uint8_t profile = SMARTKEY_PROFILE_BYPASS;
+    const char *reason = "bypass";
 
+    const uint32_t fieldHints =
+        ibus::smartkey::contentTypeToFieldHints(st->inputPurpose, st->inputHints);
     if (!st->langSupported) {
         profile = SMARTKEY_PROFILE_BYPASS;
         reason = "unsupported-lang";
-    } else if (ibus::smartkey::isBypassContentType(st->inputPurpose,
-                                                   st->inputHints)) {
+    } else if (fieldHints != SMARTKEY_FIELD_HINT_NONE) {
         profile = SMARTKEY_PROFILE_BYPASS;
         reason = "content-type";
     } else if ((st->clientCapabilities & IBUS_CAP_SURROUNDING_TEXT) == 0) {
@@ -326,10 +343,11 @@ void recomputeEffectiveProfile(SmartKeyIBusEngine *self) {
         profile = SMARTKEY_PROFILE_BYPASS;
         reason = "untrusted-surrounding-text";
     } else if (rt.engine != nullptr) {
+        const char *appPtr = st->appName.empty() ? nullptr : st->appName.c_str();
+        profile = smartkey_engine_classify_field_and_app(
+            rt.engine, fieldHints, appPtr, nullptr);
         const char *clsReason = nullptr;
-        profile = smartkey_engine_classify_app(
-            rt.engine, st->appName.empty() ? nullptr : st->appName.c_str(),
-            &clsReason);
+        (void)smartkey_engine_classify_app(rt.engine, appPtr, &clsReason);
         if (clsReason != nullptr) {
             reason = clsReason;
         }
@@ -755,7 +773,8 @@ void smartkey_ibus_engine_finalize_impl(GObject *obj) {
     auto *self = SMARTKEY_IBUS_ENGINE(obj);
     if (self->cpp != nullptr) {
         if (self->cpp->session != nullptr) {
-            smartkey_session_free(self->cpp->session);
+            smartkey_session_free_with_engine(
+                self->cpp->session, SmartKeyIBusRuntime::instance().engine);
             self->cpp->session = nullptr;
         }
         delete self->cpp;
@@ -939,6 +958,7 @@ bool SmartKeyIBusRuntime::init(bool registerDbusReload,
     if (engine == nullptr) {
         return false;
     }
+    smartkey_engine_set_flush_policy(engine, SMARTKEY_FLUSH_DEFERRED);
     smartkey_engine_set_log_dir(engine, logDir.c_str());
     toggleShortcut = loadToggleShortcut();
 
