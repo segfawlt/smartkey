@@ -1615,7 +1615,11 @@ pub fn detect_desktop_scale() -> DesktopFontInfo {
 
 #[cfg(not(windows))]
 fn detect_gsettings_font() -> Option<(String, f32)> {
-    let out = std::process::Command::new("gsettings")
+    let gsettings = ["/usr/bin/gsettings", "/bin/gsettings"]
+        .iter()
+        .map(Path::new)
+        .find(|p| p.is_file())?;
+    let out = std::process::Command::new(gsettings)
         .args(["get", "org.gnome.desktop.interface", "font-name"])
         .output()
         .ok()?;

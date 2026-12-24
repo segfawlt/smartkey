@@ -18,6 +18,7 @@ fi
 echo "Building and testing ibus-smartkey inside ${IMAGE} via ${RUNTIME} (glibc <= ${GLIBC_CAP})..."
 
 "${RUNTIME}" run --rm \
+    -e "GLIBC_CAP=${GLIBC_CAP}" \
     -v "${ROOT}:/work:ro" \
     -v smartkey-deb12-rustup:/root/.rustup \
     -v smartkey-deb12-cargo:/root/.cargo \
@@ -28,7 +29,7 @@ echo "Building and testing ibus-smartkey inside ${IMAGE} via ${RUNTIME} (glibc <
         apt-get install -y -qq --no-install-recommends \
             build-essential cmake pkg-config libibus-1.0-dev dbus ca-certificates curl file binutils
         if ! command -v cargo >/dev/null 2>&1; then
-            curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            curl --proto "=https" --proto-redir "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
         fi
         export PATH="$HOME/.cargo/bin:$PATH"
         export CARGO_TARGET_DIR=/tmp/smartkey-ibus-target
@@ -45,13 +46,13 @@ echo "Building and testing ibus-smartkey inside ${IMAGE} via ${RUNTIME} (glibc <
         [ -f "${BIN}" ] || { echo "error: missing ${BIN}" >&2; exit 1; }
         bad_glibc="$(readelf -V "${BIN}" | grep -oE "GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?" | sort -u | while IFS= read -r sym; do
             ver="${sym#GLIBC_}"
-            if [ "$(printf "%s\n%s\n" "'"${GLIBC_CAP}"'" "${ver}" | sort -V | tail -n1)" != "'"${GLIBC_CAP}"'" ]; then
+            if [ "$(printf "%s\n%s\n" "${GLIBC_CAP}" "${ver}" | sort -V | tail -n1)" != "${GLIBC_CAP}" ]; then
                 echo "${sym}"
             fi
         done || true)"
         if [ -n "${bad_glibc}" ]; then
-            echo "error: ${BIN} references symbols above GLIBC_'"${GLIBC_CAP}"': ${bad_glibc}" >&2
+            echo "error: ${BIN} references symbols above GLIBC_${GLIBC_CAP}: ${bad_glibc}" >&2
             exit 1
         fi
-        echo "GLIBC check passed (<= '"${GLIBC_CAP}"') for ${BIN}"
+        echo "GLIBC check passed (<= ${GLIBC_CAP}) for ${BIN}"
     '

@@ -157,158 +157,180 @@ impl StoreOp {
                     profile: before,
                 })
             }
-            Self::KeepRule { stat_key, inner } => {
-                store.reload_if_modified();
-                let prev_stat = stat_key
-                    .as_ref()
-                    .and_then(|k| store.state().rule_stats.get(k).cloned());
-                let inner_inv = inner.apply(store)?;
-                match (stat_key, inner_inv) {
-                    (Some(k), Some(inv)) => Some(Self::Batch(vec![
-                        Self::RestoreRuleStat {
+            Self::KeepRule { stat_key, inner } => store
+                .try_with_file_lock(|store| {
+                    store.reload_if_modified();
+                    let prev_stat = stat_key
+                        .as_ref()
+                        .and_then(|k| store.state().rule_stats.get(k).cloned());
+                    let inner_inv = inner
+                        .apply(store)
+                        .map_err(io::Error::other)?;
+                    Ok(match (stat_key, inner_inv) {
+                        (Some(k), Some(inv)) => Some(Self::Batch(vec![
+                            Self::RestoreRuleStat {
+                                stat_key: k.clone(),
+                                stat: prev_stat,
+                            },
+                            inv,
+                        ])),
+                        (Some(k), None) => Some(Self::RestoreRuleStat {
                             stat_key: k.clone(),
                             stat: prev_stat,
-                        },
-                        inv,
-                    ])),
-                    (Some(k), None) => Some(Self::RestoreRuleStat {
-                        stat_key: k.clone(),
-                        stat: prev_stat,
-                    }),
-                    (None, inv) => inv,
-                }
-            }
-            Self::DeleteRule { stat_key, inner } => {
-                store.reload_if_modified();
-                let prev_stat = stat_key
-                    .as_ref()
-                    .and_then(|k| store.state().rule_stats.get(k).cloned());
-                let Some(inner_inv) = inner.apply(store)? else {
-                    return Ok(None);
-                };
-                match stat_key {
-                    Some(k) => Some(Self::Batch(vec![
-                        inner_inv,
-                        Self::RestoreRuleStat {
-                            stat_key: k.clone(),
-                            stat: prev_stat,
-                        },
-                    ])),
-                    None => Some(inner_inv),
-                }
-            }
-            Self::RestoreRuleStat { stat_key, stat } => {
-                store.reload_if_modified();
-                let prev = store.state().rule_stats.get(stat_key).cloned();
-                match stat {
-                    Some(s) => {
-                        store
-                            .state_mut()
-                            .rule_stats
-                            .insert(stat_key.clone(), s.clone());
-                    }
-                    None => {
-                        store.state_mut().rule_stats.remove(stat_key);
-                    }
-                }
-                store.flush_state().map_err(e)?;
-                Some(Self::RestoreRuleStat {
-                    stat_key: stat_key.clone(),
-                    stat: prev,
+                        }),
+                        (None, inv) => inv,
+                    })
                 })
-            }
+                .map_err(e)?,
+            Self::DeleteRule { stat_key, inner } => store
+                .try_with_file_lock(|store| {
+                    store.reload_if_modified();
+                    let prev_stat = stat_key
+                        .as_ref()
+                        .and_then(|k| store.state().rule_stats.get(k).cloned());
+                    let Some(inner_inv) = inner
+                        .apply(store)
+                        .map_err(io::Error::other)?
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(match stat_key {
+                        Some(k) => Some(Self::Batch(vec![
+                            inner_inv,
+                            Self::RestoreRuleStat {
+                                stat_key: k.clone(),
+                                stat: prev_stat,
+                            },
+                        ])),
+                        None => Some(inner_inv),
+                    })
+                })
+                .map_err(e)?,
+            Self::RestoreRuleStat { stat_key, stat } => store
+                .try_with_file_lock(|store| {
+                    store.reload_if_modified();
+                    let prev = store.state().rule_stats.get(stat_key).cloned();
+                    match stat {
+                        Some(s) => {
+                            store
+                                .state_mut()
+                                .rule_stats
+                                .insert(stat_key.clone(), s.clone());
+                        }
+                        None => {
+                            store.state_mut().rule_stats.remove(stat_key);
+                        }
+                    }
+                    store.flush_state()?;
+                    Ok(Some(Self::RestoreRuleStat {
+                        stat_key: stat_key.clone(),
+                        stat: prev,
+                    }))
+                })
+                .map_err(e)?,
             Self::PromoteStaged {
                 queue,
                 key,
                 canonical,
             } => {
                 let add_op = staged_to_add_op(queue, key, canonical.as_deref())?;
-                let snapshot = snapshot_staged_entry(store, queue, key);
-                let mut inv = Vec::new();
-                if let Some(op_inv) = add_op.apply(store)? {
-                    inv.push(op_inv);
-                }
-                let dismissed = store.dismiss_staged_entry(queue, key).map_err(e)?;
-                if dismissed {
-                    if let Some((count, snap_canon)) = snapshot {
-                        inv.push(Self::RestoreStaged {
+                store
+                    .try_with_file_lock(|store| {
+                        let snapshot = snapshot_staged_entry(store, queue, key);
+                        let mut inv = Vec::new();
+                        if let Some(op_inv) = add_op
+                            .apply(store)
+                            .map_err(io::Error::other)?
+                        {
+                            inv.push(op_inv);
+                        }
+                        let dismissed = store.dismiss_staged_entry(queue, key)?;
+                        if dismissed {
+                            if let Some((count, snap_canon)) = snapshot {
+                                inv.push(Self::RestoreStaged {
+                                    queue: queue.clone(),
+                                    key: key.clone(),
+                                    count,
+                                    canonical: snap_canon.or_else(|| canonical.clone()),
+                                });
+                            }
+                        }
+                        inv.reverse();
+                        if inv.is_empty() {
+                            Ok(None)
+                        } else {
+                            Ok(Some(Self::Batch(inv)))
+                        }
+                    })
+                    .map_err(e)?
+            }
+            Self::DismissStaged { queue, key } => store
+                .try_with_file_lock(|store| {
+                    let snapshot = snapshot_staged_entry(store, queue, key);
+                    let dismissed = store.dismiss_staged_entry(queue, key)?;
+                    if dismissed {
+                        Ok(snapshot.map(|(count, canonical)| Self::RestoreStaged {
                             queue: queue.clone(),
                             key: key.clone(),
                             count,
-                            canonical: snap_canon.or_else(|| canonical.clone()),
-                        });
+                            canonical,
+                        }))
+                    } else {
+                        Ok(None)
                     }
-                }
-                inv.reverse();
-                if inv.is_empty() {
-                    None
-                } else {
-                    Some(Self::Batch(inv))
-                }
-            }
-            Self::DismissStaged { queue, key } => {
-                let snapshot = snapshot_staged_entry(store, queue, key);
-                let dismissed = store.dismiss_staged_entry(queue, key).map_err(e)?;
-                if dismissed {
-                    snapshot.map(|(count, canonical)| Self::RestoreStaged {
-                        queue: queue.clone(),
-                        key: key.clone(),
-                        count,
-                        canonical,
-                    })
-                } else {
-                    None
-                }
-            }
+                })
+                .map_err(e)?,
             Self::RestoreStaged {
                 queue,
                 key,
                 count,
                 canonical,
-            } => {
-                store.reload_if_modified();
-                let st = store.state_mut();
-                let restored = match queue.as_str() {
-                    "fix" | "case_fix" => {
-                        st.staged_corrections.insert(key.clone(), *count);
-                        true
-                    }
-                    "context" => {
-                        st.staged_context.insert(key.clone(), *count);
-                        true
-                    }
-                    "untouched_word" | "case_upgrade" => {
-                        st.untouched_unknowns.insert(key.clone(), *count);
-                        if let Some(canon) = canonical {
-                            st.staged_personal_canonical
-                                .insert(key.clone(), canon.clone());
+            } => store
+                .try_with_file_lock(|store| {
+                    store.reload_if_modified();
+                    let st = store.state_mut();
+                    let restored = match queue.as_str() {
+                        "fix" | "case_fix" => {
+                            st.staged_corrections.insert(key.clone(), *count);
+                            true
                         }
-                        true
+                        "context" => {
+                            st.staged_context.insert(key.clone(), *count);
+                            true
+                        }
+                        "untouched_word" | "case_upgrade" => {
+                            st.untouched_unknowns.insert(key.clone(), *count);
+                            if let Some(canon) = canonical {
+                                st.staged_personal_canonical
+                                    .insert(key.clone(), canon.clone());
+                            }
+                            true
+                        }
+                        "personal_demote" | "undo_keep" => {
+                            st.staged_undo_keep.insert(key.clone(), *count);
+                            true
+                        }
+                        "contraction_reject" => {
+                            st.staged_contraction_rejects.insert(key.clone(), *count);
+                            true
+                        }
+                        "telex_passthrough" => {
+                            st.staged_telex_passthrough.insert(key.clone(), *count);
+                            true
+                        }
+                        _ => false,
+                    };
+                    if restored {
+                        store.flush_state()?;
+                        Ok(Some(Self::DismissStaged {
+                            queue: queue.clone(),
+                            key: key.clone(),
+                        }))
+                    } else {
+                        Ok(None)
                     }
-                    "personal_demote" | "undo_keep" => {
-                        st.staged_undo_keep.insert(key.clone(), *count);
-                        true
-                    }
-                    "contraction_reject" => {
-                        st.staged_contraction_rejects.insert(key.clone(), *count);
-                        true
-                    }
-                    "telex_passthrough" => {
-                        st.staged_telex_passthrough.insert(key.clone(), *count);
-                        true
-                    }
-                    _ => false,
-                };
-                if restored {
-                    store.flush_state().map_err(e)?;
-                    Some(Self::DismissStaged {
-                        queue: queue.clone(),
-                        key: key.clone(),
-                    })
-                } else {
-                    None
-                }
-            }
+                })
+                .map_err(e)?,
             Self::Batch(ops) => {
                 let mut inv = Vec::new();
                 for op in ops {

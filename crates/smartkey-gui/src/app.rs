@@ -359,10 +359,25 @@ fn save_persisted_zoom_offset(offset: f32) {
     let Some(path) = gui_zoom_path() else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
     }
-    let _ = std::fs::write(path, format!("{offset:.2}\n"));
+    let tmp_path = parent.join(format!(
+        ".zoom-offset.tmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    if std::fs::write(&tmp_path, format!("{offset:.2}\n")).is_ok() {
+        if std::fs::rename(&tmp_path, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
 }
 
 fn is_valid_lang_code(raw: &str) -> bool {
@@ -807,7 +822,9 @@ impl App {
             let ops = self.history[pos].inverse_ops.clone();
             let label = self.history[pos].summary.clone();
             let result = apply_store_ops(&self.config_dir, self.snapshot.parse_locked, &ops);
-            notify_fcitx5_reload();
+            if result.is_ok() {
+                notify_fcitx5_reload();
+            }
             self.refresh();
             match result {
                 Ok(_) => {
@@ -837,7 +854,9 @@ impl App {
             let ops = self.history[pos].forward_ops.clone();
             let label = self.history[pos].summary.clone();
             let result = apply_store_ops(&self.config_dir, self.snapshot.parse_locked, &ops);
-            notify_fcitx5_reload();
+            if result.is_ok() {
+                notify_fcitx5_reload();
+            }
             self.refresh();
             match result {
                 Ok(_) => {
@@ -874,7 +893,9 @@ impl App {
             return;
         }
         let res = apply_store_ops(&self.config_dir, self.snapshot.parse_locked, &ops);
-        notify_fcitx5_reload();
+        if res.is_ok() {
+            notify_fcitx5_reload();
+        }
         self.refresh();
         match res {
             Ok(_) => {
@@ -1020,14 +1041,27 @@ impl App {
             Message::FocusPrevious => return operation::focus_previous(),
             Message::OpenConfigFile => {
                 let path = self.config_dir.join("rules.toml");
-                match std::process::Command::new("xdg-open")
+                let xdg_open = ["/usr/bin/xdg-open", "/bin/xdg-open"]
+                    .iter()
+                    .map(std::path::Path::new)
+                    .find(|p| p.is_file());
+                let Some(xdg_open) = xdg_open else {
+                    self.set_toast("Could not find xdg-open in /usr/bin or /bin", true);
+                    return Task::none();
+                };
+                match std::process::Command::new(xdg_open)
                     .arg(&path)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .spawn()
                 {
-                    Ok(_) => self.set_toast(format!("Opened {}", self.display_rules_path()), false),
+                    Ok(mut child) => {
+                        std::thread::spawn(move || {
+                            let _ = child.wait();
+                        });
+                        self.set_toast(format!("Opened {}", self.display_rules_path()), false);
+                    }
                     Err(err) => self.set_toast(format!("Could not open rules.toml: {err}"), true),
                 }
             }

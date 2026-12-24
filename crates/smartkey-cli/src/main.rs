@@ -11,7 +11,7 @@ use smartkey_core::event_log::current_epoch_ms;
 use smartkey_core::{
     apply_key_to_buffer, normalize_program_id, peek_skdict_header_and_manifest, AppProfile,
     ConfidenceTier, DiagnosticEvent, Dialect, EvalContext, EvalOutcome, EventLog, KeyInput, LangId,
-    LatinScorer, LexiconError, LoggedDiagnosticRecord, MatchKind, PackHeader, PackLexicon,
+    LexiconError, LoggedDiagnosticRecord, MatchKind, PackHeader, PackLexicon,
     PackTier, Preset, PruneKinds, PruneOptions, RuleStore, SessionAction, SmartKeyEngine,
     SmartKeySession, UndoResolution,
 };
@@ -1827,7 +1827,9 @@ fn local_midnight_epoch_ms(now_ms: u64, day_offset: i32) -> u64 {
         let secs: libc::time_t = (now_ms / 1000) as libc::time_t;
         unsafe {
             let mut tm: libc::tm = std::mem::zeroed();
-            libc::localtime_r(&secs, &mut tm);
+            if libc::localtime_r(&secs, &mut tm).is_null() {
+                return 0;
+            }
             tm.tm_hour = 0;
             tm.tm_min = 0;
             tm.tm_sec = 0;
@@ -1991,7 +1993,9 @@ fn format_local_timestamp(ts_ms: u64) -> String {
         let secs: libc::time_t = (ts_ms / 1000) as libc::time_t;
         unsafe {
             let mut tm: libc::tm = std::mem::zeroed();
-            libc::localtime_r(&secs, &mut tm);
+            if libc::localtime_r(&secs, &mut tm).is_null() {
+                return format!("epoch:{secs}");
+            }
             format!(
                 "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
                 tm.tm_year + 1900,
@@ -3161,7 +3165,7 @@ fn cmd_explain(args: &[String]) -> CliResult {
         }
     }
     let aggr = engine.store().scorer_config().aggressiveness;
-    let (thresh_score, thresh_margin) = LatinScorer::thresholds(aggr);
+    let (thresh_score, thresh_margin) = aggr.thresholds();
     println!(
         "Configuration   : dialect={:?} | aggressiveness={:?} (min_score >= {:.2}, margin >= {:.2})",
         engine.store().scorer_config().dialect,
@@ -3220,7 +3224,54 @@ fn validate_and_install_skdict(
             header.lang
         )));
     }
-    fs::rename(staged_path, target_path).map_err(|e| CliError::Runtime(e.to_string()))?;
+    if let Err(err) = fs::rename(staged_path, target_path) {
+        let is_exdev =
+            err.kind() == std::io::ErrorKind::CrossesDevices || err.raw_os_error() == Some(18);
+        if !is_exdev {
+            return Err(CliError::Runtime(err.to_string()));
+        }
+        let target_dir = target_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = target_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("pack.skdict");
+        let tmp_name = format!(
+            ".{file_name}.tmp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let tmp_path = target_dir.join(tmp_name);
+        let mut tmp_guard = UnlinkOnDrop(Some(&tmp_path));
+        {
+            let mut src = fs::File::open(staged_path)
+                .map_err(|e| CliError::Runtime(format!("failed opening staged pack: {e}")))?;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600)
+                    .custom_flags(smartkey_core::event_log::unix_o_nofollow());
+            }
+            let mut file = opts
+                .open(&tmp_path)
+                .map_err(|e| CliError::Runtime(format!("failed creating temp pack: {e}")))?;
+            std::io::copy(&mut src, &mut file)
+                .map_err(|e| CliError::Runtime(format!("failed copying temp pack: {e}")))?;
+            file.sync_all()
+                .map_err(|e| CliError::Runtime(format!("failed syncing temp pack: {e}")))?;
+        }
+        fs::rename(&tmp_path, target_path)
+            .map_err(|e| CliError::Runtime(format!("failed installing pack: {e}")))?;
+        tmp_guard.0 = None;
+        let _ = fs::remove_file(staged_path);
+    }
     staged_guard.0 = None;
     Ok(header)
 }
@@ -4444,12 +4495,25 @@ fn cmd_install(args: &[String]) -> CliResult {
         }
 
         // Grant AppContainer / WinUI apps read+execute access to the installed DLL folder.
-        let _ = Command::new("icacls")
+        let system_root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let icacls_path = system_root.join("System32").join("icacls.exe");
+        let icacls_status = Command::new(&icacls_path)
             .arg(&install_dir)
             .args(["/grant", "*S-1-15-2-1:(OI)(CI)(RX)", "/Q"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status();
+            .status()
+            .map_err(|e| {
+                CliError::Runtime(format!("failed running {}: {e}", icacls_path.display()))
+            })?;
+        if !icacls_status.success() {
+            return Err(CliError::Runtime(format!(
+                "icacls failed for {} with status {icacls_status}",
+                install_dir.display()
+            )));
+        }
 
         if let Err(err) = smartkey_tsf::register::register_server(&installed_dll, use_hkcu) {
             if !user_only && !use_hkcu {

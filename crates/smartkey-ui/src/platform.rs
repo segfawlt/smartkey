@@ -48,16 +48,54 @@ fn linux_config_root() -> Option<PathBuf> {
         .or_else(|| smartkey_core::resolve_home_dir().map(|h| h.join(".config")))
 }
 
-/// Resolves a system CLI tool by preferring `/usr/bin/<name>` then `/bin/<name>` before `PATH`.
+/// Default timeout for short-lived IM status and reload probes.
 #[cfg(any(not(windows), test))]
-pub fn resolve_system_tool(name: &str) -> PathBuf {
-    for prefix in ["/usr/bin", "/bin"] {
-        let candidate = Path::new(prefix).join(name);
-        if candidate.is_file() {
-            return candidate;
+pub(crate) const DEFAULT_SUBPROCESS_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(1500);
+
+/// Runs a short-lived command with null stdio, polling `try_wait` until `timeout` expires.
+#[cfg(any(not(windows), test))]
+pub(crate) fn run_status_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
     }
-    PathBuf::from(name)
+}
+
+/// Resolves a system CLI tool from `/usr/bin`, `/bin`, or `/usr/local/bin` only.
+#[cfg(any(not(windows), test))]
+pub fn resolve_system_tool(name: &str) -> Option<PathBuf> {
+    for prefix in ["/usr/bin", "/bin", "/usr/local/bin"] {
+        let candidate = Path::new(prefix).join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// Parses `IBUS_DAEMON_PID=<pid>` from an IBus session bus file (`~/.config/ibus/bus/*`).
@@ -106,12 +144,12 @@ pub fn detect_ibus_running() -> bool {
                 }
             }
         }
-        Command::new(resolve_system_tool("pgrep"))
-            .args(["-x", "ibus-daemon"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        let Some(pgrep) = resolve_system_tool("pgrep") else {
+            return false;
+        };
+        let mut cmd = Command::new(pgrep);
+        cmd.args(["-x", "ibus-daemon"]);
+        run_status_with_timeout(&mut cmd, DEFAULT_SUBPROCESS_TIMEOUT).is_some_and(|s| s.success())
     }
 }
 
@@ -205,27 +243,19 @@ pub fn notify_ibus_reload() -> bool {
         if !detect_ibus_running() {
             return false;
         }
-        if let Ok(status) = Command::new(resolve_system_tool("busctl"))
-            .args([
-                "--user",
-                "call",
-                "org.smartkey.IBus1",
-                "/org/smartkey/IBus1",
-                "org.smartkey.IBus1",
-                "Reload",
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-        {
-            if status.success() {
-                return true;
-            }
-        }
-        // `ibus-daemon` spawns `ibus-engine-smartkey` lazily on input-source activation,
-        // and the engine loads fresh config/dicts on spawn or `reload_if_modified()`.
-        // Never run `ibus restart` because it breaks GNOME Wayland's keyboard grab.
-        detect_ibus_component().is_some() || detect_ibus_engine_bin().is_some()
+        let Some(busctl) = resolve_system_tool("busctl") else {
+            return false;
+        };
+        let mut cmd = Command::new(busctl);
+        cmd.args([
+            "--user",
+            "call",
+            "org.smartkey.IBus1",
+            "/org/smartkey/IBus1",
+            "org.smartkey.IBus1",
+            "Reload",
+        ]);
+        run_status_with_timeout(&mut cmd, DEFAULT_SUBPROCESS_TIMEOUT).is_some_and(|s| s.success())
     }
 }
 
@@ -237,31 +267,29 @@ pub fn notify_fcitx5_reload() -> bool {
     #[cfg(not(windows))]
     {
         let mut fcitx_ok = false;
-        if let Ok(status) = Command::new(resolve_system_tool("fcitx5-remote"))
-            .arg("-r")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-        {
-            if status.success() {
+        if let Some(fcitx5_remote) = resolve_system_tool("fcitx5-remote") {
+            let mut cmd = Command::new(fcitx5_remote);
+            cmd.arg("-r");
+            if run_status_with_timeout(&mut cmd, DEFAULT_SUBPROCESS_TIMEOUT)
+                .is_some_and(|s| s.success())
+            {
                 fcitx_ok = true;
             }
         }
         if !fcitx_ok {
-            if let Ok(status) = Command::new(resolve_system_tool("busctl"))
-                .args([
+            if let Some(busctl) = resolve_system_tool("busctl") {
+                let mut cmd = Command::new(busctl);
+                cmd.args([
                     "--user",
                     "call",
                     "org.fcitx.Fcitx5",
                     "/controller",
                     "org.fcitx.Fcitx.Controller1",
                     "ReloadConfig",
-                ])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-            {
-                if status.success() {
+                ]);
+                if run_status_with_timeout(&mut cmd, DEFAULT_SUBPROCESS_TIMEOUT)
+                    .is_some_and(|s| s.success())
+                {
                     fcitx_ok = true;
                 }
             }
@@ -278,12 +306,12 @@ pub fn detect_fcitx5_running() -> bool {
     }
     #[cfg(not(windows))]
     {
-        Command::new(resolve_system_tool("fcitx5-remote"))
-            .arg("--check")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        let Some(fcitx5_remote) = resolve_system_tool("fcitx5-remote") else {
+            return false;
+        };
+        let mut cmd = Command::new(fcitx5_remote);
+        cmd.arg("--check");
+        run_status_with_timeout(&mut cmd, DEFAULT_SUBPROCESS_TIMEOUT).is_some_and(|s| s.success())
     }
 }
 
@@ -397,10 +425,14 @@ fn inspect_linux_im_env(
     (warnings.is_empty(), warnings)
 }
 
-/// Validates desktop input-method routing environment variables without printing raw env values.
-pub fn inspect_im_environment() -> (bool, Vec<String>) {
+/// Validates desktop input-method routing environment variables using precomputed daemon state.
+pub(crate) fn inspect_im_environment_with_running(
+    fcitx5_running: bool,
+    ibus_running: bool,
+) -> (bool, Vec<String>) {
     #[cfg(windows)]
     {
+        let _ = (fcitx5_running, ibus_running);
         let mut warnings = Vec::new();
         match smartkey_tsf::register::is_clsid_registered() {
             None => warnings.push(
@@ -422,8 +454,6 @@ pub fn inspect_im_environment() -> (bool, Vec<String>) {
                 .map(|s| s.eq_ignore_ascii_case("wayland"))
                 .unwrap_or(false);
         let has_display = env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
-        let fcitx5_running = detect_fcitx5_running();
-        let ibus_running = detect_ibus_running();
         let xmodifiers = env::var("XMODIFIERS").ok();
         let gtk_im = env::var("GTK_IM_MODULE").ok();
         let qt_im = env::var("QT_IM_MODULE").ok();
@@ -438,6 +468,11 @@ pub fn inspect_im_environment() -> (bool, Vec<String>) {
             qt_im.as_deref(),
         )
     }
+}
+
+/// Validates desktop input-method routing environment variables without printing raw env values.
+pub fn inspect_im_environment() -> (bool, Vec<String>) {
+    inspect_im_environment_with_running(detect_fcitx5_running(), detect_ibus_running())
 }
 
 pub fn format_age_ago(now_ms: u64, ts_ms: u64) -> String {
@@ -666,15 +701,33 @@ mod tests {
     }
 
     #[test]
-    fn resolve_system_tool_prefers_system_dirs_or_falls_back() {
+    fn resolve_system_tool_prefers_system_dirs_or_fails_closed() {
         let missing = "smartkey-nonexistent-tool-xyz-999";
-        assert_eq!(resolve_system_tool(missing), PathBuf::from(missing));
+        assert_eq!(resolve_system_tool(missing), None);
 
-        let sh = resolve_system_tool("sh");
+        let sh = resolve_system_tool("sh").expect("sh should exist in a system bin dir");
         assert!(
-            sh == Path::new("/usr/bin/sh") || sh == Path::new("/bin/sh") || sh == Path::new("sh"),
+            sh == Path::new("/usr/bin/sh")
+                || sh == Path::new("/bin/sh")
+                || sh == Path::new("/usr/local/bin/sh"),
             "unexpected resolved path for sh: {}",
             sh.display()
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn run_status_with_timeout_kills_hung_child_within_budget() {
+        let sh = resolve_system_tool("sh").expect("sh should exist");
+        let mut cmd = std::process::Command::new(sh);
+        cmd.args(["-c", "sleep 5"]);
+        let start = std::time::Instant::now();
+        let res = run_status_with_timeout(&mut cmd, std::time::Duration::from_millis(80));
+        assert!(res.is_none(), "hung child should time out");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "timeout kill took too long: {:?}",
+            start.elapsed()
         );
     }
 }

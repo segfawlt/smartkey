@@ -334,13 +334,14 @@ if [ "${NEW_VER}" != "${CURRENT_VER}" ]; then
 
     "${SCRIPT_DIR}/check-versions.sh"
     cargo metadata --format-version 1 --manifest-path "${ROOT}/Cargo.toml" >/dev/null
-    cargo update -p smartkey-gui -p smartkey-core -p smartkey-ui --offline --manifest-path "${ROOT}/crates/smartkey-gui/Cargo.toml"
+    cargo update -p smartkey-gui -p smartkey-core -p smartkey-ui -p smartkey-adapter-kit -p smartkey-ffi -p smartkey-tsf --offline --manifest-path "${ROOT}/crates/smartkey-gui/Cargo.toml"
 else
     "${SCRIPT_DIR}/check-versions.sh"
 fi
 
 echo "Running pre-release verification gates (clippy + corpus eval)..."
 cargo clippy --manifest-path "${ROOT}/Cargo.toml" --workspace --all-targets -- -D warnings
+cargo clippy --manifest-path "${ROOT}/crates/smartkey-gui/Cargo.toml" --all-targets -- -D warnings
 cargo run --release --locked --manifest-path "${ROOT}/Cargo.toml" -p smartkey-cli --bin smartkey-dev -- eval
 
 if [ "${NEW_VER}" != "${CURRENT_VER}" ]; then

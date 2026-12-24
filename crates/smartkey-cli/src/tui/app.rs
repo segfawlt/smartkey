@@ -18,9 +18,11 @@ use crate::{
     load_rule_store_readonly,
 };
 
+use smartkey_ui::labels::{build_mode_summary, build_undo_summary};
+
 use super::ops::{
     activity_actions, collect_rules, collect_seen_apps, describe_event, describe_staged_rich,
-    explain_target, staged_already_active,
+    explain_target, op_target_keys, staged_already_active,
 };
 use super::theme::{clamp, cli_error_text, language_name, near_x, near_y, point_in, step};
 use super::types::{
@@ -2243,40 +2245,6 @@ impl App {
     }
 }
 
-fn build_mode_summary(values: &BTreeMap<String, String>) -> String {
-    let aggr = match values.get("settings.aggressiveness").map(String::as_str) {
-        Some("conservative") => "careful",
-        Some("aggressive") => "eager",
-        _ => "balanced",
-    };
-    let dialect = match values.get("settings.dialect").map(String::as_str) {
-        Some("en_US") => "US",
-        Some("en_GB") => "UK",
-        _ => "US+UK",
-    };
-    format!("{aggr} {dialect}")
-}
-
-fn build_undo_summary(values: &BTreeMap<String, String>) -> String {
-    let mode = match values.get("settings.undo_mode").map(String::as_str) {
-        Some("immediate") => "instant",
-        Some("off") => "off",
-        _ => "step",
-    };
-    if mode == "off" {
-        return "off".to_string();
-    }
-    let ms = values
-        .get("settings.undo_window_ms")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(5000);
-    if ms.is_multiple_of(1000) {
-        format!("{mode} · {}s", ms / 1000)
-    } else {
-        format!("{mode} · {:.1}s", (ms as f64) / 1000.0)
-    }
-}
-
 #[derive(PartialEq, Eq)]
 struct ActivityIdentity {
     ts_ms: u64,
@@ -2333,61 +2301,4 @@ fn find_activity_anchor(
         }
     }
     first_match
-}
-
-fn op_target_keys(op: &StoreOp, out: &mut Vec<String>) {
-    match op {
-        StoreOp::AddWord { lang, word } | StoreOp::RemoveWord { lang, word, .. } => {
-            out.push(format!("word:{}:{}", lang.as_str(), word.to_lowercase()));
-        }
-        StoreOp::SetFix { lang, typed, .. } | StoreOp::RemoveFix { lang, typed, .. } => {
-            out.push(format!("fix:{}:{}", lang.as_str(), typed.to_lowercase()));
-        }
-        StoreOp::SetContext { prev, typed, .. }
-        | StoreOp::RemoveContext { prev, typed, .. } => {
-            out.push(format!(
-                "ctx:{}|{}",
-                prev.to_lowercase(),
-                typed.to_lowercase()
-            ));
-        }
-        StoreOp::SetSnippet { trigger, .. } | StoreOp::RemoveSnippet { trigger, .. } => {
-            out.push(format!("snip:{}", trigger.to_lowercase()));
-        }
-        StoreOp::AddBlock { typed, rejected } | StoreOp::RemoveBlock { typed, rejected } => {
-            out.push(format!(
-                "blk:{}->{}",
-                typed.to_lowercase(),
-                rejected.to_lowercase()
-            ));
-        }
-        StoreOp::AddPassthrough { raw } | StoreOp::RemovePassthrough { raw } => {
-            out.push(format!("pt:{}", raw.to_lowercase()));
-        }
-        StoreOp::SetSetting { key, .. } => {
-            out.push(format!("set:{key}"));
-        }
-        StoreOp::SetAppProfile { app, .. } => {
-            out.push(format!("app:{}", normalize_program_id(app)));
-        }
-        StoreOp::KeepRule { stat_key, inner } | StoreOp::DeleteRule { stat_key, inner } => {
-            if let Some(k) = stat_key {
-                out.push(format!("stat:{k}"));
-            }
-            op_target_keys(inner, out);
-        }
-        StoreOp::RestoreRuleStat { stat_key, .. } => {
-            out.push(format!("stat:{stat_key}"));
-        }
-        StoreOp::PromoteStaged { queue, key, .. }
-        | StoreOp::DismissStaged { queue, key }
-        | StoreOp::RestoreStaged { queue, key, .. } => {
-            out.push(format!("staged:{queue}:{key}"));
-        }
-        StoreOp::Batch(ops) => {
-            for inner in ops {
-                op_target_keys(inner, out);
-            }
-        }
-    }
 }

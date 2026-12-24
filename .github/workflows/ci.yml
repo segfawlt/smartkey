@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config \
+            libfcitx5core-dev libfcitx5utils-dev \
+            libibus-1.0-dev dbus \
+            libxkbcommon-dev libwayland-dev libgtk-3-dev libfontconfig1-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target\ncrates/smartkey-gui -> crates/smartkey-gui/target"
+
+      - name: Check version parity and script syntax
+        run: |
+          for s in scripts/*.sh adapters/fcitx5-smartkey/scripts/*.sh adapters/ibus-smartkey/scripts/*.sh adapters/android-fcitx5/scripts/*.sh; do bash -n "$s"; done
+          ./scripts/check-versions.sh
+
+      - name: Workspace tests
+        run: cargo test --locked --workspace
+
+      - name: Workspace Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Feature-matrix checks
+        run: |
+          cargo clippy --locked -p smartkey-core --lib --no-default-features -- -D warnings
+          cargo clippy --locked -p smartkey-core --lib --no-default-features --features lang-vi -- -D warnings
+          cargo clippy --locked -p smartkey-core --lib --no-default-features --features lang-latin,neural-ctx -- -D warnings
+          cargo clippy --locked -p smartkey-ffi --lib --no-default-features -- -D warnings
+          cargo clippy --locked -p smartkey-ffi --lib --no-default-features --features lang-vi -- -D warnings
+          cargo clippy --locked -p smartkey-ffi --lib --no-default-features --features lang-latin,neural-ctx -- -D warnings
+          cargo check --locked -p smartkey-ui --no-default-features
+          cargo check --locked -p smartkey-cli --no-default-features --bin smartkey
+
+      - name: GUI Clippy and tests
+        run: |
+          cargo clippy --manifest-path crates/smartkey-gui/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path crates/smartkey-gui/Cargo.toml --locked
+
+      - name: Corpus eval gate
+        run: cargo run --release --locked -p smartkey-cli --bin smartkey-dev -- eval
+
+      - name: C++20 FFI header check
+        run: g++ -std=c++20 -fsyntax-only -Wall -Wextra -Werror -x c++ crates/smartkey-ffi/include/smartkey.h
+
+      - name: Build and test fcitx5-smartkey
+        run: |
+          cmake -S adapters/fcitx5-smartkey -B /tmp/build-fcitx5 -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/build-fcitx5 -j"$(nproc)"
+          ctest --test-dir /tmp/build-fcitx5 --output-on-failure
+
+      - name: Build and test ibus-smartkey
+        run: |
+          cmake -S adapters/ibus-smartkey -B /tmp/build-ibus -DCMAKE_BUILD_TYPE=Release \
+            -DSMARTKEY_CARGO_FLAGS="--locked --no-default-features --features lang-latin,neural-ctx"
+          cmake --build /tmp/build-ibus -j"$(nproc)"
+          dbus-run-session -- ctest --test-dir /tmp/build-ibus --output-on-failure
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Workspace tests
+        run: cargo test --locked --workspace
+
+      - name: Workspace Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings

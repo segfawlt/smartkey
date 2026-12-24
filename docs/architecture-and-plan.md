@@ -1,8 +1,9 @@
 # SmartKey — Architecture & Implementation Plan (v3.2 Final Spec)
 
-> **Status:** v3.2 Locked — Implementation Active  
+> **Status:** Active: modular workspace (`kernel/`, `langs/`, `smartkey-packgen`, `smartkey-adapter-kit`, `smartkey-ui`, `smartkey-gui`)  
 > **License:** `GPL-3.0-or-later`  
 > **Companion doc:** [competitor-analysis.md](./competitor-analysis.md)  
+> **Workspace Layout:** `crates/smartkey-core/src/{kernel,langs}`, `crates/smartkey-packgen`, `crates/smartkey-adapter-kit`, `crates/smartkey-ffi`, `crates/smartkey-ui`, `crates/smartkey-cli`, `crates/smartkey-gui`, and `adapters/{fcitx5-smartkey,ibus-smartkey,android-fcitx5,windows-smartkey}`.  
 > **Core Strategy:** Pure Rust engine (`smartkey-core`, zero `-sys` C deps, zero `$HOME` assumptions) combining **`crate-ci/typos` (`95,924` pairs) + `fst` + `levenshtein-automata(2, true)` + `POPCNT` smash rescue + prose bigrams** with a **deterministic, comment-preserving `toml_edit` learning loop (`rules.toml`)**, integrated first into **`fcitx5-lotus`** on Linux Wayland and portable via JNI/word-level hooks to **`HeliBoard`** on Android.
 
 ---

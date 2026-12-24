@@ -101,13 +101,13 @@ SmartKey runs a pure-Rust engine inside your Linux `fcitx5` input method:
 2. **Deterministic learning (Layer 2).** One `BackSpace` within 5 s reverts an unwanted correction; fixing the same typo twice promotes it to your personal dictionary/rules in `rules.toml` (inspectable, editable, Git-friendly).
 3. **Bilingual Vietnamese bridge.** Detects `fcitx5-lotus` input to rescue broken Telex sequences (`nuowcss` → `nước`) without interfering with English prose.
 
-Manage learning, review staged candidates, and configure settings via the interactive TUI (`smartkey tui` / `smartkey ui`) or CLI (`smartkey status | toggle | rules | config | plugin | dict | app | log | trace | explain | repl`).
+Manage learning, review staged candidates, and configure settings via the interactive TUI (`smartkey tui` / `smartkey ui`), optional desktop GUI (`crates/smartkey-gui`), or CLI (`smartkey status | toggle | rules | config | plugin | dict | app | log | trace | explain | repl`).
 
 ## Documentation
 
-- [TUI guide](./docs/tui.md) — interactive screens (Activity, Review, Dictionary, Settings), keyboard/mouse controls, and learning management.
-- [Usage & CLI reference](./docs/usage.md) — commands, app profiles, behavior boundaries, IM environment detail.
-- [Architecture & implementation plan](./docs/architecture-and-plan.md) — scorer waterfall, learning loop, pack format.
+- [TUI guide](./docs/tui.md): interactive screens (Activity, Review, Dictionary, Settings), keyboard/mouse controls, and learning management.
+- [Usage & CLI reference](./docs/usage.md): commands, app profiles, behavior boundaries, IM environment detail.
+- [Architecture & implementation plan](./docs/architecture-and-plan.md): scorer waterfall, learning loop, pack format, and `kernel/` + `langs/` workspace layout.
 - [Competitor & ecosystem analysis](./docs/competitor-analysis.md).
 
 ## License

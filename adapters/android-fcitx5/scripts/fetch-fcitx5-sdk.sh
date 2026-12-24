@@ -23,6 +23,7 @@ echo "Fetching pinned fcitx5-android SDK (${FCITX5_ANDROID_TAG})..."
 rm -rf "${LIB_FCITX5_DIR}"
 mkdir -p "${ANDROID_ROOT}/lib"
 
+umask 077
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 

@@ -4,7 +4,7 @@ use std::path::Path;
 use smartkey_core::event_log::current_epoch_ms;
 use smartkey_core::{
     normalize_program_id, ConfidenceTier, DiagnosticEvent, EvalContext, EvalOutcome, EventLog,
-    LangId, LatinScorer, LoggedDiagnosticRecord, MatchKind, Preset, RuleStore, SmartKeyEngine,
+    LangId, LoggedDiagnosticRecord, MatchKind, Preset, RuleStore, SmartKeyEngine,
 };
 
 use super::labels::{build_mode_summary, build_undo_summary, kind_label, language_name};
@@ -13,7 +13,7 @@ use super::ops::{
 };
 use super::platform::{
     collect_staged_entries_with_config, detect_fcitx5_module_so, detect_fcitx5_running,
-    detect_ibus_running, format_age_ago, inspect_im_environment, load_rule_store_mut,
+    detect_ibus_running, format_age_ago, inspect_im_environment_with_running, load_rule_store_mut,
     load_rule_store_readonly,
 };
 use super::types::{
@@ -63,12 +63,20 @@ pub fn load_snapshot(config_dir: &Path, log_dir: &Path) -> Result<UiSnapshot, St
     let lotus_installed = detect_fcitx5_module_so("liblotus.so").is_some();
     let fcitx5_running = detect_fcitx5_running();
     let ibus_running = detect_ibus_running();
-    let (_, env_warnings) = inspect_im_environment();
+    let (_, mut env_warnings) = inspect_im_environment_with_running(fcitx5_running, ibus_running);
 
     let now = current_epoch_ms();
-    let records =
-        EventLog::read_records_in_range(log_dir, Some(now.saturating_sub(ACTIVITY_WINDOW_MS)), None)
-            .unwrap_or_default();
+    let records = match EventLog::read_records_in_range(
+        log_dir,
+        Some(now.saturating_sub(ACTIVITY_WINDOW_MS)),
+        None,
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            env_warnings.push(format!("Could not read activity log: {err}"));
+            Vec::new()
+        }
+    };
 
     let (day_fixes, day_undone, day_by_hand, activity) = build_activity(&records, &store, now);
     let rules = collect_rules(&store);
@@ -475,18 +483,27 @@ pub fn apply_store_ops(
         ));
     }
     let mut inverses = Vec::new();
-    for op in ops {
-        match op.apply(&mut store) {
-            Ok(Some(inv)) => inverses.push(inv),
-            Ok(None) => {}
-            Err(e) => {
-                inverses.reverse();
-                return Err((e, inverses));
+    let lock_res = store.try_with_file_lock(|store| {
+        store.reload_if_modified();
+        if store.is_parse_locked() {
+            return Err(std::io::Error::other(
+                "rules.toml has a syntax error, so changes are blocked until it is fixed",
+            ));
+        }
+        for op in ops {
+            match op.apply(store) {
+                Ok(Some(inv)) => inverses.push(inv),
+                Ok(None) => {}
+                Err(e) => return Err(std::io::Error::other(e)),
             }
         }
-    }
+        Ok(())
+    });
     inverses.reverse();
-    Ok(inverses)
+    match lock_res {
+        Ok(()) => Ok(inverses),
+        Err(err) => Err((err.to_string(), inverses)),
+    }
 }
 
 pub fn explain_token_lines(
@@ -507,7 +524,7 @@ pub fn explain_token_lines(
     };
     let exp = engine.explain_token(token, &ctx);
     let aggr = engine.store().scorer_config().aggressiveness;
-    let (min_score, min_margin) = LatinScorer::thresholds(aggr);
+    let (min_score, min_margin) = aggr.thresholds();
     let vi_lotus_enabled = engine.store().compiled().vi_lotus_enabled;
 
     let mut lines = Vec::new();
@@ -657,6 +674,59 @@ mod tests {
         assert!(err.0.contains("syntax error"));
         let raw = fs::read_to_string(&rules_path).unwrap();
         assert!(!raw.contains("testword"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_store_ops_keep_and_delete_rule_atomic_under_file_lock() {
+        let dir = temp_dir("lock-atomic");
+        let rules_path = dir.join("rules.toml");
+        fs::write(&rules_path, "[settings]\nenabled = true\n").unwrap();
+
+        let keep = StoreOp::KeepRule {
+            stat_key: Some("fix:en:teh".to_string()),
+            inner: Box::new(StoreOp::SetFix {
+                lang: LangId::en(),
+                typed: "teh".to_string(),
+                fixed: "the".to_string(),
+            }),
+        };
+        let inv = apply_store_ops(&dir, false, &[keep]).unwrap();
+        assert_eq!(inv.len(), 1);
+        let redo = apply_store_ops(&dir, false, &inv).unwrap();
+        assert_eq!(redo.len(), 1);
+
+        let del = StoreOp::DeleteRule {
+            stat_key: Some("fix:en:teh".to_string()),
+            inner: Box::new(StoreOp::RemoveFix {
+                lang: LangId::en(),
+                typed: "teh".to_string(),
+                fixed: "the".to_string(),
+            }),
+        };
+        let _ = apply_store_ops(&dir, false, &[del]).unwrap();
+
+        #[cfg(unix)]
+        {
+            let lock_path = dir.join(".smartkey.lock");
+            let decoy = dir.join("decoy");
+            fs::write(&decoy, "").unwrap();
+            let _ = fs::remove_file(&lock_path);
+            std::os::unix::fs::symlink(&decoy, &lock_path).unwrap();
+            let err = apply_store_ops(
+                &dir,
+                false,
+                &[StoreOp::AddWord {
+                    lang: LangId::en(),
+                    word: "shouldfail".to_string(),
+                }],
+            )
+            .unwrap_err();
+            assert!(!err.0.is_empty());
+            let raw = fs::read_to_string(&rules_path).unwrap();
+            assert!(!raw.contains("shouldfail"));
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

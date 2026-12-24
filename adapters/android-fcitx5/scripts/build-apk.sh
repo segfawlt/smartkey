@@ -66,10 +66,10 @@ if [ "${BUILD_MODE}" != "debug" ]; then
 
     if [ ! -f "${KEYSTORE_FILE}" ]; then
         mkdir -p "$(dirname "${KEYSTORE_FILE}")"
-        keytool -genkeypair \
+        KEY_PWD="${KEY_PWD}" keytool -genkeypair \
             -keystore "${KEYSTORE_FILE}" \
-            -storepass "${KEY_PWD}" \
-            -keypass "${KEY_PWD}" \
+            -storepass:env KEY_PWD \
+            -keypass:env KEY_PWD \
             -alias "${KEY_ALIAS}" \
             -keyalg RSA \
             -keysize 2048 \
