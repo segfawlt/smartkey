@@ -1,5 +1,5 @@
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -65,6 +65,7 @@ impl Default for DiagnosticsConfig {
     }
 }
 
+/// Pure-Rust `O_NOFOLLOW` constants across supported Unix architectures (zero `libc` crate).
 #[cfg(unix)]
 pub(crate) const fn unix_o_nofollow() -> i32 {
     #[cfg(all(
@@ -81,11 +82,40 @@ pub(crate) const fn unix_o_nofollow() -> i32 {
     }
     #[cfg(all(
         any(target_os = "linux", target_os = "android"),
+        any(target_arch = "mips", target_arch = "mips64")
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
         not(any(
             target_arch = "aarch64",
             target_arch = "arm",
             target_arch = "powerpc",
-            target_arch = "powerpc64"
+            target_arch = "powerpc64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
         ))
     ))]
     {
@@ -344,15 +374,50 @@ pub fn parse_trace_filename_days(file_name: &str) -> Option<i64> {
     parse_ymd_days(stem)
 }
 
-/// Append-only day-partitioned JSONL writer.
+struct CachedEventWriter {
+    date: String,
+    path: PathBuf,
+    writer: BufWriter<File>,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+}
+
+impl std::fmt::Debug for CachedEventWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedEventWriter")
+            .field("date", &self.date)
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Append-only day-partitioned JSONL writer with cached FD and `(dev, ino)` rollover safety.
 ///
 /// Never reads `$HOME` implicitly; the log directory is always injected by the host
 /// (`None` in unit tests and in-memory stores by default).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct EventLog {
     dir: Option<PathBuf>,
     app: Option<String>,
     last_pruned_date: Option<String>,
+    cached_writer: Option<CachedEventWriter>,
+}
+
+impl Clone for EventLog {
+    fn clone(&self) -> Self {
+        Self {
+            dir: self.dir.clone(),
+            app: self.app.clone(),
+            last_pruned_date: self.last_pruned_date.clone(),
+            cached_writer: None,
+        }
+    }
+}
+
+impl Drop for EventLog {
+    fn drop(&mut self) {
+        self.drop_cached_writer();
+    }
 }
 
 impl EventLog {
@@ -360,9 +425,24 @@ impl EventLog {
         Self::default()
     }
 
+    pub fn flush(&mut self) {
+        if let Some(cw) = self.cached_writer.as_mut() {
+            let _ = cw.writer.flush();
+        }
+    }
+
+    fn drop_cached_writer(&mut self) {
+        if let Some(mut cw) = self.cached_writer.take() {
+            let _ = cw.writer.flush();
+        }
+    }
+
     pub fn set_dir(&mut self, dir: Option<PathBuf>) {
-        self.dir = dir;
-        self.last_pruned_date = None;
+        if self.dir != dir {
+            self.drop_cached_writer();
+            self.dir = dir;
+            self.last_pruned_date = None;
+        }
     }
 
     pub fn dir(&self) -> Option<&Path> {
@@ -401,6 +481,70 @@ impl EventLog {
 
     pub fn record(&mut self, diag: &DiagnosticsConfig, lang: &str, ev: &DiagnosticEvent) {
         self.record_at(diag, lang, ev, current_epoch_ms());
+    }
+
+    fn open_event_writer(path: &Path, date: &str) -> Option<CachedEventWriter> {
+        #[cfg(unix)]
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return None;
+            }
+        }
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(unix_o_nofollow());
+        }
+        let file = opts.open(path).ok()?;
+        #[cfg(unix)]
+        let dev_ino = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            let meta = file.metadata().ok()?;
+            (meta.dev(), meta.ino())
+        };
+        Some(CachedEventWriter {
+            date: date.to_string(),
+            path: path.to_path_buf(),
+            writer: BufWriter::new(file),
+            #[cfg(unix)]
+            dev_ino,
+        })
+    }
+
+    fn ensure_writer_valid(&mut self, path: &Path, date: &str) -> bool {
+        let stale = match self.cached_writer.as_ref() {
+            None => true,
+            Some(cw) => {
+                if cw.date != date || cw.path != path {
+                    true
+                } else {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        match fs::symlink_metadata(path) {
+                            Ok(meta) => {
+                                meta.file_type().is_symlink()
+                                    || !meta.file_type().is_file()
+                                    || (meta.dev(), meta.ino()) != cw.dev_ino
+                            }
+                            Err(_) => true,
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        !path.exists()
+                    }
+                }
+            }
+        };
+        if stale {
+            self.drop_cached_writer();
+            self.cached_writer = Self::open_event_writer(path, date);
+        }
+        self.cached_writer.is_some()
     }
 
     pub fn record_at(
@@ -447,29 +591,17 @@ impl EventLog {
         };
 
         let path = dir.join(format!("events-{date}.jsonl"));
-        #[cfg(unix)]
-        if let Ok(meta) = fs::symlink_metadata(&path) {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return;
-            }
+        if !self.ensure_writer_valid(&path, &date) {
+            return;
         }
-        let mut opts = OpenOptions::new();
-        opts.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(unix_o_nofollow());
-        }
-        if let Ok(mut file) = opts.open(&path) {
-            #[cfg(unix)]
+        if let Some(cw) = self.cached_writer.as_mut() {
+            if cw.writer.write_all(line.as_bytes()).is_ok()
+                && cw.writer.write_all(b"\n").is_ok()
             {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+                let _ = cw.writer.flush();
+            } else {
+                self.drop_cached_writer();
             }
-            let mut buf = Vec::with_capacity(line.len() + 1);
-            buf.extend_from_slice(line.as_bytes());
-            buf.push(b'\n');
-            let _ = file.write_all(&buf);
         }
     }
 

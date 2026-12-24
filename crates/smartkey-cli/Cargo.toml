@@ -8,9 +8,13 @@ default-run = "smartkey"
 description = "Control CLI (`smartkey` / `smartkeyctl`) and maintainer corpus tools (`smartkey-dev`) for SmartKey"
 
 [features]
-default = ["bundled-en", "bundled-vi"]
+default = ["bundled-en", "bundled-vi", "dev-tools"]
+lang-latin = ["smartkey-core/lang-latin", "smartkey-ui/lang-latin"]
+neural-ctx = ["smartkey-core/neural-ctx", "smartkey-ui/neural-ctx"]
+lang-vi = ["smartkey-core/lang-vi", "smartkey-ui/lang-vi"]
 bundled-en = ["smartkey-core/bundled-en", "smartkey-ui/bundled-en"]
 bundled-vi = ["smartkey-core/bundled-vi", "smartkey-ui/bundled-vi"]
+dev-tools = ["dep:smartkey-packgen"]
 
 [[bin]]
 name = "smartkey"
@@ -19,9 +23,11 @@ path = "src/main.rs"
 [[bin]]
 name = "smartkey-dev"
 path = "src/dev.rs"
+required-features = ["dev-tools"]
 
 [dependencies]
 smartkey-core = { path = "../smartkey-core", default-features = false }
+smartkey-packgen = { path = "../smartkey-packgen", optional = true }
 smartkey-ui = { path = "../smartkey-ui", default-features = false }
 serde.workspace = true
 serde_json.workspace = true

@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::OnceLock;
@@ -673,11 +672,47 @@ pub fn resolve_vi_syllable_index<S: AsRef<str>>(
 }
 
 /// Loaded language pack lexicon, known-smash table, variant rewriter, and bigram scorer.
+#[derive(Clone)]
+pub(crate) enum LexiconBytes {
+    Borrowed(&'static [u8]),
+    Shared {
+        buf: std::sync::Arc<[u8]>,
+        start: usize,
+        end: usize,
+    },
+}
+
+impl AsRef<[u8]> for LexiconBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Shared { buf, start, end } => &buf[*start..*end],
+        }
+    }
+}
+
+impl std::ops::Deref for LexiconBytes {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_ref()
+    }
+}
+
+impl LexiconBytes {
+    #[inline]
+    #[cfg(test)]
+    fn is_borrowed(&self) -> bool {
+        matches!(self, Self::Borrowed(_))
+    }
+}
+
 pub struct PackLexicon {
     header: PackHeader,
-    words_fst: Map<Cow<'static, [u8]>>,
-    typos_fst: Map<Cow<'static, [u8]>>,
-    typo_pool: Cow<'static, [u8]>,
+    words_fst: Map<LexiconBytes>,
+    typos_fst: Map<LexiconBytes>,
+    typo_pool: LexiconBytes,
     variant_rewrites: Vec<Vec<(Box<str>, Box<str>)>>,
     proper_nouns: Vec<(Box<str>, Box<str>)>,
     bigram_keys: Vec<u32>,
@@ -728,51 +763,65 @@ impl PackLexicon {
     /// Loads the bundled English `.skdict` dictionary when compiled with `feature = "bundled-en"`.
     #[cfg(feature = "bundled-en")]
     pub fn from_bundled() -> Result<Self, LexiconError> {
-        static BUNDLED: &[u8] = include_bytes!("../assets/en_lexicon.skdict");
+        static BUNDLED: &[u8] = include_bytes!("../../assets/en_lexicon.skdict");
         Self::from_static_bytes(BUNDLED)
     }
 
     /// Loads the bundled Vietnamese `.skdict` pack when compiled with `feature = "bundled-vi"`.
     #[cfg(feature = "bundled-vi")]
     pub fn from_bundled_vi() -> Result<Self, LexiconError> {
-        static BUNDLED_VI: &[u8] = include_bytes!("../assets/vi_lexicon.skdict");
+        static BUNDLED_VI: &[u8] = include_bytes!("../../assets/vi_lexicon.skdict");
         Self::from_static_bytes(BUNDLED_VI)
     }
 
     /// Zero-copy load over a `'static` byte slice (`include_bytes!` or `mmap`).
     pub fn from_static_bytes(bytes: &'static [u8]) -> Result<Self, LexiconError> {
         let parsed = Self::parse_sections(bytes)?;
-        let words_cow = match parsed.wf_range {
-            Some((s, e)) => Cow::Borrowed(&bytes[s..e]),
-            None => Cow::Borrowed(empty_fst_bytes()),
+        let words_buf = match parsed.wf_range {
+            Some((s, e)) => LexiconBytes::Borrowed(&bytes[s..e]),
+            None => LexiconBytes::Borrowed(empty_fst_bytes()),
         };
-        let typos_cow = match parsed.tf_range {
-            Some((s, e)) => Cow::Borrowed(&bytes[s..e]),
-            None => Cow::Borrowed(empty_fst_bytes()),
+        let typos_buf = match parsed.tf_range {
+            Some((s, e)) => LexiconBytes::Borrowed(&bytes[s..e]),
+            None => LexiconBytes::Borrowed(empty_fst_bytes()),
         };
-        let pool_cow = match parsed.tp_range {
-            Some((s, e)) => Cow::Borrowed(&bytes[s..e]),
-            None => Cow::Borrowed(&[][..]),
+        let pool_buf = match parsed.tp_range {
+            Some((s, e)) => LexiconBytes::Borrowed(&bytes[s..e]),
+            None => LexiconBytes::Borrowed(&[][..]),
         };
-        Self::from_parsed(words_cow, typos_cow, pool_cow, parsed)
+        Self::from_parsed(words_buf, typos_buf, pool_buf, parsed)
     }
 
-    /// Loads from an owned byte buffer (e.g. Android asset stream or custom file).
+    /// Loads from an owned byte buffer (e.g. Android asset stream or custom file), sharing
+    /// the backing allocation across FST and typo pool slices without per-section copies.
     pub fn from_owned_bytes(bytes: Vec<u8>) -> Result<Self, LexiconError> {
         let parsed = Self::parse_sections(&bytes)?;
-        let words_cow = match parsed.wf_range {
-            Some((s, e)) => Cow::Owned(bytes[s..e].to_vec()),
-            None => Cow::Borrowed(empty_fst_bytes()),
+        let buf: std::sync::Arc<[u8]> = std::sync::Arc::from(bytes);
+        let words_buf = match parsed.wf_range {
+            Some((s, e)) => LexiconBytes::Shared {
+                buf: std::sync::Arc::clone(&buf),
+                start: s,
+                end: e,
+            },
+            None => LexiconBytes::Borrowed(empty_fst_bytes()),
         };
-        let typos_cow = match parsed.tf_range {
-            Some((s, e)) => Cow::Owned(bytes[s..e].to_vec()),
-            None => Cow::Borrowed(empty_fst_bytes()),
+        let typos_buf = match parsed.tf_range {
+            Some((s, e)) => LexiconBytes::Shared {
+                buf: std::sync::Arc::clone(&buf),
+                start: s,
+                end: e,
+            },
+            None => LexiconBytes::Borrowed(empty_fst_bytes()),
         };
-        let pool_cow = match parsed.tp_range {
-            Some((s, e)) => Cow::Owned(bytes[s..e].to_vec()),
-            None => Cow::Borrowed(&[][..]),
+        let pool_buf = match parsed.tp_range {
+            Some((s, e)) => LexiconBytes::Shared {
+                buf,
+                start: s,
+                end: e,
+            },
+            None => LexiconBytes::Borrowed(&[][..]),
         };
-        Self::from_parsed(words_cow, typos_cow, pool_cow, parsed)
+        Self::from_parsed(words_buf, typos_buf, pool_buf, parsed)
     }
 
     fn parse_sections(bytes: &[u8]) -> Result<ParsedSections, LexiconError> {
@@ -1047,9 +1096,9 @@ impl PackLexicon {
     }
 
     fn from_parsed(
-        words_cow: Cow<'static, [u8]>,
-        typos_cow: Cow<'static, [u8]>,
-        typo_pool: Cow<'static, [u8]>,
+        words_cow: LexiconBytes,
+        typos_cow: LexiconBytes,
+        typo_pool: LexiconBytes,
         parsed: ParsedSections,
     ) -> Result<Self, LexiconError> {
         if parsed.bigram_keys.len() != parsed.bigram_scores.len()
@@ -1650,79 +1699,74 @@ pub fn default_user_dict_dir() -> std::path::PathBuf {
     std::env::temp_dir().join("smartkey/dicts")
 }
 
-/// Minimum frequency margin (AOSP `f=` units) by which the capitalized form must beat an
-/// attested lowercase form for a proper-noun entry to be accepted. Measured on the English pack:
-/// real homographs (`polish` 34, `march` 26, `turkey` 20, `mars` 49) fall below it; legitimate
-/// entries whose lowercase form is only noise (`dutch` 64, `august` 74, `england` 100) clear it.
-pub const PROPER_NOUN_MIN_CASE_GAP: i32 = 60;
+pub const RARE_FUZZY_MIN_FREQ: u8 = 72;
 
-/// Result of [`lint_proper_nouns`]: `errors` must fail the build, `warnings` need human review.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct ProperNounLint {
-    pub errors: Vec<String>,
-    pub warnings: Vec<String>,
+impl crate::traits::VocabularyOracle for PackLexicon {
+    fn check_word(&self, lower_word: &str) -> crate::traits::WordValidity {
+        if self.contains_any_variant_or_elided(lower_word) {
+            crate::traits::WordValidity::Valid
+        } else {
+            crate::traits::WordValidity::Invalid
+        }
+    }
 }
 
-/// Build-time homograph check for `proper_nouns.tsv`. AOSP word lists keep `Polish` and `polish`
-/// as separate entries, so an entry whose lowercase form is attested with a frequency close to
-/// (or above) the capitalized form is a different word sense (`polish` the verb), and capitalizing
-/// it unconditionally is a false positive. The lowercase signal is language-independent: any pack
-/// built from a case-sensitive AOSP/HeliBoard list can run the same check.
-pub fn lint_proper_nouns(wordlists: &[&str], proper_nouns_tsv: &str) -> ProperNounLint {
-    // raw (case-sensitive) form -> best frequency across lists
-    let mut freq: BTreeMap<String, i32> = BTreeMap::new();
-    for content in wordlists {
-        for line in content.lines() {
-            let Some(rest) = line.trim().strip_prefix("word=") else {
-                continue;
-            };
-            let mut raw = "";
-            let mut f: i32 = 0;
-            let mut skip = false;
-            for part in rest.split(',') {
-                if raw.is_empty() && !part.contains('=') {
-                    raw = part;
-                } else if let Some(v) = part.strip_prefix("f=") {
-                    f = v.parse().unwrap_or(0);
-                } else if part == "not_a_word=true" || part == "possibly_offensive=true" {
-                    skip = true;
-                }
-            }
-            if raw.is_empty() || skip || f == 0 {
-                continue;
-            }
-            let e = freq.entry(raw.to_string()).or_insert(0);
-            *e = (*e).max(f);
-        }
-    }
+/// True when `(typed_lower, expanded_lower)` is one of the curated unconditional contraction
+/// pairs in the bundled English pack (`dont -> don't`).
+pub fn is_unconditional_contraction_pair(typed_lower: &str, expanded_lower: &str) -> bool {
+    bundled_en_lexicon().is_some_and(|lex| lex.is_contraction_pair(typed_lower, expanded_lower))
+}
 
-    let mut out = ProperNounLint::default();
-    for line in proper_nouns_tsv.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((lower, proper)) = line.split_once('\t') else {
-            continue;
-        };
-        let (lower, proper) = (lower.trim(), proper.trim());
-        let Some(&lower_f) = freq.get(lower) else {
-            continue;
-        };
-        let proper_f = freq.get(proper).copied().unwrap_or(0);
-        let gap = proper_f - lower_f;
-        let msg = format!(
-            "{lower:?} -> {proper:?}: lowercase form is also a word (f={lower_f}) vs capitalized f={proper_f} (gap {gap})"
-        );
-        if gap < PROPER_NOUN_MIN_CASE_GAP {
-            out.errors.push(format!(
-                "{msg}; likely homograph, remove it (need gap >= {PROPER_NOUN_MIN_CASE_GAP})"
-            ));
-        } else {
-            out.warnings.push(format!("{msg}; review manually"));
+/// True when `candidate_cased` is eligible to hold canonical uppercase in `personal_dict`.
+pub fn allows_personal_proper_case(
+    lexicon: Option<&PackLexicon>,
+    lower_word: &str,
+    candidate_cased: &str,
+) -> bool {
+    let mut chars = candidate_cased.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !candidate_cased.chars().any(char::is_uppercase) {
+        return false;
+    }
+    if chars.any(char::is_uppercase) || (!first.is_ascii() && first.is_uppercase()) {
+        return true;
+    }
+    match lexicon {
+        None => true,
+        Some(lex) => {
+            !lex.contains_any_variant_or_elided(lower_word)
+                || lex.lookup_word(lower_word).is_some_and(|m| m.is_tech())
         }
     }
-    out
+}
+
+/// True when `(typed_lower, rejected_lower)` requires `2x` rejection evidence for the given pack.
+pub fn is_staged_rejection_pair_for(
+    lexicon: Option<&PackLexicon>,
+    lang: &str,
+    typed_lower: &str,
+    rejected_lower: &str,
+) -> bool {
+    let resolved_lex = match lexicon {
+        Some(lex) => Some(lex),
+        None if lang == "en" => bundled_en_lexicon(),
+        None => None,
+    };
+    let Some(lex) = resolved_lex else {
+        return false;
+    };
+    if typed_lower == rejected_lower {
+        return (lex.rules().capitalize_standalone_i && typed_lower == "i")
+            || lex.lookup_proper_noun(typed_lower).is_some();
+    }
+    lex.is_contraction_pair(typed_lower, rejected_lower)
+}
+
+/// Pairs whose permanent block needs `2x` rejection evidence instead of an immediate `1x` block.
+pub fn is_staged_rejection_pair(typed_lower: &str, rejected_lower: &str) -> bool {
+    is_staged_rejection_pair_for(None, "en", typed_lower, rejected_lower)
 }
 
 fn compile_skdict_in_memory(
@@ -2092,82 +2136,13 @@ pub fn serialize_skdict_v3(p: &SkdictV3Payload<'_>) -> Vec<u8> {
 mod proper_noun_lint_tests {
     use super::*;
 
-    const WORDLIST: &str = "\
-dictionary=main:en_us,locale=en_US
- word=polish,f=92,flags=,originalFreq=92
- word=Polish,f=126,flags=,originalFreq=126
- word=august,f=71,flags=,originalFreq=71
- word=August,f=145,flags=,originalFreq=145
- word=English,f=144,flags=,originalFreq=144
- word=Monday,f=111,flags=,originalFreq=111
- word=junk,f=50,not_a_word=true
-";
-
-    #[test]
-    fn homograph_is_an_error_clear_gap_is_a_warning_unattested_lowercase_passes() {
-        let tsv = "# header\npolish\tPolish\naugust\tAugust\nenglish\tEnglish\nmonday\tMonday\n";
-        let lint = lint_proper_nouns(&[WORDLIST], tsv);
-        assert_eq!(lint.errors.len(), 1, "{lint:?}");
-        assert!(lint.errors[0].contains("\"polish\""), "{lint:?}");
-        assert_eq!(lint.warnings.len(), 1, "{lint:?}");
-        assert!(lint.warnings[0].contains("\"august\""), "{lint:?}");
-    }
-
-    #[test]
-    fn lowercase_form_more_frequent_than_capitalized_is_an_error() {
-        let wl = " word=will,f=165\n word=Will,f=113\n";
-        let lint = lint_proper_nouns(&[wl], "will\tWill\n");
-        assert_eq!(lint.errors.len(), 1, "{lint:?}");
-    }
-
-    #[test]
-    fn shipped_proper_nouns_pass_the_lint() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap();
-        let (Ok(us), Ok(gb), Ok(tsv)) = (
-            std::fs::read_to_string(root.join("data/sources/en_US.combined")),
-            std::fs::read_to_string(root.join("data/sources/en_GB.combined")),
-            std::fs::read_to_string(root.join("dicts/en/proper_nouns.tsv")),
-        ) else {
-            eprintln!("skipping: run smartkey-dev build-pack en --fetch for the AOSP word lists");
-            return;
-        };
-        let lint = lint_proper_nouns(&[&us, &gb], &tsv);
-        assert!(
-            lint.errors.is_empty(),
-            "gap < {PROPER_NOUN_MIN_CASE_GAP}: {:?}",
-            lint.errors
-        );
-
-        for (lang, wl_rel) in [
-            ("es", "data/sources/es/es_wordlist.combined"),
-            ("fr", "data/sources/fr/fr_wordlist.combined"),
-        ] {
-            if let (Ok(wl), Ok(pn)) = (
-                std::fs::read_to_string(root.join(wl_rel)),
-                std::fs::read_to_string(root.join(format!("dicts/{lang}/proper_nouns.tsv"))),
-            ) {
-                let l = lint_proper_nouns(&[&wl], &pn);
-                assert!(
-                    l.errors.is_empty(),
-                    "{lang} proper_nouns gap < {PROPER_NOUN_MIN_CASE_GAP}: {:?}",
-                    l.errors
-                );
-            }
-        }
-    }
-
     #[cfg(feature = "bundled-en")]
     #[test]
     fn from_static_bytes_borrows_fst_and_typo_pool_without_copy() {
-        use std::borrow::Cow;
-        static RAW: &[u8] = include_bytes!("../assets/en_lexicon.skdict");
+        static RAW: &[u8] = include_bytes!("../../assets/en_lexicon.skdict");
         let lex = super::PackLexicon::from_static_bytes(RAW).expect("bundled lexicon loads");
         let range = RAW.as_ptr_range();
-        assert!(matches!(lex.typo_pool, Cow::Borrowed(_)));
+        assert!(lex.typo_pool.is_borrowed());
         assert!(range.contains(&lex.typo_pool.as_ptr()));
         assert!(!lex.words_fst.as_fst().as_bytes().is_empty());
         assert!(range.contains(&lex.words_fst.as_fst().as_bytes().as_ptr()));
@@ -2388,76 +2363,6 @@ dictionary=main:en_us,locale=en_US
         assert_eq!(to_traditional_vi_tone("thuý"), "thúy");
         assert_eq!(to_traditional_vi_tone("soà"), "sòa");
         assert_eq!(to_modern_vi_tone("của"), "của");
-    }
-
-    #[test]
-    fn skdict_v3_neural_model_roundtrip_and_missing_tag_compat() {
-        use crate::neural_ctx::train::{train_neural_context_model, NeuralTrainConfig};
-
-        let corpus = "1\tThe quick brown fox jumps.\n2\tThe lazy dog sleeps.\n";
-        let cfg = NeuralTrainConfig {
-            vocab_size: 32,
-            epochs: 2,
-            num_negatives: 4,
-            batch_size: 8,
-            val_mod: 10,
-            run_syntactic_probes: false,
-            ..NeuralTrainConfig::default()
-        };
-        let (neural_model, _) = train_neural_context_model(&[corpus], None, &cfg).unwrap();
-        let neural_bytes = neural_model.to_bytes().unwrap();
-
-        let mut wb = MapBuilder::memory();
-        let meta = WordMeta {
-            freq0: 200,
-            freq1: 200,
-            variant_mask: 0x03,
-            flags: 0,
-            word_id: 1,
-        };
-        wb.insert(b"the", meta.pack()).unwrap();
-        let words_fst = wb.into_inner().unwrap();
-        let hdr = PackHeader {
-            lang: "en".to_string(),
-            pack_version: [0, 4, 2],
-            tier: PackTier::Data,
-            variants: vec!["en_US".to_string()],
-            freq_slots: vec![0x01],
-            default_variant_idx: 0,
-            feature_flags: 0,
-        };
-
-        // Without TAG_NEURAL_MODEL -> neural_model() == None
-        let without = serialize_skdict_v3(&SkdictV3Payload {
-            header: &hdr,
-            words_fst: &words_fst,
-            ..Default::default()
-        });
-        let lex_without = PackLexicon::from_owned_bytes(without).unwrap();
-        assert!(lex_without.neural_model().is_none());
-
-        // With TAG_NEURAL_MODEL -> neural_model() == Some(...)
-        let with_neural = serialize_skdict_v3(&SkdictV3Payload {
-            header: &hdr,
-            words_fst: &words_fst,
-            neural_model: &neural_bytes,
-            ..Default::default()
-        });
-        let lex_with = PackLexicon::from_owned_bytes(with_neural).unwrap();
-        let loaded = lex_with.neural_model().expect("neural model loaded");
-        assert_eq!(loaded.vocab_size(), neural_model.vocab_size());
-
-        // Corrupt TAG_NEURAL_MODEL fails with CorruptSection("NEURAL_MODEL")
-        let corrupt = serialize_skdict_v3(&SkdictV3Payload {
-            header: &hdr,
-            words_fst: &words_fst,
-            neural_model: b"BAD_SKNC",
-            ..Default::default()
-        });
-        assert!(matches!(
-            PackLexicon::from_owned_bytes(corrupt),
-            Err(LexiconError::CorruptSection("NEURAL_MODEL"))
-        ));
     }
 
     #[test]

@@ -1,0 +1,17 @@
+[package]
+name = "smartkey-packgen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Offline lexicon pack compiler, homograph linter, and ML trainers for SmartKey"
+
+[dependencies]
+smartkey-core = { path = "../smartkey-core", default-features = false, features = ["lang-latin", "neural-ctx", "lang-vi"] }
+fst.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml_edit.workspace = true
+
+[dev-dependencies]
+smartkey-core = { path = "../smartkey-core", default-features = false, features = ["bundled-en", "bundled-vi"] }

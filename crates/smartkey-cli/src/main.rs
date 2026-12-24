@@ -1432,21 +1432,28 @@ fn cmd_rules(args: &[String]) -> CliResult {
                         .add_user_telex_passthrough(rest[0])
                         .map_err(map_store_err)?;
                     if changed {
-                        let sim = smartkey_core::simulate_lotus_word_with_options(
-                            &word_l,
-                            store.lotus_options(),
-                        );
-                        if sim.is_valid_vietnamese
-                            && sim.is_composed_vietnamese
-                            && !smartkey_core::is_impossible_standalone_vi_syllable(
-                                &sim.committed_at_break.to_lowercase(),
-                            )
+                        #[cfg(feature = "lang-vi")]
                         {
-                            format!(
-                                "Added Telex passthrough word: {:?}\nNote: {:?} composes to Vietnamese {:?} in Telex and will stay ASCII unless undone or removed.",
-                                word_l, word_l, sim.committed_at_break
-                            )
-                        } else {
+                            let sim = smartkey_core::simulate_lotus_word_with_options(
+                                &word_l,
+                                store.lotus_options(),
+                            );
+                            if sim.is_valid_vietnamese
+                                && sim.is_composed_vietnamese
+                                && !smartkey_core::is_impossible_standalone_vi_syllable(
+                                    &sim.committed_at_break.to_lowercase(),
+                                )
+                            {
+                                format!(
+                                    "Added Telex passthrough word: {:?}\nNote: {:?} composes to Vietnamese {:?} in Telex and will stay ASCII unless undone or removed.",
+                                    word_l, word_l, sim.committed_at_break
+                                )
+                            } else {
+                                format!("Added Telex passthrough word: {:?}", word_l)
+                            }
+                        }
+                        #[cfg(not(feature = "lang-vi"))]
+                        {
                             format!("Added Telex passthrough word: {:?}", word_l)
                         }
                     } else {

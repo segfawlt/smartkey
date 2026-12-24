@@ -831,15 +831,20 @@ pub fn describe_staged_rich(
             })
         }
         "telex_passthrough" => {
-            let sim = smartkey_core::simulate_lotus_word(key);
-            let problem = if sim.is_composed_vietnamese {
-                format!(
-                    "Kept as raw ASCII {count}× in Telex (collides with Vietnamese \"{}\")",
-                    sim.committed_at_break
-                )
-            } else {
-                format!("Kept as raw ASCII {count}× in Telex")
+            #[cfg(feature = "lang-vi")]
+            let problem = {
+                let sim = smartkey_core::simulate_lotus_word(key);
+                if sim.is_composed_vietnamese {
+                    format!(
+                        "Kept as raw ASCII {count}× in Telex (collides with Vietnamese \"{}\")",
+                        sim.committed_at_break
+                    )
+                } else {
+                    format!("Kept as raw ASCII {count}× in Telex")
+                }
             };
+            #[cfg(not(feature = "lang-vi"))]
+            let problem = format!("Kept as raw ASCII {count}× in Telex");
             Some(StagedViewMeta {
                 type_badge: "Pending Telex keep (vi)".to_string(),
                 kind_noun: "Telex",

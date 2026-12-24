@@ -8,8 +8,11 @@ description = "Pure-Rust on-device PC autocorrect and deterministic backspace-le
 
 [features]
 default = ["bundled-en", "bundled-vi"]
-bundled-en = []
-bundled-vi = []
+lang-latin = []
+neural-ctx = []
+lang-vi = []
+bundled-en = ["lang-latin", "neural-ctx"]
+bundled-vi = ["lang-vi"]
 
 [dependencies]
 fst.workspace = true

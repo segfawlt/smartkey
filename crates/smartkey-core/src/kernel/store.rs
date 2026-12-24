@@ -3,17 +3,20 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
 
 use crate::event_log::{current_epoch_ms, date_string, DiagnosticsConfig, EventLog, EventLogLevel};
-use crate::scorer::UserRuleView;
+use crate::traits::UserRuleView;
 use crate::types::{
     Aggressiveness, AppProfile, Dialect, LangId, LearningConfig, LearningMode, MatchKind,
     PassiveLearningScope, ScorerConfig, SpaceHabitKind, UndoMode,
 };
+#[cfg(feature = "lang-vi")]
 use crate::vi_telex::LotusOptions;
 
 /// Built-in onboarding presets (`smartkey init --preset ...`).
@@ -390,6 +393,22 @@ pub struct LearnerState {
 const MAX_RECENT_EVENTS: usize = 256;
 
 impl LearnerState {
+    /// Removes non-finite or negative `motor_matrix` entries and clamps `motor_total_n` to finite non-negative values.
+    pub fn sanitize(&mut self) -> bool {
+        let mut changed = false;
+        if !self.motor_total_n.is_finite() || self.motor_total_n < 0.0 {
+            self.motor_total_n = 0.0;
+            changed = true;
+        }
+        let before = self.motor_matrix.len();
+        self.motor_matrix
+            .retain(|_, v| v.is_finite() && *v > 0.0);
+        if self.motor_matrix.len() != before {
+            changed = true;
+        }
+        changed
+    }
+
     pub fn migrate_legacy_unfixed_unknowns(&mut self) -> bool {
         let legacy_keys: Vec<String> = self
             .untouched_unknowns
@@ -894,10 +913,30 @@ pub struct CompiledRules {
     /// Words whose curated capitalization (`english -> English`) always applies; never blocked.
     pub pinned: BTreeSet<String>,
     pub blocklist: BTreeSet<(String, String)>,
+    /// Language-scoped blocklist entries `(optional_lang, typed_lower, candidate_lower)`.
+    /// Legacy TOML entries without `lang` use `None` and match all languages.
+    pub scoped_blocklist: BTreeSet<(Option<String>, String, String)>,
     pub corrections: BTreeMap<String, String>,
     pub lang_corrections: BTreeMap<String, BTreeMap<String, String>>,
     pub context_corrections: BTreeMap<(String, String), String>,
     pub snippets: BTreeMap<String, String>,
+}
+
+impl CompiledRules {
+    /// Returns true if `(typed_lower, candidate_lower)` is permanently blocked for `lang`
+    /// (matching either a language-scoped `Some(lang)` entry or a legacy global `None` entry).
+    #[inline]
+    pub fn is_blocklisted_for(&self, lang: &str, typed_lower: &str, candidate_lower: &str) -> bool {
+        self.scoped_blocklist.contains(&(
+            None,
+            typed_lower.to_string(),
+            candidate_lower.to_string(),
+        )) || self.scoped_blocklist.contains(&(
+            Some(lang.to_string()),
+            typed_lower.to_string(),
+            candidate_lower.to_string(),
+        ))
+    }
 }
 
 static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -1127,6 +1166,713 @@ fn is_prose_word_token_store(s: &str) -> bool {
             .all(|c| c.is_alphabetic() || c == '\'' || c == '’')
 }
 
+/// Controls whether `learner_state.json` mutations flush synchronously or coalesce on a background worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FlushPolicy {
+    /// Flush `learner_state.json` synchronously on every state write (default for CLI/tests).
+    #[default]
+    Immediate,
+    /// Coalesce `learner_state.json` writes off-thread using 3-way merge under `.smartkey.lock`.
+    Deferred,
+}
+
+/// Maximum number of concurrently active non-zero `SessionRuntimeSlot`s before LRU eviction.
+pub const MAX_TRACKED_SESSIONS: usize = 64;
+
+/// Per-window isolated runtime state for shields, session-scoped blocks, and decaying pair cooldowns.
+/// Slot `0` is reserved for direct `RuleStore` calls without an owning `SmartKeySession`.
+#[derive(Debug, Clone, Default)]
+pub struct SessionRuntimeSlot {
+    pub session_shielded_words: BTreeSet<(String, String)>,
+    pub session_blocked_pairs: BTreeSet<(String, String, String)>,
+    pub pair_cooldowns: HashMap<(String, String, String), u32>,
+    pub committed_word_seq: u32,
+    last_touch_seq: u64,
+}
+
+/// Declarative descriptor for a canonical `rules.toml` setting key and its accepted aliases.
+pub struct SettingDescriptor {
+    pub canonical: &'static str,
+    pub aliases: &'static [&'static str],
+}
+
+/// Single source of truth for canonical setting keys and aliases across CLI, UI, and core.
+pub const SETTINGS_SCHEMA: &[SettingDescriptor] = &[
+    SettingDescriptor {
+        canonical: "settings.enabled",
+        aliases: &["enabled"],
+    },
+    SettingDescriptor {
+        canonical: "settings.dialect",
+        aliases: &["dialect"],
+    },
+    SettingDescriptor {
+        canonical: "settings.aggressiveness",
+        aliases: &["aggressiveness"],
+    },
+    SettingDescriptor {
+        canonical: "settings.undo_window_ms",
+        aliases: &["undo_window_ms"],
+    },
+    SettingDescriptor {
+        canonical: "settings.undo_mode",
+        aliases: &["undo_mode"],
+    },
+    SettingDescriptor {
+        canonical: "settings.auto_capitalize_i",
+        aliases: &["auto_capitalize_i"],
+    },
+    SettingDescriptor {
+        canonical: "settings.auto_capitalize_sentence",
+        aliases: &["auto_capitalize_sentence"],
+    },
+    SettingDescriptor {
+        canonical: "settings.fix_shift_slips",
+        aliases: &[
+            "fix_shift_slips",
+            "fix_double_cap",
+            "settings.fix_double_cap",
+        ],
+    },
+    SettingDescriptor {
+        canonical: "settings.fix_proper_nouns",
+        aliases: &["fix_proper_nouns"],
+    },
+    SettingDescriptor {
+        canonical: "settings.enable_contractions",
+        aliases: &["enable_contractions"],
+    },
+    SettingDescriptor {
+        canonical: "settings.enable_missed_space_split",
+        aliases: &["enable_missed_space_split"],
+    },
+    SettingDescriptor {
+        canonical: "settings.expand_shorthand",
+        aliases: &["expand_shorthand"],
+    },
+    SettingDescriptor {
+        canonical: "plugins.vi_lotus",
+        aliases: &["vi_lotus", "vi-lotus", "plugins.vi-lotus"],
+    },
+    SettingDescriptor {
+        canonical: "diagnostics.event_log",
+        aliases: &["event_log"],
+    },
+    SettingDescriptor {
+        canonical: "diagnostics.trace_log",
+        aliases: &["trace_log"],
+    },
+    SettingDescriptor {
+        canonical: "diagnostics.log_level",
+        aliases: &["log_level"],
+    },
+    SettingDescriptor {
+        canonical: "diagnostics.keep_days",
+        aliases: &["keep_days"],
+    },
+    SettingDescriptor {
+        canonical: "diagnostics.near_miss_band",
+        aliases: &["near_miss_band"],
+    },
+    SettingDescriptor {
+        canonical: "diagnostics.annotate_rules",
+        aliases: &["annotate_rules"],
+    },
+    SettingDescriptor {
+        canonical: "app_profiles.unknown_app_policy",
+        aliases: &["unknown_app_policy"],
+    },
+    SettingDescriptor {
+        canonical: "learning.mode",
+        aliases: &["learning_mode"],
+    },
+    SettingDescriptor {
+        canonical: "learning.unknown_words_scope",
+        aliases: &["unknown_words_scope"],
+    },
+    SettingDescriptor {
+        canonical: "learning.fix_threshold",
+        aliases: &["fix_threshold"],
+    },
+    SettingDescriptor {
+        canonical: "learning.unknown_threshold",
+        aliases: &["unknown_threshold"],
+    },
+    SettingDescriptor {
+        canonical: "learning.block_threshold",
+        aliases: &["block_threshold"],
+    },
+    SettingDescriptor {
+        canonical: "learning.staged_ttl_days",
+        aliases: &["staged_ttl_days"],
+    },
+];
+
+fn merge_u32_map_three_way(
+    base: &BTreeMap<String, u32>,
+    local: &BTreeMap<String, u32>,
+    disk: &BTreeMap<String, u32>,
+) -> BTreeMap<String, u32> {
+    let mut out = disk.clone();
+    let mut keys: BTreeSet<&String> = BTreeSet::new();
+    keys.extend(base.keys());
+    keys.extend(local.keys());
+    for k in keys {
+        let b = base.get(k).copied();
+        let l = local.get(k).copied();
+        if b == l {
+            continue;
+        }
+        match (b, l, disk.get(k).copied()) {
+            (Some(_), None, Some(_)) => {
+                if disk.get(k).copied() == b {
+                    out.remove(k);
+                }
+            }
+            (None, Some(lv), None) => {
+                out.insert(k.clone(), lv);
+            }
+            (bv, Some(lv), dv) => {
+                let delta = i64::from(lv) - i64::from(bv.unwrap_or(0));
+                let merged = (i64::from(dv.unwrap_or(0)) + delta).clamp(0, i64::from(u32::MAX)) as u32;
+                if merged == 0 {
+                    out.remove(k);
+                } else {
+                    out.insert(k.clone(), merged);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn merge_f32_map_three_way(
+    base: &BTreeMap<String, f32>,
+    local: &BTreeMap<String, f32>,
+    disk: &BTreeMap<String, f32>,
+) -> BTreeMap<String, f32> {
+    let mut out = disk.clone();
+    let mut keys: BTreeSet<&String> = BTreeSet::new();
+    keys.extend(base.keys());
+    keys.extend(local.keys());
+    for k in keys {
+        let b = base.get(k).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+        let l = local.get(k).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+        if (l - b).abs() < f32::EPSILON {
+            if !local.contains_key(k) && base.contains_key(k) {
+                out.remove(k);
+            }
+            continue;
+        }
+        if !local.contains_key(k) && base.contains_key(k) {
+            out.remove(k);
+            continue;
+        }
+        let d = disk.get(k).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+        let merged = d + (l - b);
+        if merged.is_finite() && merged > 0.0 {
+            out.insert(k.clone(), merged);
+        } else {
+            out.remove(k);
+        }
+    }
+    out.retain(|_, v| v.is_finite() && *v > 0.0);
+    out
+}
+
+fn merge_string_map_three_way(
+    base: &BTreeMap<String, String>,
+    local: &BTreeMap<String, String>,
+    disk: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut out = disk.clone();
+    let mut keys: BTreeSet<&String> = BTreeSet::new();
+    keys.extend(base.keys());
+    keys.extend(local.keys());
+    for k in keys {
+        let b = base.get(k);
+        let l = local.get(k);
+        if b == l {
+            continue;
+        }
+        match l {
+            Some(lv) => {
+                out.insert(k.clone(), lv.clone());
+            }
+            None => {
+                if disk.get(k) == b {
+                    out.remove(k);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn merge_u64_max_three_way(
+    base: &BTreeMap<String, u64>,
+    local: &BTreeMap<String, u64>,
+    disk: &BTreeMap<String, u64>,
+) -> BTreeMap<String, u64> {
+    let mut out = disk.clone();
+    let mut keys: BTreeSet<&String> = BTreeSet::new();
+    keys.extend(base.keys());
+    keys.extend(local.keys());
+    for k in keys {
+        let b = base.get(k).copied();
+        let l = local.get(k).copied();
+        if b == l {
+            continue;
+        }
+        match l {
+            Some(lv) => {
+                let merged = out.get(k).copied().unwrap_or(0).max(lv);
+                out.insert(k.clone(), merged);
+            }
+            None => {
+                if disk.get(k).copied() == b {
+                    out.remove(k);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Race-free 3-way merge of `LearnerState` (`base` -> `local` applied onto concurrent `disk`).
+/// Preserves external writes to disjoint keys and sanitizes any non-finite/negative motor entries.
+pub fn merge_learner_state_three_way(
+    base: &LearnerState,
+    local: &LearnerState,
+    disk: &LearnerState,
+) -> LearnerState {
+    let mut out = disk.clone();
+    out.staged_corrections = merge_u32_map_three_way(
+        &base.staged_corrections,
+        &local.staged_corrections,
+        &disk.staged_corrections,
+    );
+    out.staged_context = merge_u32_map_three_way(
+        &base.staged_context,
+        &local.staged_context,
+        &disk.staged_context,
+    );
+    out.staged_undo_keep = merge_u32_map_three_way(
+        &base.staged_undo_keep,
+        &local.staged_undo_keep,
+        &disk.staged_undo_keep,
+    );
+    out.staged_contraction_rejects = merge_u32_map_three_way(
+        &base.staged_contraction_rejects,
+        &local.staged_contraction_rejects,
+        &disk.staged_contraction_rejects,
+    );
+    out.staged_contraction_reject_applied_at = merge_u32_map_three_way(
+        &base.staged_contraction_reject_applied_at,
+        &local.staged_contraction_reject_applied_at,
+        &disk.staged_contraction_reject_applied_at,
+    );
+    out.untouched_unknowns = merge_u32_map_three_way(
+        &base.untouched_unknowns,
+        &local.untouched_unknowns,
+        &disk.untouched_unknowns,
+    );
+    out.unfixed_unknown_counts = merge_u32_map_three_way(
+        &base.unfixed_unknown_counts,
+        &local.unfixed_unknown_counts,
+        &disk.unfixed_unknown_counts,
+    );
+    out.motor_matrix =
+        merge_f32_map_three_way(&base.motor_matrix, &local.motor_matrix, &disk.motor_matrix);
+    let base_n = if base.motor_total_n.is_finite() && base.motor_total_n >= 0.0 {
+        base.motor_total_n
+    } else {
+        0.0
+    };
+    let local_n = if local.motor_total_n.is_finite() && local.motor_total_n >= 0.0 {
+        local.motor_total_n
+    } else {
+        0.0
+    };
+    let disk_n = if disk.motor_total_n.is_finite() && disk.motor_total_n >= 0.0 {
+        disk.motor_total_n
+    } else {
+        0.0
+    };
+    let merged_n = disk_n + (local_n - base_n);
+    out.motor_total_n = if merged_n.is_finite() && merged_n > 0.0 {
+        merged_n
+    } else {
+        0.0
+    };
+    out.staged_personal_canonical = merge_string_map_three_way(
+        &base.staged_personal_canonical,
+        &local.staged_personal_canonical,
+        &disk.staged_personal_canonical,
+    );
+    out.staged_telex_passthrough = merge_u32_map_three_way(
+        &base.staged_telex_passthrough,
+        &local.staged_telex_passthrough,
+        &disk.staged_telex_passthrough,
+    );
+    out.staged_telex_repairs = merge_u32_map_three_way(
+        &base.staged_telex_repairs,
+        &local.staged_telex_repairs,
+        &disk.staged_telex_repairs,
+    );
+    out.staged_timestamps_ms = merge_u64_max_three_way(
+        &base.staged_timestamps_ms,
+        &local.staged_timestamps_ms,
+        &disk.staged_timestamps_ms,
+    );
+    out.trouble_words = merge_u32_map_three_way(
+        &base.trouble_words,
+        &local.trouble_words,
+        &disk.trouble_words,
+    );
+    out.applied_counts = merge_u32_map_three_way(
+        &base.applied_counts,
+        &local.applied_counts,
+        &disk.applied_counts,
+    );
+    out.undo_counts = merge_u32_map_three_way(
+        &base.undo_counts,
+        &local.undo_counts,
+        &disk.undo_counts,
+    );
+    out.manual_fix_counts = merge_u32_map_three_way(
+        &base.manual_fix_counts,
+        &local.manual_fix_counts,
+        &disk.manual_fix_counts,
+    );
+
+    let merge_u32_delta = |b: u32, l: u32, d: u32| -> u32 {
+        let delta = i64::from(l) - i64::from(b);
+        (i64::from(d) + delta).clamp(0, i64::from(u32::MAX)) as u32
+    };
+    out.space_habits = SpaceHabitStats {
+        missed_space: merge_u32_delta(
+            base.space_habits.missed_space,
+            local.space_habits.missed_space,
+            disk.space_habits.missed_space,
+        ),
+        late_space: merge_u32_delta(
+            base.space_habits.late_space,
+            local.space_habits.late_space,
+            disk.space_habits.late_space,
+        ),
+        early_space: merge_u32_delta(
+            base.space_habits.early_space,
+            local.space_habits.early_space,
+            disk.space_habits.early_space,
+        ),
+        extra_space: merge_u32_delta(
+            base.space_habits.extra_space,
+            local.space_habits.extra_space,
+            disk.space_habits.extra_space,
+        ),
+        space_fix_undos: merge_u32_delta(
+            base.space_habits.space_fix_undos,
+            local.space_habits.space_fix_undos,
+            disk.space_habits.space_fix_undos,
+        ),
+    };
+
+    let mut stat_keys: BTreeSet<&String> = BTreeSet::new();
+    stat_keys.extend(base.rule_stats.keys());
+    stat_keys.extend(local.rule_stats.keys());
+    for k in stat_keys {
+        let bs = base.rule_stats.get(k);
+        let ls = local.rule_stats.get(k);
+        if bs == ls {
+            continue;
+        }
+        match (bs, ls, disk.rule_stats.get(k)) {
+            (Some(b), None, Some(d)) if d == b => {
+                out.rule_stats.remove(k);
+            }
+            (None, Some(l), None) => {
+                out.rule_stats.insert(k.clone(), l.clone());
+            }
+            (Some(b), Some(l), Some(d)) => {
+                let mut merged = d.clone();
+                merged.hits = merge_u32_delta(b.hits, l.hits, d.hits);
+                merged.last_hit_epoch_ms = d.last_hit_epoch_ms.max(l.last_hit_epoch_ms);
+                merged.created_epoch_ms = if d.created_epoch_ms == 0 {
+                    l.created_epoch_ms
+                } else {
+                    d.created_epoch_ms
+                };
+                if l.origin != b.origin {
+                    merged.origin = l.origin;
+                }
+                out.rule_stats.insert(k.clone(), merged);
+            }
+            (_, Some(l), _) => {
+                out.rule_stats.insert(k.clone(), l.clone());
+            }
+            _ => {}
+        }
+    }
+
+    if local.recent_events.len() > base.recent_events.len() {
+        for ev in &local.recent_events[base.recent_events.len()..] {
+            out.push_event(ev.clone());
+        }
+    }
+    if local.skipped_edits.len() > base.skipped_edits.len() {
+        for entry in &local.skipped_edits[base.skipped_edits.len()..] {
+            out.skipped_edits.push(entry.clone());
+        }
+        while out.skipped_edits.len() > MAX_RECENT_EVENTS {
+            out.skipped_edits.remove(0);
+        }
+    }
+
+    out.sanitize();
+    out
+}
+
+#[derive(Default)]
+struct CoalescedFlushState {
+    pending_snapshot: Option<(LearnerState, LearnerState)>,
+    last_merged: Option<(LearnerState, Option<FileStamp>)>,
+    dirty_gen: u64,
+    in_flight_gen: Option<u64>,
+    last_written_gen: u64,
+    last_drained_gen: u64,
+    flushed_gen: u64,
+    shutdown: bool,
+    last_error: Option<String>,
+}
+
+impl CoalescedFlushState {
+    fn finish_flush_generation(
+        &mut self,
+        target_gen: u64,
+        result: std::thread::Result<io::Result<Option<(LearnerState, Option<FileStamp>)>>>,
+    ) {
+        match result {
+            Ok(Ok(Some(merged))) => {
+                self.last_merged = Some(merged);
+                if target_gen >= self.last_drained_gen {
+                    self.last_error = None;
+                }
+                self.last_written_gen = self.last_written_gen.max(target_gen);
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => {
+                self.last_error = Some(e.to_string());
+            }
+            Err(_) => {
+                self.last_error = Some("flush worker panicked".to_string());
+            }
+        }
+        self.in_flight_gen = None;
+        self.flushed_gen = self
+            .flushed_gen
+            .max(target_gen)
+            .max(self.last_written_gen)
+            .max(self.last_drained_gen);
+    }
+}
+
+/// Non-blocking coalescing background writer for `learner_state.json`.
+/// Guarantees deadlock-free lock ordering: `Mutex<CoalescedFlushState>` is NEVER held while
+/// acquiring `.smartkey.lock` or performing disk I/O.
+struct FlushWorker {
+    shared: Arc<(Mutex<CoalescedFlushState>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl FlushWorker {
+    fn spawn(state_path: PathBuf, lock_path: Option<PathBuf>) -> io::Result<Self> {
+        let shared = Arc::new((Mutex::new(CoalescedFlushState::default()), Condvar::new()));
+        let worker_shared = Arc::clone(&shared);
+        let handle = thread::Builder::new()
+            .name("smartkey-flush".to_string())
+            .spawn(move || loop {
+                let (base, local, target_gen) = {
+                    let (lock, cvar) = &*worker_shared;
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    while guard.pending_snapshot.is_none() && !guard.shutdown {
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                    }
+                    if let Some((base, local)) = guard.pending_snapshot.take() {
+                        let target_gen = guard.dirty_gen;
+                        guard.in_flight_gen = Some(target_gen);
+                        (base, local, target_gen)
+                    } else {
+                        break;
+                    }
+                };
+
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _flock = lock_path.as_deref().and_then(RuleStore::acquire_lock_file_at);
+                    let skip_stale = {
+                        let (lock, _) = &*worker_shared;
+                        let guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        target_gen <= guard.last_written_gen || target_gen <= guard.last_drained_gen
+                    };
+                    if skip_stale {
+                        return Ok(None);
+                    }
+                    Self::flush_one_unlocked(&state_path, &base, &local).map(Some)
+                }));
+
+                let (lock, cvar) = &*worker_shared;
+                let mut guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                guard.finish_flush_generation(target_gen, result);
+                cvar.notify_all();
+            })?;
+        Ok(Self {
+            shared,
+            handle: Some(handle),
+        })
+    }
+
+    fn flush_one_unlocked(
+        state_path: &Path,
+        base: &LearnerState,
+        local: &LearnerState,
+    ) -> io::Result<(LearnerState, Option<FileStamp>)> {
+        let disk = match fs::read(state_path) {
+            Ok(raw_bytes) if !raw_bytes.iter().all(|b| b.is_ascii_whitespace()) => {
+                match serde_json::from_slice::<LearnerState>(&raw_bytes) {
+                    Ok(mut parsed) => {
+                        parsed.migrate_legacy_unfixed_unknowns();
+                        parsed.sanitize();
+                        parsed
+                    }
+                    Err(_) => {
+                        let _ = quarantine_corrupt_file(state_path, &raw_bytes, true);
+                        LearnerState::default()
+                    }
+                }
+            }
+            _ => LearnerState::default(),
+        };
+        let merged = merge_learner_state_three_way(base, local, &disk);
+        let bytes = serde_json::to_vec(&merged).map_err(io::Error::other)?;
+        atomic_write_bytes(state_path, &bytes)?;
+        let stamp = FileStamp::of(state_path);
+        Ok((merged, stamp))
+    }
+
+    fn enqueue(&self, base: LearnerState, local: LearnerState) -> u64 {
+        let (lock, cvar) = &*self.shared;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.dirty_gen = guard.dirty_gen.saturating_add(1);
+        let gen = guard.dirty_gen;
+        let preserved_base = guard
+            .pending_snapshot
+            .take()
+            .map(|(old_base, _)| old_base)
+            .unwrap_or(base);
+        guard.pending_snapshot = Some((preserved_base, local));
+        cvar.notify_all();
+        gen
+    }
+
+    fn flush_now(&self) -> io::Result<Option<(LearnerState, Option<FileStamp>)>> {
+        let (lock, cvar) = &*self.shared;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let target_gen = guard.dirty_gen;
+        while guard.flushed_gen < target_gen && !guard.shutdown {
+            guard = match cvar.wait(guard) {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+        let merged = guard.last_merged.take();
+        if let Some(err) = guard.last_error.take() {
+            Err(io::Error::other(err))
+        } else {
+            Ok(merged)
+        }
+    }
+
+    /// Drains any pending snapshot synchronously while the caller already holds `.smartkey.lock`,
+    /// without blocking on `cvar.wait()` (preventing self-deadlock if the worker waits on `.smartkey.lock`).
+    fn drain_pending_unlocked(
+        &self,
+        state_path: &Path,
+    ) -> io::Result<Option<(LearnerState, Option<FileStamp>)>> {
+        let taken = {
+            let (lock, _) = &*self.shared;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard
+                .pending_snapshot
+                .take()
+                .map(|(base, local)| (base, local, guard.dirty_gen))
+        };
+        let Some((base, local, target_gen)) = taken else {
+            return Ok(None);
+        };
+        let res = Self::flush_one_unlocked(state_path, &base, &local);
+        let (lock, cvar) = &*self.shared;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.last_drained_gen = guard.last_drained_gen.max(target_gen);
+        match &res {
+            Ok(merged) => {
+                guard.last_merged = Some(merged.clone());
+                guard.last_error = None;
+                guard.last_written_gen = guard.last_written_gen.max(target_gen);
+            }
+            Err(e) => {
+                guard.last_error = Some(e.to_string());
+            }
+        }
+        if guard.in_flight_gen.is_none() {
+            guard.flushed_gen = guard.flushed_gen.max(target_gen);
+        }
+        cvar.notify_all();
+        res.map(Some)
+    }
+}
+
+impl Drop for FlushWorker {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.shutdown = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Comment-preserving `rules.toml` + `learner_state.json` store.
 /// Never reads `$HOME` implicitly; paths are always injected by the host or kept in-memory.
 pub struct RuleStore {
@@ -1138,6 +1884,7 @@ pub struct RuleStore {
     last_rules_stamp: Option<FileStamp>,
     last_state_stamp: Option<FileStamp>,
     last_lotus_conf_stamp: Option<FileStamp>,
+    #[cfg(feature = "lang-vi")]
     lotus_options: LotusOptions,
     parse_locked: bool,
     parse_error: Option<String>,
@@ -1146,9 +1893,23 @@ pub struct RuleStore {
     state: LearnerState,
     active_lang: LangId,
     event_log: EventLog,
-    /// Session-scoped instant shields `(lang, lower_word)` (e.g. `1x` Undo + Keep Verbatim before `2x` permanent graduation).
+    /// Session-scoped instant shields `(lang, lower_word)` for slot `0` (legacy direct `RuleStore` calls).
     session_shielded_words: BTreeSet<(String, String)>,
     session_blocked_pairs: BTreeSet<(String, String)>,
+    /// Derived `O(1)` set of `(lang, lower_word)` shielded by `staged_undo_keep` intersected with `scoped_blocklist`.
+    undo_shielded_words: BTreeSet<(String, String)>,
+    /// Currently active session slot ID for direct `RuleStore` mutations (`0` = global/legacy slot).
+    active_session_id: u64,
+    /// Per-window isolated `SessionRuntimeSlot`s keyed by non-zero `session_id` (capped at `MAX_TRACKED_SESSIONS`).
+    session_slots: BTreeMap<u64, SessionRuntimeSlot>,
+    /// Monotonic counter used for LRU eviction when `> MAX_TRACKED_SESSIONS` non-zero slots are active.
+    session_touch_counter: u64,
+    /// Controls synchronous vs off-thread coalescing flushes for `learner_state.json`.
+    flush_policy: FlushPolicy,
+    /// Last synced baseline `LearnerState` used for 3-way merge when `FlushPolicy::Deferred` is active.
+    base_state: LearnerState,
+    /// Background coalescing writer spawned lazily when `FlushPolicy::Deferred` is enabled on a file-backed store.
+    flush_worker: Option<FlushWorker>,
     /// In-memory personal-word hit increments (`key -> (delta_hits, last_hit_epoch_ms)`), flushed lazily on reset/Drop.
     pending_personal_hits: BTreeMap<String, (u32, u64)>,
     /// Startup pack notices collected before `set_log_dir` configures JSONL logging.
@@ -1164,6 +1925,8 @@ pub struct RuleStore {
 impl Drop for RuleStore {
     fn drop(&mut self) {
         let _ = self.flush_dirty_state();
+        let _ = self.flush_now();
+        self.flush_worker.take();
     }
 }
 
@@ -1189,6 +1952,7 @@ impl RuleStore {
             last_rules_stamp: None,
             last_state_stamp: None,
             last_lotus_conf_stamp: None,
+            #[cfg(feature = "lang-vi")]
             lotus_options: LotusOptions::default(),
             parse_locked: false,
             parse_error: None,
@@ -1199,6 +1963,13 @@ impl RuleStore {
             event_log: EventLog::new(),
             session_shielded_words: BTreeSet::new(),
             session_blocked_pairs: BTreeSet::new(),
+            undo_shielded_words: BTreeSet::new(),
+            active_session_id: 0,
+            session_slots: BTreeMap::new(),
+            session_touch_counter: 0,
+            flush_policy: FlushPolicy::Immediate,
+            base_state: LearnerState::default(),
+            flush_worker: None,
             pending_personal_hits: BTreeMap::new(),
             pending_pack_notices: Vec::new(),
             recent_words: RecentWordCache::default(),
@@ -1221,6 +1992,7 @@ impl RuleStore {
             last_rules_stamp: None,
             last_state_stamp: None,
             last_lotus_conf_stamp: None,
+            #[cfg(feature = "lang-vi")]
             lotus_options: LotusOptions::default(),
             parse_locked: false,
             parse_error: None,
@@ -1231,6 +2003,13 @@ impl RuleStore {
             event_log: EventLog::new(),
             session_shielded_words: BTreeSet::new(),
             session_blocked_pairs: BTreeSet::new(),
+            undo_shielded_words: BTreeSet::new(),
+            active_session_id: 0,
+            session_slots: BTreeMap::new(),
+            session_touch_counter: 0,
+            flush_policy: FlushPolicy::Immediate,
+            base_state: LearnerState::default(),
+            flush_worker: None,
             pending_personal_hits: BTreeMap::new(),
             pending_pack_notices: Vec::new(),
             recent_words: RecentWordCache::default(),
@@ -1294,9 +2073,11 @@ impl RuleStore {
         } else {
             LearnerState::default()
         };
+        let sanitized = state.sanitize();
         let migrated = state.migrate_legacy_unfixed_unknowns();
         let swept = state.prune_expired_staged(current_epoch_ms(), compiled.learning.staged_ttl_days);
         let last_state_stamp = FileStamp::of(&state_path);
+        let base_state = state.clone();
 
         // Discover sibling `$XDG_CONFIG_HOME/fcitx5/conf/lotus.conf` relative to `rules_path`
         // (`$XDG_CONFIG_HOME/smartkey/rules.toml`) without reading `$HOME` implicitly.
@@ -1304,6 +2085,7 @@ impl RuleStore {
             .parent()
             .and_then(|p| p.parent())
             .map(|cfg_root| cfg_root.join("fcitx5/conf/lotus.conf"));
+        #[cfg(feature = "lang-vi")]
         let (lotus_options, last_lotus_conf_stamp) = match lotus_conf_path.as_deref() {
             Some(lp) if lp.exists() => {
                 let opts = fs::read_to_string(lp)
@@ -1313,6 +2095,11 @@ impl RuleStore {
             }
             _ => (LotusOptions::default(), None),
         };
+        #[cfg(not(feature = "lang-vi"))]
+        let last_lotus_conf_stamp = lotus_conf_path
+            .as_deref()
+            .filter(|lp| lp.exists())
+            .and_then(FileStamp::of);
 
         let mut store = Self {
             rules_path: Some(rules_path),
@@ -1323,6 +2110,7 @@ impl RuleStore {
             last_rules_stamp,
             last_state_stamp,
             last_lotus_conf_stamp,
+            #[cfg(feature = "lang-vi")]
             lotus_options,
             parse_locked,
             parse_error,
@@ -1333,29 +2121,41 @@ impl RuleStore {
             event_log: EventLog::new(),
             session_shielded_words: BTreeSet::new(),
             session_blocked_pairs: BTreeSet::new(),
+            undo_shielded_words: BTreeSet::new(),
+            active_session_id: 0,
+            session_slots: BTreeMap::new(),
+            session_touch_counter: 0,
+            flush_policy: FlushPolicy::Immediate,
+            base_state,
+            flush_worker: None,
             pending_personal_hits: BTreeMap::new(),
             pending_pack_notices: Vec::new(),
             recent_words: RecentWordCache::default(),
             committed_word_seq: 0,
             pair_cooldowns: HashMap::new(),
         };
+        store.rebuild_undo_shielded_words();
         drop(_init_lock);
-        if swept || migrated {
+        if swept || migrated || sanitized {
             let _ = store.with_file_lock(|this| {
                 this.sync_external_state_before_write();
+                this.state.sanitize();
                 this.state.migrate_legacy_unfixed_unknowns();
                 this.state
                     .prune_expired_staged(current_epoch_ms(), this.compiled.learning.staged_ttl_days);
+                this.rebuild_undo_shielded_words();
                 this.flush_state()
             });
         }
         Ok(store)
     }
 
+    #[cfg(feature = "lang-vi")]
     pub fn lotus_options(&self) -> LotusOptions {
         self.lotus_options
     }
 
+    #[cfg(feature = "lang-vi")]
     pub fn set_lotus_options(&mut self, opts: LotusOptions) {
         self.lotus_options = opts;
     }
@@ -1403,6 +2203,7 @@ impl RuleStore {
             .parent()
             .and_then(|p| p.parent())
             .map(|cfg_root| cfg_root.join("fcitx5/conf/lotus.conf"));
+        #[cfg(feature = "lang-vi")]
         let (lotus_options, last_lotus_conf_stamp) = match lotus_conf_path.as_deref() {
             Some(lp) if lp.exists() => {
                 let opts = fs::read_to_string(lp)
@@ -1412,8 +2213,14 @@ impl RuleStore {
             }
             _ => (LotusOptions::default(), None),
         };
+        #[cfg(not(feature = "lang-vi"))]
+        let last_lotus_conf_stamp = lotus_conf_path
+            .as_deref()
+            .filter(|lp| lp.exists())
+            .and_then(FileStamp::of);
 
-        let store = Self {
+        let base_state = state.clone();
+        let mut store = Self {
             rules_path: if rules_exists {
                 Some(rules_path.clone())
             } else {
@@ -1430,6 +2237,7 @@ impl RuleStore {
             last_rules_stamp: FileStamp::of(&rules_path),
             last_state_stamp: FileStamp::of(&state_path),
             last_lotus_conf_stamp,
+            #[cfg(feature = "lang-vi")]
             lotus_options,
             parse_locked,
             parse_error,
@@ -1440,12 +2248,21 @@ impl RuleStore {
             event_log: EventLog::new(),
             session_shielded_words: BTreeSet::new(),
             session_blocked_pairs: BTreeSet::new(),
+            undo_shielded_words: BTreeSet::new(),
+            active_session_id: 0,
+            session_slots: BTreeMap::new(),
+            session_touch_counter: 0,
+            flush_policy: FlushPolicy::Immediate,
+            base_state,
+            flush_worker: None,
             pending_personal_hits: BTreeMap::new(),
             pending_pack_notices: Vec::new(),
             recent_words: RecentWordCache::default(),
             committed_word_seq: 0,
             pair_cooldowns: HashMap::new(),
         };
+        store.state.sanitize();
+        store.rebuild_undo_shielded_words();
         Ok((store, rules_exists))
     }
 
@@ -1458,6 +2275,10 @@ impl RuleStore {
     }
 
     pub fn set_log_dir(&mut self, dir: Option<PathBuf>) {
+        if self.lock_depth == 0 {
+            let _ = self.flush_now();
+        }
+        self.event_log.flush();
         self.event_log.set_dir(dir);
         if self.event_log.dir().is_some() && !self.pending_pack_notices.is_empty() {
             let drained = std::mem::take(&mut self.pending_pack_notices);
@@ -1530,35 +2351,219 @@ impl RuleStore {
     }
 
     pub fn bump_committed_word_seq(&mut self) {
-        self.committed_word_seq = self.committed_word_seq.saturating_add(1);
-        if !self.pair_cooldowns.is_empty() {
-            let cur = self.committed_word_seq;
-            self.pair_cooldowns
-                .retain(|_, &mut seq| cur.saturating_sub(seq) < 32);
+        let sid = self.active_session_id;
+        if sid == 0 {
+            self.committed_word_seq = self.committed_word_seq.saturating_add(1);
+            if !self.pair_cooldowns.is_empty() {
+                let cur = self.committed_word_seq;
+                self.pair_cooldowns
+                    .retain(|_, &mut seq| cur.saturating_sub(seq) < 32);
+            }
+        } else {
+            let slot = self.slot_mut(sid);
+            slot.committed_word_seq = slot.committed_word_seq.saturating_add(1);
+            if !slot.pair_cooldowns.is_empty() {
+                let cur = slot.committed_word_seq;
+                slot.pair_cooldowns
+                    .retain(|_, &mut seq| cur.saturating_sub(seq) < 32);
+            }
         }
     }
 
     pub fn record_pair_cooldown(&mut self, typed_lower: &str, rejected_lower: &str) {
-        self.pair_cooldowns.insert(
-            (typed_lower.to_string(), rejected_lower.to_string()),
-            self.committed_word_seq,
-        );
+        let sid = self.active_session_id;
+        if sid == 0 {
+            self.pair_cooldowns.insert(
+                (typed_lower.to_string(), rejected_lower.to_string()),
+                self.committed_word_seq,
+            );
+        } else {
+            let lang = self.active_lang.as_str().to_string();
+            let slot = self.slot_mut(sid);
+            let seq = slot.committed_word_seq;
+            slot.pair_cooldowns.insert(
+                (lang, typed_lower.to_string(), rejected_lower.to_string()),
+                seq,
+            );
+        }
     }
 
     pub fn pair_cooldown_penalty_for(&self, typed_lower: &str, candidate_lower: &str) -> f32 {
-        if self.pair_cooldowns.is_empty() {
+        self.pair_cooldown_penalty_for_session(
+            self.active_session_id,
+            self.active_lang.as_str(),
+            typed_lower,
+            candidate_lower,
+        )
+    }
+
+    pub fn pair_cooldown_penalty_for_session(
+        &self,
+        session_id: u64,
+        lang: &str,
+        typed_lower: &str,
+        candidate_lower: &str,
+    ) -> f32 {
+        if session_id == 0 {
+            if self.pair_cooldowns.is_empty() {
+                return 0.0;
+            }
+            if let Some(&seq) = self
+                .pair_cooldowns
+                .get(&(typed_lower.to_string(), candidate_lower.to_string()))
+            {
+                let words_since_undo = self.committed_word_seq.saturating_sub(seq);
+                if words_since_undo < 32 {
+                    return -0.25 * 0.90_f32.powi(words_since_undo as i32);
+                }
+            }
             return 0.0;
         }
-        if let Some(&seq) = self
-            .pair_cooldowns
-            .get(&(typed_lower.to_string(), candidate_lower.to_string()))
-        {
-            let words_since_undo = self.committed_word_seq.saturating_sub(seq);
+        let Some(slot) = self.session_slots.get(&session_id) else {
+            return 0.0;
+        };
+        if slot.pair_cooldowns.is_empty() {
+            return 0.0;
+        }
+        if let Some(&seq) = slot.pair_cooldowns.get(&(
+            lang.to_string(),
+            typed_lower.to_string(),
+            candidate_lower.to_string(),
+        )) {
+            let words_since_undo = slot.committed_word_seq.saturating_sub(seq);
             if words_since_undo < 32 {
                 return -0.25 * 0.90_f32.powi(words_since_undo as i32);
             }
         }
         0.0
+    }
+
+    /// Sets the active session slot ID used by direct `RuleStore` mutation methods (`0` = global slot).
+    pub fn set_active_session_id(&mut self, session_id: u64) {
+        self.active_session_id = session_id;
+    }
+
+    pub fn active_session_id(&self) -> u64 {
+        self.active_session_id
+    }
+
+    /// Releases a non-zero `SessionRuntimeSlot` when a host window closes.
+    pub fn release_session(&mut self, session_id: u64) {
+        if session_id == 0 {
+            return;
+        }
+        self.session_slots.remove(&session_id);
+        if self.active_session_id == session_id {
+            self.active_session_id = 0;
+        }
+    }
+
+    /// Returns the number of currently tracked non-zero `SessionRuntimeSlot`s.
+    pub fn active_session_slot_count(&self) -> usize {
+        self.session_slots.len()
+    }
+
+    /// Clones runtime shields/blocks/cooldowns from `from_session_id` into a fresh `to_session_id`.
+    pub fn clone_session_slot(&mut self, from_session_id: u64, to_session_id: u64) {
+        if to_session_id == 0 || from_session_id == to_session_id {
+            return;
+        }
+        let cloned = if from_session_id == 0 {
+            return;
+        } else if let Some(src) = self.session_slots.get(&from_session_id) {
+            src.clone()
+        } else {
+            return;
+        };
+        let dst = self.slot_mut(to_session_id);
+        let touch = dst.last_touch_seq;
+        *dst = cloned;
+        dst.last_touch_seq = touch;
+    }
+
+    fn slot_mut(&mut self, session_id: u64) -> &mut SessionRuntimeSlot {
+        self.session_touch_counter = self.session_touch_counter.saturating_add(1);
+        let touch = self.session_touch_counter;
+        if !self.session_slots.contains_key(&session_id)
+            && self.session_slots.len() >= MAX_TRACKED_SESSIONS
+        {
+            if let Some((&oldest_id, _)) = self
+                .session_slots
+                .iter()
+                .min_by_key(|(_, s)| s.last_touch_seq)
+            {
+                self.session_slots.remove(&oldest_id);
+            }
+        }
+        let slot = self.session_slots.entry(session_id).or_default();
+        slot.last_touch_seq = touch;
+        slot
+    }
+
+    /// Returns the active `FlushPolicy` for `learner_state.json`.
+    pub fn flush_policy(&self) -> FlushPolicy {
+        self.flush_policy
+    }
+
+    /// Configures `FlushPolicy` (`Immediate` flushes any pending deferred snapshot synchronously before switching).
+    pub fn set_flush_policy(&mut self, policy: FlushPolicy) {
+        if self.flush_policy == policy {
+            return;
+        }
+        if policy == FlushPolicy::Immediate {
+            let _ = self.flush_now();
+            self.flush_worker.take();
+        } else if self.flush_worker.is_none() {
+            if let Some(state_path) = self.state_path.clone() {
+                if let Ok(worker) = FlushWorker::spawn(state_path, self.lock_path.clone()) {
+                    self.flush_worker = Some(worker);
+                }
+            }
+        }
+        self.flush_policy = policy;
+    }
+
+    /// Blocks until all enqueued deferred `learner_state.json` writes up to the current generation complete,
+    /// or drains any un-taken snapshot synchronously without waiting on `cvar` when `.smartkey.lock` is held.
+    pub fn flush_now(&mut self) -> io::Result<()> {
+        let merged = if let Some(worker) = self.flush_worker.as_ref() {
+            if self.lock_depth > 0 {
+                if let Some(path) = self.state_path.as_deref() {
+                    worker.drain_pending_unlocked(path)?
+                } else {
+                    None
+                }
+            } else {
+                worker.flush_now()?
+            }
+        } else {
+            return Ok(());
+        };
+        if let Some((mut merged_state, merged_stamp)) = merged {
+            merged_state.sanitize();
+            let reconciled =
+                merge_learner_state_three_way(&self.base_state, &self.state, &merged_state);
+            self.base_state = merged_state;
+            self.state = reconciled;
+            self.last_state_stamp = merged_stamp;
+            self.rebuild_undo_shielded_words();
+        }
+        Ok(())
+    }
+
+    /// Rebuilds the derived `O(1)` `undo_shielded_words` set from `staged_undo_keep` ∩ `scoped_blocklist`.
+    fn rebuild_undo_shielded_words(&mut self) {
+        self.undo_shielded_words.clear();
+        for k in self.state.staged_undo_keep.keys() {
+            if let Some((lang, rest)) = k.split_once(':') {
+                if let Some((typed, rejected)) = rest.split_once("->") {
+                    if self.compiled.is_blocklisted_for(lang, typed, rejected) {
+                        self.undo_shielded_words
+                            .insert((lang.to_string(), typed.to_string()));
+                    }
+                }
+            }
+        }
     }
 
     pub fn record_motor_edit(&mut self, orig_lower: &str, fixed_lower: &str) {
@@ -1569,6 +2574,10 @@ impl RuleStore {
         else {
             return;
         };
+        if !self.state.motor_total_n.is_finite() || self.state.motor_total_n < 0.0 {
+            self.state.motor_total_n = 0.0;
+        }
+        self.state.motor_matrix.retain(|_, v| v.is_finite() && *v > 0.0);
         let key = format!("{orig_span}->{fixed_span}");
         self.state.motor_total_n = self.state.motor_total_n * GAMMA + 1.0;
         for val in self.state.motor_matrix.values_mut() {
@@ -1604,6 +2613,10 @@ impl RuleStore {
             return false;
         };
         if let Some(c_e) = self.state.motor_matrix.get_mut(key) {
+            if !c_e.is_finite() || *c_e <= 0.0 {
+                self.state.motor_matrix.remove(key);
+                return true;
+            }
             let updated = (*c_e * 0.80 - 0.50).max(0.0);
             if updated <= 0.0 {
                 self.state.motor_matrix.remove(key);
@@ -1618,7 +2631,10 @@ impl RuleStore {
     pub fn motor_edit_boost_for(&self, typed_lower: &str, cand_lower: &str) -> f32 {
         const LAMBDA: f32 = 0.18;
         const KAPPA: f32 = 10.0;
-        if self.state.motor_total_n < 1.0 || self.state.motor_matrix.is_empty() {
+        if !self.state.motor_total_n.is_finite()
+            || self.state.motor_total_n < 1.0
+            || self.state.motor_matrix.is_empty()
+        {
             return 0.0;
         }
         let Some((orig_span, fixed_span)) =
@@ -1634,7 +2650,13 @@ impl RuleStore {
         let Ok(key) = std::str::from_utf8(&buf[..total_len]) else {
             return 0.0;
         };
-        let c_e = self.state.motor_matrix.get(key).copied().unwrap_or(0.0);
+        let c_e = self
+            .state
+            .motor_matrix
+            .get(key)
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
         let ob = orig_span.as_bytes();
         let fb = fixed_span.as_bytes();
         let is_simple = (ob.len() <= 1 && fb.len() <= 1)
@@ -1642,7 +2664,12 @@ impl RuleStore {
         let pi_0 = if is_simple { 0.02_f32 } else { 0.005_f32 };
         let num = c_e + KAPPA * pi_0;
         let den = (self.state.motor_total_n + KAPPA) * pi_0;
-        (LAMBDA * (num / den).ln()).clamp(-0.30, 0.25)
+        let raw = LAMBDA * (num / den).ln();
+        if raw.is_finite() {
+            raw.clamp(-0.30, 0.25)
+        } else {
+            0.0
+        }
     }
 
     pub fn set_active_lang(&mut self, lang: LangId) {
@@ -1709,21 +2736,66 @@ impl RuleStore {
 
     /// Adds an immediate session-level word shield (e.g. on `1x` Undo + Keep Verbatim).
     pub fn add_session_word_shield(&mut self, lang: &str, lower_word: &str) {
-        self.session_shielded_words
-            .insert((lang.to_string(), lower_word.to_string()));
+        self.add_session_word_shield_for_session(self.active_session_id, lang, lower_word);
+    }
+
+    /// Adds a session-level word shield isolated to `session_id` (`0` = global legacy slot).
+    pub fn add_session_word_shield_for_session(
+        &mut self,
+        session_id: u64,
+        lang: &str,
+        lower_word: &str,
+    ) {
+        if session_id == 0 {
+            self.session_shielded_words
+                .insert((lang.to_string(), lower_word.to_string()));
+        } else {
+            self.slot_mut(session_id)
+                .session_shielded_words
+                .insert((lang.to_string(), lower_word.to_string()));
+        }
     }
 
     /// Adds an immediate session-level pair block.
     pub fn add_session_pair_block(&mut self, typed_lower: &str, rejected_lower: &str) {
-        self.session_blocked_pairs
-            .insert((typed_lower.to_string(), rejected_lower.to_string()));
+        let lang = self.active_lang.as_str().to_string();
+        self.add_session_pair_block_for_session(
+            self.active_session_id,
+            &lang,
+            typed_lower,
+            rejected_lower,
+        );
+    }
+
+    /// Adds a session-level pair block isolated to `(session_id, lang)`.
+    pub fn add_session_pair_block_for_session(
+        &mut self,
+        session_id: u64,
+        lang: &str,
+        typed_lower: &str,
+        rejected_lower: &str,
+    ) {
+        if session_id == 0 {
+            self.session_blocked_pairs
+                .insert((typed_lower.to_string(), rejected_lower.to_string()));
+        } else {
+            self.slot_mut(session_id).session_blocked_pairs.insert((
+                lang.to_string(),
+                typed_lower.to_string(),
+                rejected_lower.to_string(),
+            ));
+        }
     }
 
     /// Reloads `rules.toml` and `learner_state.json` (plus sibling `lotus.conf`) from disk if modified externally.
     pub fn reload_if_modified(&mut self) {
+        if self.lock_depth == 0 {
+            let _ = self.flush_now();
+        }
         self.reload_rules_if_modified();
         self.reload_state_if_modified();
         self.sync_external_lotus_conf();
+        self.rebuild_undo_shielded_words();
     }
 
     fn reload_rules_if_modified(&mut self) {
@@ -1772,7 +2844,15 @@ impl RuleStore {
                 match serde_json::from_slice::<LearnerState>(&raw_bytes) {
                     Ok(mut fresh_state) => {
                         fresh_state.migrate_legacy_unfixed_unknowns();
-                        self.state = fresh_state;
+                        fresh_state.sanitize();
+                        let merged = merge_learner_state_three_way(
+                            &self.base_state,
+                            &self.state,
+                            &fresh_state,
+                        );
+                        self.base_state = fresh_state;
+                        self.state = merged;
+                        self.rebuild_undo_shielded_words();
                         self.last_state_stamp = current_stamp;
                     }
                     Err(_) if self.lock_depth == 0 => {
@@ -1792,6 +2872,7 @@ impl RuleStore {
             Err(_) if current_stamp.is_none() => {
                 // External deletion of `learner_state.json`: reset in-memory state cleanly.
                 self.state = LearnerState::default();
+                self.base_state = LearnerState::default();
                 self.last_state_stamp = None;
             }
             Err(_) => {}
@@ -1799,18 +2880,21 @@ impl RuleStore {
     }
 
     fn sync_external_lotus_conf(&mut self) {
-        let Some(lp) = self.lotus_conf_path.as_ref() else {
-            return;
-        };
-        let cur = FileStamp::of(lp);
-        if cur != self.last_lotus_conf_stamp {
-            self.lotus_options = match cur {
-                Some(_) => fs::read_to_string(lp)
-                    .map(|s| LotusOptions::from_fcitx5_conf_str(&s))
-                    .unwrap_or_default(),
-                None => LotusOptions::default(),
+        #[cfg(feature = "lang-vi")]
+        {
+            let Some(lp) = self.lotus_conf_path.as_ref() else {
+                return;
             };
-            self.last_lotus_conf_stamp = cur;
+            let cur = FileStamp::of(lp);
+            if cur != self.last_lotus_conf_stamp {
+                self.lotus_options = match cur {
+                    Some(_) => fs::read_to_string(lp)
+                        .map(|s| LotusOptions::from_fcitx5_conf_str(&s))
+                        .unwrap_or_default(),
+                    None => LotusOptions::default(),
+                };
+                self.last_lotus_conf_stamp = cur;
+            }
         }
     }
 
@@ -1861,7 +2945,15 @@ impl RuleStore {
                     match serde_json::from_slice::<LearnerState>(&raw_bytes) {
                         Ok(mut fresh_state) => {
                             fresh_state.migrate_legacy_unfixed_unknowns();
-                            self.state = fresh_state;
+                            fresh_state.sanitize();
+                            let merged = merge_learner_state_three_way(
+                                &self.base_state,
+                                &self.state,
+                                &fresh_state,
+                            );
+                            self.base_state = fresh_state;
+                            self.state = merged;
+                            self.rebuild_undo_shielded_words();
                             self.last_state_stamp = current_stamp;
                         }
                         Err(_) => {
@@ -1992,6 +3084,9 @@ impl RuleStore {
             fn drop(&mut self) {
                 self.store.lock_depth = self.store.lock_depth.saturating_sub(1);
             }
+        }
+        if self.lock_depth == 0 && self.flush_policy == FlushPolicy::Deferred {
+            let _ = self.flush_now();
         }
         let file_guard = self.acquire_file_lock();
         self.lock_depth += 1;
@@ -2389,6 +3484,9 @@ impl RuleStore {
         if self.pending_personal_hits.is_empty() || !self.should_flush_passive_state() {
             return Ok(());
         }
+        if self.flush_policy == FlushPolicy::Deferred && self.flush_worker.is_some() {
+            return self.flush_state();
+        }
         self.with_file_lock(|this| {
             this.sync_external_state_before_write();
             this.flush_state()
@@ -2396,12 +3494,34 @@ impl RuleStore {
     }
 
     pub fn flush_state(&mut self) -> io::Result<()> {
+        self.merge_pending_personal_hits();
+        self.state.sanitize();
+        if self.flush_policy == FlushPolicy::Deferred && self.lock_depth == 0 {
+            if let Some(worker) = self.flush_worker.as_ref() {
+                let base = std::mem::replace(&mut self.base_state, self.state.clone());
+                worker.enqueue(base, self.state.clone());
+                return Ok(());
+            }
+        }
+        if self.flush_policy == FlushPolicy::Deferred && self.lock_depth > 0 {
+            let _ = self.flush_now();
+        }
         self.with_file_lock(|this| {
-            this.merge_pending_personal_hits();
             if let Some(path) = this.state_path.as_ref().cloned() {
-                let json = serde_json::to_string_pretty(&this.state).map_err(io::Error::other)?;
-                atomic_write_bytes(&path, json.as_bytes())?;
-                this.last_state_stamp = FileStamp::of(&path);
+                if FileStamp::of(&path) != this.last_state_stamp && path.exists() {
+                    let (mut merged, stamp) =
+                        FlushWorker::flush_one_unlocked(&path, &this.base_state, &this.state)?;
+                    merged.sanitize();
+                    this.state = merged.clone();
+                    this.base_state = merged;
+                    this.last_state_stamp = stamp;
+                    this.rebuild_undo_shielded_words();
+                } else {
+                    let json = serde_json::to_vec(&this.state).map_err(io::Error::other)?;
+                    atomic_write_bytes(&path, &json)?;
+                    this.last_state_stamp = FileStamp::of(&path);
+                    this.base_state = this.state.clone();
+                }
             }
             Ok(())
         })
@@ -2944,6 +4064,12 @@ impl RuleStore {
 
             let pair = (typed_lower.to_string(), rejected_lower.to_string());
             let inserted = this.compiled.blocklist.insert(pair);
+            this.compiled.scoped_blocklist.insert((
+                None,
+                typed_lower.to_string(),
+                rejected_lower.to_string(),
+            ));
+            this.rebuild_undo_shielded_words();
             if inserted {
                 if !this.doc.contains_key("blocklist") {
                     this.doc["blocklist"] = Item::Value(Value::Array(Array::new()));
@@ -3351,8 +4477,14 @@ impl RuleStore {
     /// Clears any `1x` undo-keep shield and untouched-unknown staging for `word_lower` when the user
     /// manually edits `word_lower` into a different word.
     pub fn clear_undo_shield(&mut self, lang: &LangId, word_lower: &str) {
-        self.session_shielded_words
-            .remove(&(lang.as_str().to_string(), word_lower.to_string()));
+        let sid = self.active_session_id;
+        if sid == 0 {
+            self.session_shielded_words
+                .remove(&(lang.as_str().to_string(), word_lower.to_string()));
+        } else if let Some(slot) = self.session_slots.get_mut(&sid) {
+            slot.session_shielded_words
+                .remove(&(lang.as_str().to_string(), word_lower.to_string()));
+        }
         let prefix = format!("{}:{word_lower}->", lang.as_str());
         self.state
             .staged_undo_keep
@@ -3361,6 +4493,7 @@ impl RuleStore {
         self.state
             .staged_timestamps_ms
             .retain(|k, _| !k.starts_with(&ts_prefix));
+        self.rebuild_undo_shielded_words();
         self.clear_untouched_unknown(lang, word_lower);
     }
 
@@ -3958,6 +5091,60 @@ impl RuleStore {
         removed
     }
 
+    /// Removes a misfiring machine-learned `[corrections]` or `[context_corrections]` rule
+    /// matching `rejected_lower` from both `CompiledRules` and `rules.toml`, persisting immediately.
+    pub fn remove_misfiring_machine_rule(
+        &mut self,
+        lang: &LangId,
+        prev_word: Option<&str>,
+        typed_lower: &str,
+        rejected_lower: &str,
+    ) -> bool {
+        let mut removed = false;
+        let fix_key = Self::stat_key_fix(lang.as_str(), typed_lower);
+        let fix_is_machine = self
+            .state
+            .rule_stats
+            .get(&fix_key)
+            .is_some_and(|s| s.origin.is_machine_learned());
+        let fix_matches = self
+            .view_for(lang.as_str())
+            .lookup_correction(typed_lower)
+            .is_some_and(|t| t.to_lowercase() == rejected_lower);
+        if fix_is_machine && fix_matches && self.remove_correction_entry(lang.as_str(), typed_lower)
+        {
+            self.state.rule_stats.remove(&fix_key);
+            removed = true;
+        }
+        if let Some(prev_l) = prev_word
+            .map(|p| p.trim().to_lowercase())
+            .filter(|p| !p.is_empty())
+        {
+            let ctx_key = Self::stat_key_ctx(&prev_l, typed_lower);
+            let ctx_is_machine = self
+                .state
+                .rule_stats
+                .get(&ctx_key)
+                .is_some_and(|s| s.origin.is_machine_learned());
+            let ctx_matches = self
+                .view_for(lang.as_str())
+                .lookup_context_rule(&prev_l, typed_lower)
+                .is_some_and(|t| t.to_lowercase() == rejected_lower);
+            if ctx_is_machine
+                && ctx_matches
+                && self.remove_context_correction_entry(&prev_l, typed_lower)
+            {
+                self.state.rule_stats.remove(&ctx_key);
+                removed = true;
+            }
+        }
+        if removed {
+            let _ = self.flush_rules();
+            let _ = self.flush_state();
+        }
+        removed
+    }
+
     /// Removes `"prev typed"` from `[context_corrections]`.
     pub fn remove_context_correction(&mut self, prev: &str, typed: &str) -> io::Result<bool> {
         let prev_lower = prev.trim().to_lowercase();
@@ -4142,7 +5329,14 @@ impl RuleStore {
     fn remove_blocklist_pair_entry(&mut self, typed_l: &str, rejected_l: &str) -> bool {
         let pair = (typed_l.to_string(), rejected_l.to_string());
         self.session_blocked_pairs.remove(&pair);
+        for slot in self.session_slots.values_mut() {
+            slot.session_blocked_pairs
+                .retain(|(_, t, r)| !(t == typed_l && r == rejected_l));
+        }
         let removed = self.compiled.blocklist.remove(&pair);
+        self.compiled
+            .scoped_blocklist
+            .retain(|(_, t, r)| !(t == typed_l && r == rejected_l));
         if let Some(arr) = self.doc.get_mut("blocklist").and_then(Item::as_array_mut) {
             arr.retain(|v| {
                 !v.as_inline_table().is_some_and(|tbl| {
@@ -4196,7 +5390,11 @@ impl RuleStore {
             .any(|k| k.contains(&word_mid))
         {
             self.session_shielded_words.retain(|(_, w)| w != typed_l);
+            for slot in self.session_slots.values_mut() {
+                slot.session_shielded_words.retain(|(_, w)| w != typed_l);
+            }
         }
+        self.rebuild_undo_shielded_words();
         removed || state_removed
     }
 
@@ -4717,88 +5915,20 @@ impl RuleStore {
 
     /// Normalizes a short or section-prefixed setting key to its canonical dotted name.
     pub fn normalize_setting_key(key: &str) -> Option<&'static str> {
-        match key.trim().to_ascii_lowercase().as_str() {
-            "enabled" | "settings.enabled" => Some("settings.enabled"),
-            "dialect" | "settings.dialect" => Some("settings.dialect"),
-            "aggressiveness" | "settings.aggressiveness" => Some("settings.aggressiveness"),
-            "undo_window_ms" | "settings.undo_window_ms" => Some("settings.undo_window_ms"),
-            "undo_mode" | "settings.undo_mode" => Some("settings.undo_mode"),
-            "auto_capitalize_i" | "settings.auto_capitalize_i" => {
-                Some("settings.auto_capitalize_i")
+        let lower = key.trim().to_ascii_lowercase();
+        for desc in SETTINGS_SCHEMA {
+            if desc.canonical == lower || desc.aliases.iter().any(|&a| a == lower) {
+                return Some(desc.canonical);
             }
-            "auto_capitalize_sentence" | "settings.auto_capitalize_sentence" => {
-                Some("settings.auto_capitalize_sentence")
-            }
-            "fix_shift_slips"
-            | "fix_double_cap"
-            | "settings.fix_shift_slips"
-            | "settings.fix_double_cap" => Some("settings.fix_shift_slips"),
-            "fix_proper_nouns" | "settings.fix_proper_nouns" => Some("settings.fix_proper_nouns"),
-            "enable_contractions" | "settings.enable_contractions" => {
-                Some("settings.enable_contractions")
-            }
-            "enable_missed_space_split" | "settings.enable_missed_space_split" => {
-                Some("settings.enable_missed_space_split")
-            }
-            "expand_shorthand" | "settings.expand_shorthand" => Some("settings.expand_shorthand"),
-            "vi_lotus" | "vi-lotus" | "plugins.vi_lotus" | "plugins.vi-lotus" => {
-                Some("plugins.vi_lotus")
-            }
-            "event_log" | "diagnostics.event_log" => Some("diagnostics.event_log"),
-            "trace_log" | "diagnostics.trace_log" => Some("diagnostics.trace_log"),
-            "log_level" | "diagnostics.log_level" => Some("diagnostics.log_level"),
-            "keep_days" | "diagnostics.keep_days" => Some("diagnostics.keep_days"),
-            "near_miss_band" | "diagnostics.near_miss_band" => Some("diagnostics.near_miss_band"),
-            "annotate_rules" | "diagnostics.annotate_rules" => Some("diagnostics.annotate_rules"),
-            "unknown_app_policy" | "app_profiles.unknown_app_policy" => {
-                Some("app_profiles.unknown_app_policy")
-            }
-            "learning_mode" | "learning.mode" => Some("learning.mode"),
-            "unknown_words_scope" | "learning.unknown_words_scope" => {
-                Some("learning.unknown_words_scope")
-            }
-            "fix_threshold" | "learning.fix_threshold" => Some("learning.fix_threshold"),
-            "unknown_threshold" | "learning.unknown_threshold" => {
-                Some("learning.unknown_threshold")
-            }
-            "block_threshold" | "learning.block_threshold" => Some("learning.block_threshold"),
-            "staged_ttl_days" | "learning.staged_ttl_days" => Some("learning.staged_ttl_days"),
-            _ => None,
         }
+        None
     }
 
     /// Returns all canonical setting keys and their current effective string representations.
     pub fn list_settings(&self) -> Vec<(&'static str, String)> {
-        const KEYS: &[&str] = &[
-            "settings.enabled",
-            "settings.dialect",
-            "settings.aggressiveness",
-            "settings.undo_window_ms",
-            "settings.undo_mode",
-            "settings.auto_capitalize_i",
-            "settings.auto_capitalize_sentence",
-            "settings.fix_shift_slips",
-            "settings.fix_proper_nouns",
-            "settings.enable_contractions",
-            "settings.enable_missed_space_split",
-            "settings.expand_shorthand",
-            "plugins.vi_lotus",
-            "diagnostics.event_log",
-            "diagnostics.trace_log",
-            "diagnostics.log_level",
-            "diagnostics.keep_days",
-            "diagnostics.near_miss_band",
-            "diagnostics.annotate_rules",
-            "app_profiles.unknown_app_policy",
-            "learning.mode",
-            "learning.unknown_words_scope",
-            "learning.fix_threshold",
-            "learning.unknown_threshold",
-            "learning.block_threshold",
-            "learning.staged_ttl_days",
-        ];
-        KEYS.iter()
-            .filter_map(|&k| self.get_setting(k).map(|v| (k, v)))
+        SETTINGS_SCHEMA
+            .iter()
+            .filter_map(|desc| self.get_setting(desc.canonical).map(|v| (desc.canonical, v)))
             .collect()
     }
 
@@ -5483,7 +6613,15 @@ impl RuleStore {
                         tbl.get("typed").and_then(Value::as_str),
                         tbl.get("rejected").and_then(Value::as_str),
                     ) {
-                        out.blocklist.insert((t.to_lowercase(), r.to_lowercase()));
+                        let tl = t.to_lowercase();
+                        let rl = r.to_lowercase();
+                        let lang = tbl
+                            .get("lang")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty());
+                        out.blocklist.insert((tl.clone(), rl.clone()));
+                        out.scoped_blocklist.insert((lang, tl, rl));
                     }
                 }
             }
@@ -5493,7 +6631,15 @@ impl RuleStore {
                     tbl.get("typed").and_then(Item::as_str),
                     tbl.get("rejected").and_then(Item::as_str),
                 ) {
-                    out.blocklist.insert((t.to_lowercase(), r.to_lowercase()));
+                    let tl = t.to_lowercase();
+                    let rl = r.to_lowercase();
+                    let lang = tbl
+                        .get("lang")
+                        .and_then(Item::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty());
+                    out.blocklist.insert((tl.clone(), rl.clone()));
+                    out.scoped_blocklist.insert((lang, tl, rl));
                 }
             }
         }
@@ -5567,15 +6713,28 @@ impl RuleStore {
     }
 }
 
-/// Read-only `UserRuleView` scoped to an explicit `lang` without mutating `RuleStore.active_lang`.
+/// Read-only `UserRuleView` scoped to an explicit `lang` and `session_id` without mutating `RuleStore.active_lang`.
 pub struct LangRuleView<'a> {
     store: &'a RuleStore,
     lang: &'a str,
+    session_id: u64,
 }
 
 impl RuleStore {
     pub fn view_for<'a>(&'a self, lang: &'a str) -> LangRuleView<'a> {
-        LangRuleView { store: self, lang }
+        LangRuleView {
+            store: self,
+            lang,
+            session_id: self.active_session_id,
+        }
+    }
+
+    pub fn view_for_session<'a>(&'a self, lang: &'a str, session_id: u64) -> LangRuleView<'a> {
+        LangRuleView {
+            store: self,
+            lang,
+            session_id,
+        }
     }
 }
 
@@ -5682,28 +6841,40 @@ impl UserRuleView for LangRuleView<'_> {
     }
 
     fn is_undo_shielded(&self, lower_word: &str) -> bool {
-        if self
-            .store
-            .session_shielded_words
-            .contains(&(self.lang.to_string(), lower_word.to_string()))
-        {
-            return true;
+        let key = (self.lang.to_string(), lower_word.to_string());
+        if self.session_id == 0 {
+            if self.store.session_shielded_words.contains(&key) {
+                return true;
+            }
+        } else if let Some(slot) = self.store.session_slots.get(&self.session_id) {
+            if slot.session_shielded_words.contains(&key) {
+                return true;
+            }
         }
-        let prefix = format!("{}:{lower_word}->", self.lang);
-        self.store.state.staged_undo_keep.keys().any(|k| {
-            k.strip_prefix(&prefix).is_some_and(|rejected| {
-                self.store
-                    .compiled
-                    .blocklist
-                    .contains(&(lower_word.to_string(), rejected.to_string()))
-            })
-        })
+        self.store.undo_shielded_words.contains(&key)
     }
 
     fn is_pair_blocked(&self, typed_lower: &str, candidate_lower: &str) -> bool {
-        let key = (typed_lower.to_string(), candidate_lower.to_string());
-        self.store.session_blocked_pairs.contains(&key)
-            || self.store.compiled.blocklist.contains(&key)
+        if self.session_id == 0 {
+            if self
+                .store
+                .session_blocked_pairs
+                .contains(&(typed_lower.to_string(), candidate_lower.to_string()))
+            {
+                return true;
+            }
+        } else if let Some(slot) = self.store.session_slots.get(&self.session_id) {
+            if slot.session_blocked_pairs.contains(&(
+                self.lang.to_string(),
+                typed_lower.to_string(),
+                candidate_lower.to_string(),
+            )) {
+                return true;
+            }
+        }
+        self.store
+            .compiled
+            .is_blocklisted_for(self.lang, typed_lower, candidate_lower)
     }
 
     fn is_pinned(&self, lower_word: &str) -> bool {
@@ -5786,8 +6957,12 @@ impl UserRuleView for LangRuleView<'_> {
     }
 
     fn pair_cooldown_penalty(&self, typed_lower: &str, candidate_lower: &str) -> f32 {
-        self.store
-            .pair_cooldown_penalty_for(typed_lower, candidate_lower)
+        self.store.pair_cooldown_penalty_for_session(
+            self.session_id,
+            self.lang,
+            typed_lower,
+            candidate_lower,
+        )
     }
 
     fn trouble_word_count(&self, candidate_lower: &str) -> u32 {
@@ -7141,6 +8316,128 @@ fomr = \"from\"
                 Preset::DeveloperStrict.initial_toml()
             );
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn d1_deferred_coalesced_flush_drain_never_deadlocks_or_reverts() {
+        let base = temp_store_dir("d1_coalesced_flush_drain");
+        let rules_path = base.join("rules.toml");
+        let state_path = base.join("learner_state.json");
+        let lock_path = base.join(".smartkey.lock");
+        let _ = fs::create_dir_all(&base);
+
+        // 1) Directly verify coalesced dirty_gen jump (g -> g+2) drained while .smartkey.lock is held
+        //    advances flushed_gen/last_written_gen and never hangs flush_now().
+        {
+            let worker = FlushWorker::spawn(state_path.clone(), Some(lock_path.clone())).unwrap();
+            let flock = RuleStore::acquire_lock_file_at(&lock_path).unwrap();
+            let base_state = LearnerState::default();
+            let mut s1 = LearnerState::default();
+            s1.trouble_words.insert("alpha".to_string(), 1);
+            let mut s2 = s1.clone();
+            s2.trouble_words.insert("beta".to_string(), 2);
+            let _ = worker.enqueue(base_state.clone(), s1);
+            let _ = worker.enqueue(base_state, s2);
+            let drained = worker.drain_pending_unlocked(&state_path).unwrap();
+            assert!(drained.is_some());
+            drop(flock);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let res = worker.flush_now().is_ok();
+                drop(worker);
+                let _ = tx.send(res);
+            });
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("flush_now/drop must not deadlock after coalesced drain")
+            );
+            let on_disk: LearnerState =
+                serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+            assert_eq!(on_disk.trouble_words.get("beta"), Some(&2));
+        }
+
+        // 2) Verify RuleStore under FlushPolicy::Deferred with multiple mutations + with_file_lock
+        //    + flush_now() + drop() completes promptly and preserves latest state on disk.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rules_p = rules_path.clone();
+        let state_p = state_path.clone();
+        std::thread::spawn(move || {
+            let mut store =
+                RuleStore::load_or_init(rules_p, state_p.clone(), Preset::Balanced).unwrap();
+            store.set_flush_policy(FlushPolicy::Deferred);
+            store.state_mut().trouble_words.insert("gamma".to_string(), 1);
+            let _ = store.flush_state();
+            store.state_mut().trouble_words.insert("delta".to_string(), 3);
+            let _ = store.flush_state();
+            let _ = store.with_file_lock(|s| {
+                s.state_mut().trouble_words.insert("epsilon".to_string(), 5);
+                s.flush_state()
+            });
+            let _ = store.flush_now();
+            drop(store);
+            let on_disk: LearnerState =
+                serde_json::from_slice(&fs::read(&state_p).unwrap()).unwrap();
+            let _ = tx.send((
+                on_disk.trouble_words.get("gamma").copied(),
+                on_disk.trouble_words.get("delta").copied(),
+                on_disk.trouble_words.get("epsilon").copied(),
+            ));
+        });
+        let (g, d, e) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("RuleStore deferred flush/drop must not hang");
+        assert_eq!((g, d, e), (Some(1), Some(3), Some(5)));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn d1_err_drain_failure_with_in_flight_gen_never_hangs_or_clears_error() {
+        let base = temp_store_dir("d1_err_drain_inflight");
+        let _ = fs::create_dir_all(&base);
+        let state_path = base.join("learner_state.json");
+        let blocker_file = base.join("not_a_dir");
+        fs::write(&blocker_file, b"x").unwrap();
+        let bad_state_path = blocker_file.join("learner_state.json");
+
+        let worker = FlushWorker::spawn(state_path, None).unwrap();
+        // Simulate an active worker generation g=1 and a newer queued generation g=2.
+        {
+            let (lock, _) = &*worker.shared;
+            let mut guard = lock.lock().unwrap();
+            guard.dirty_gen = 2;
+            guard.in_flight_gen = Some(1);
+            guard.pending_snapshot = Some((LearnerState::default(), LearnerState::default()));
+        }
+
+        // Draining g=2 fails because `not_a_dir` is a regular file.
+        let drain_err = worker.drain_pending_unlocked(&bad_state_path);
+        assert!(drain_err.is_err());
+
+        {
+            let (lock, _) = &*worker.shared;
+            let mut guard = lock.lock().unwrap();
+            assert_eq!(guard.last_drained_gen, 2);
+            assert!(guard.last_error.is_some());
+            // When older in-flight g=1 completes Ok(Ok(Some(_))), flushed_gen must reach 2
+            // and the error from g=2 must NOT be cleared.
+            guard.finish_flush_generation(1, Ok(Ok(Some((LearnerState::default(), None)))));
+            assert_eq!(guard.flushed_gen, 2);
+            assert!(guard.last_error.is_some());
+        }
+
+        // flush_now() must return promptly with Err(...) instead of hanging on flushed_gen < 2.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = worker.flush_now();
+            drop(worker);
+            let _ = tx.send(res.is_err());
+        });
+        assert!(rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("flush_now/drop must not hang after drain error with in_flight_gen"));
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -5,11 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use proptest::prelude::*;
 use serde::Deserialize;
 use smartkey_core::{
-    apply_key_to_buffer, build_pack_from_dir, sha256_hex, AppProfile, Candidate, DiagnosticEvent,
-    EvalContext, EvalOutcome, EventLog, KeyInput, LangId, LanguageScorer, LatinScorer,
-    LearnEvent, MatchKind, PackBuildOptions, PackLexicon, Preset, RuleStore, ScorerConfig,
-    SessionAction, SkipReason, SmartKeyEngine, SmartKeySession, SpaceHabitKind, UndoResolution,
-    UserRuleView,
+    apply_key_to_buffer, AppProfile, Candidate, DiagnosticEvent, EvalContext, EvalOutcome,
+    EventLog, KeyInput, LangId, LanguageScorer, LatinScorer, LearnEvent, MatchKind, PackLexicon,
+    Preset, RuleStore, ScorerConfig, SessionAction, SkipReason, SmartKeyEngine, SmartKeySession,
+    SpaceHabitKind, UndoResolution, UserRuleView,
 };
 
 static REG_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -2030,10 +2029,15 @@ fn uppercase_to_lowercase_manual_edit_logs_shields_and_downgrades_personal_case(
             "1x uppercase->lowercase manual fix must be logged"
         );
 
-        let mut same_s = SmartKeySession::new();
         let mut same_b = String::new();
-        feed_keys(&mut same_s, &mut engine, &mut same_b, "hi domixi ");
+        feed_keys(&mut fix1_s, &mut engine, &mut same_b, "hi domixi ");
         assert_eq!(same_b, "hi domixi ");
+
+        // A separate session window stays isolated until the 2x permanent block/downgrade.
+        let mut other_s = SmartKeySession::new();
+        let mut other_b = String::new();
+        feed_keys(&mut other_s, &mut engine, &mut other_b, "hi domixi ");
+        assert_eq!(other_b, "hi Domixi ");
     }
 
     // 2x manual fix in a new session permanently blocks ("domixi", "domixi") and downgrades canonical case.
@@ -2844,77 +2848,6 @@ fn vi_syllable_validation_untouched_guards_trailing_quote_and_ai_shift_slip() {
             } if replacement == "Is"
         ));
     }
-}
-
-#[test]
-fn offensive_words_never_graduate_or_autocorrect_via_fuzzy_or_space_split() {
-    use smartkey_core::learner::{record_manual_edit, record_manual_space_split, record_untouched_unknown};
-
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "smartkey_offensive_guard_{}_{}",
-        std::process::id(),
-        REG_NONCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = fs::remove_dir_all(&tmp_dir);
-    fs::create_dir_all(&tmp_dir).unwrap();
-    let en_us = " word=the,f=240\n word=badword,f=230,possibly_offensive=true\n";
-    fs::write(tmp_dir.join("us.combined"), en_us).unwrap();
-    fs::write(tmp_dir.join("bigrams.txt"), "the badword 99999999\n").unwrap();
-    let pack_toml = format!(
-        "[pack]\ncode = \"en\"\nversion = \"0.3.0\"\nformat_version = 3\ntier = \"data\"\nlicense = \"GPL-3.0-or-later\"\n\n\
-         [variants.en_US]\nfreq_slot = 0\ndefault = true\n\n\
-         [sources.en_us]\nformat = \"aosp_combined\"\npath = \"us.combined\"\nsha256 = \"{}\"\nlicense = \"Apache-2.0\"\nvariants = [\"en_US\"]\n\n\
-         [sources.bigrams]\nformat = \"bigram_counts\"\npath = \"bigrams.txt\"\nsha256 = \"{}\"\nlicense = \"MIT\"\n\n\
-         [rules]\nfunction_words = [\"the\"]\n",
-        sha256_hex(en_us.as_bytes()),
-        sha256_hex("the badword 99999999\n".as_bytes()),
-    );
-    fs::write(tmp_dir.join("pack.toml"), pack_toml).unwrap();
-    let built = build_pack_from_dir(&tmp_dir, &PackBuildOptions::default()).unwrap();
-    let _ = fs::remove_dir_all(&tmp_dir);
-
-    let lex = PackLexicon::from_owned_bytes(built.bytes).unwrap();
-    let scorer = LatinScorer::new(lex);
-    let mut store = RuleStore::in_memory(Preset::Balanced);
-
-    // 1. Fuzzy lexicon and high-bigram missed-space splits never suggest `badword`.
-    let cfg = ScorerConfig::default();
-    let empty_view = store.view_for("en");
-    assert!(matches!(
-        scorer.evaluate("badwrod", &EvalContext::default(), &cfg, &empty_view),
-        EvalOutcome::Unchanged { .. }
-    ));
-    assert!(matches!(
-        scorer.evaluate("thebadword", &EvalContext::default(), &cfg, &empty_view),
-        EvalOutcome::Unchanged { .. }
-    ));
-
-    // 2. Learner blocks graduating `badword` via manual edit, untouched_3x, and space split.
-    let en = LangId::en();
-    let ev_edit = record_manual_edit(&mut store, Some(scorer.lexicon()), &en, None, "badwrod", "badword");
-    assert_eq!(ev_edit, LearnEvent::Ignored(SkipReason::TargetNotValidWord));
-    for _ in 0..3 {
-        assert_eq!(
-            record_untouched_unknown(&mut store, Some(scorer.lexicon()), &en, "badword"),
-            LearnEvent::None
-        );
-    }
-    for _ in 0..2 {
-        let evs = record_manual_space_split(
-            &mut store,
-            Some(scorer.lexicon()),
-            &en,
-            "thebadword",
-            "the",
-            "badword",
-            None,
-            true,
-        );
-        assert!(evs.is_empty());
-    }
-    assert!(!store.compiled().corrections.contains_key("badwrod"));
-    assert!(!store.compiled().corrections.contains_key("thebadword"));
-    assert!(!store.compiled().personal_dict.contains("badword"));
 }
 
 #[test]
@@ -3853,4 +3786,357 @@ fn one_word_backspace_confirmation_window_survives_enter_backtick_and_mobile_unt
         );
         assert!(engine.store().is_personal_word("moblword"));
     }
+}
+
+#[test]
+fn test_rf3_multi_window_session_runtime_slot_isolation_clone_and_release() {
+    use smartkey_core::{
+        AppProfile, FlushPolicy, LexiconRegistry, RuleStore, SmartKeyEngine, SmartKeySession,
+        MAX_TRACKED_SESSIONS, SETTINGS_SCHEMA,
+    };
+
+    let store = RuleStore::in_memory(smartkey_core::Preset::Balanced);
+    assert_eq!(store.flush_policy(), FlushPolicy::Immediate);
+    assert!(
+        store.list_settings().len() == SETTINGS_SCHEMA.len(),
+        "list_settings must stay driven by SETTINGS_SCHEMA"
+    );
+    assert_eq!(
+        RuleStore::normalize_setting_key("fix_double_cap"),
+        Some("settings.fix_shift_slips")
+    );
+
+    let mut engine = SmartKeyEngine::from_registry(LexiconRegistry::new(), store);
+    let mut win_a = SmartKeySession::new();
+    let mut win_b = SmartKeySession::new();
+    win_a.set_profile(AppProfile::Chat);
+    win_b.set_profile(AppProfile::Prose);
+    assert_ne!(win_a.session_id(), 0);
+    assert_ne!(win_b.session_id(), 0);
+    assert_ne!(win_a.session_id(), win_b.session_id());
+
+    engine
+        .store_mut()
+        .add_session_word_shield_for_session(win_a.session_id(), "en", "customtok");
+    engine.store_mut().add_session_pair_block_for_session(
+        win_a.session_id(),
+        "en",
+        "teh",
+        "the",
+    );
+    assert!(engine
+        .store()
+        .view_for_session("en", win_a.session_id())
+        .is_undo_shielded("customtok"));
+    assert!(engine
+        .store()
+        .view_for_session("en", win_a.session_id())
+        .is_pair_blocked("teh", "the"));
+    assert!(!engine
+        .store()
+        .view_for_session("en", win_b.session_id())
+        .is_undo_shielded("customtok"));
+    assert!(!engine
+        .store()
+        .view_for_session("en", win_b.session_id())
+        .is_pair_blocked("teh", "the"));
+    assert!(!engine.store().view_for("en").is_undo_shielded("customtok"));
+    assert!(!engine.store().view_for("en").is_pair_blocked("teh", "the"));
+
+    let win_a_clone = engine.clone_session(&win_a);
+    assert_ne!(win_a_clone.session_id(), win_a.session_id());
+    assert!(engine
+        .store()
+        .view_for_session("en", win_a_clone.session_id())
+        .is_undo_shielded("customtok"));
+    engine.store_mut().add_session_pair_block_for_session(
+        win_a.session_id(),
+        "en",
+        "adn",
+        "and",
+    );
+    assert!(!engine
+        .store()
+        .view_for_session("en", win_a_clone.session_id())
+        .is_pair_blocked("adn", "and"));
+
+    engine.release_session(win_a.session_id());
+    assert!(!engine
+        .store()
+        .view_for_session("en", win_a.session_id())
+        .is_undo_shielded("customtok"));
+
+    let mut sessions = Vec::new();
+    for i in 0..(MAX_TRACKED_SESSIONS + 5) {
+        let s = SmartKeySession::new();
+        engine
+            .store_mut()
+            .add_session_word_shield_for_session(s.session_id(), "en", &format!("lru_{i}"));
+        sessions.push(s);
+    }
+    assert!(engine.store().active_session_slot_count() <= MAX_TRACKED_SESSIONS);
+    assert!(!engine
+        .store()
+        .view_for_session("en", sessions[0].session_id())
+        .is_undo_shielded("lru_0"));
+    let last_idx = sessions.len() - 1;
+    assert!(engine
+        .store()
+        .view_for_session("en", sessions[last_idx].session_id())
+        .is_undo_shielded(&format!("lru_{last_idx}")));
+
+    let mut bundled = SmartKeyEngine::in_memory_default().unwrap();
+    let mut e2e_chat = SmartKeySession::new();
+    let mut e2e_prose = SmartKeySession::new();
+    e2e_chat.set_profile(AppProfile::Chat);
+    e2e_prose.set_profile(AppProfile::Prose);
+
+    let mut chat_buf = String::new();
+    feed_keys(&mut e2e_chat, &mut bundled, &mut chat_buf, "teh <BS><BS><BS>teh ");
+    assert!(
+        !bundled
+            .store()
+            .compiled()
+            .blocklist
+            .contains(&("teh".to_string(), "the".to_string())),
+        "1x Chat undo must not permanently blocklist (teh, the)"
+    );
+    let mut cool_buf = String::new();
+    feed_keys(&mut e2e_chat, &mut bundled, &mut cool_buf, "receny ");
+    assert_eq!(cool_buf, "recent ");
+    feed_keys(&mut e2e_chat, &mut bundled, &mut cool_buf, "<BS><BS><BS>cy ");
+    assert_eq!(cool_buf, "recency ");
+    assert!(
+        bundled
+            .store()
+            .pair_cooldown_penalty_for_session(e2e_chat.session_id(), "en", "receny", "recent")
+            < 0.0,
+        "Chat session must have active cooldown for (receny, recent)"
+    );
+
+    chat_buf.clear();
+    feed_keys(&mut e2e_chat, &mut bundled, &mut chat_buf, "teh ");
+    assert_eq!(chat_buf, "teh ", "Chat window must remain shielded on teh");
+
+    let mut prose_buf = String::new();
+    feed_keys(&mut e2e_prose, &mut bundled, &mut prose_buf, "teh ");
+    assert_eq!(prose_buf, "the ", "Prose window must still autocorrect teh -> the");
+    prose_buf.clear();
+    feed_keys(&mut e2e_prose, &mut bundled, &mut prose_buf, "receny ");
+    assert_eq!(
+        prose_buf, "recent ",
+        "Prose window must still autocorrect receny -> recent"
+    );
+
+    for i in 0..70 {
+        let closed = SmartKeySession::new();
+        bundled
+            .store_mut()
+            .add_session_word_shield_for_session(closed.session_id(), "en", &format!("tmp_{i}"));
+        bundled.release_session(closed.session_id());
+    }
+    assert!(
+        bundled
+            .store()
+            .view_for_session("en", e2e_chat.session_id())
+            .is_pair_blocked("teh", "the"),
+        "releasing closed sessions must not evict live e2e_chat slot"
+    );
+}
+
+#[test]
+fn test_rf4_deferred_flush_three_way_external_merge_and_nan_immunity() {
+    use smartkey_core::{
+        merge_learner_state_three_way, FlushPolicy, LearnerState, Preset, RuleStore,
+    };
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("smartkey_rf4_{}_{nonce}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let rules_path = dir.join("rules.toml");
+    let state_path = dir.join("learner_state.json");
+
+    let mut bad_state = LearnerState::default();
+    bad_state.motor_total_n = f32::NAN;
+    bad_state.motor_matrix.insert("a->s".to_string(), f32::NAN);
+    bad_state
+        .motor_matrix
+        .insert("e->r".to_string(), f32::INFINITY);
+    bad_state.motor_matrix.insert("t->g".to_string(), -2.0);
+    bad_state.motor_matrix.insert("i->o".to_string(), 3.0);
+    assert!(bad_state.sanitize());
+    assert_eq!(bad_state.motor_total_n, 0.0);
+    assert_eq!(bad_state.motor_matrix.len(), 1);
+    assert_eq!(bad_state.motor_matrix.get("i->o").copied(), Some(3.0));
+
+    let mut store =
+        RuleStore::load_or_init(rules_path.clone(), state_path.clone(), Preset::Balanced).unwrap();
+    store.state_mut().motor_total_n = f32::NAN;
+    assert_eq!(store.motor_edit_boost_for("teh", "the"), 0.0);
+    store.record_motor_edit("teh", "the");
+    assert!(store.state().motor_total_n.is_finite());
+
+    let mut base = LearnerState::default();
+    base.applied_counts.insert("teh->the".to_string(), 2);
+    let mut local = base.clone();
+    local.applied_counts.insert("teh->the".to_string(), 5);
+    local.applied_counts.insert("adn->and".to_string(), 1);
+    let mut disk = base.clone();
+    disk.applied_counts.insert("teh->the".to_string(), 4);
+    disk.applied_counts.insert("waht->what".to_string(), 3);
+    let merged = merge_learner_state_three_way(&base, &local, &disk);
+    assert_eq!(merged.applied_counts.get("teh->the").copied(), Some(7));
+    assert_eq!(merged.applied_counts.get("adn->and").copied(), Some(1));
+    assert_eq!(merged.applied_counts.get("waht->what").copied(), Some(3));
+
+    store.set_flush_policy(FlushPolicy::Deferred);
+    assert_eq!(store.flush_policy(), FlushPolicy::Deferred);
+    store
+        .state_mut()
+        .applied_counts
+        .insert("local_k->ok".to_string(), 4);
+    store.flush_state().unwrap();
+
+    store.flush_now().unwrap();
+    let mut external: LearnerState =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    external
+        .applied_counts
+        .insert("external_k->ok".to_string(), 9);
+    fs::write(&state_path, serde_json::to_vec(&external).unwrap()).unwrap();
+
+    store
+        .state_mut()
+        .applied_counts
+        .insert("local_k2->ok".to_string(), 2);
+    store.flush_state().unwrap();
+    store.flush_now().unwrap();
+
+    let raw_bytes = fs::read(&state_path).unwrap();
+    let persisted: LearnerState = serde_json::from_slice(&raw_bytes).unwrap();
+    assert_eq!(
+        persisted.applied_counts.get("local_k->ok").copied(),
+        Some(4)
+    );
+    assert_eq!(
+        persisted.applied_counts.get("local_k2->ok").copied(),
+        Some(2)
+    );
+    assert_eq!(
+        persisted.applied_counts.get("external_k->ok").copied(),
+        Some(9)
+    );
+    assert!(!raw_bytes.contains(&b'\n'));
+    assert_eq!(
+        store.state().applied_counts.get("external_k->ok").copied(),
+        Some(9)
+    );
+
+    let mut external2: LearnerState =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    external2
+        .applied_counts
+        .insert("external_k2->ok".to_string(), 7);
+    fs::write(&state_path, serde_json::to_vec(&external2).unwrap()).unwrap();
+    store
+        .state_mut()
+        .applied_counts
+        .insert("local_k3->ok".to_string(), 3);
+    store.flush_state().unwrap();
+    store.reload_if_modified();
+    assert_eq!(
+        store.state().applied_counts.get("local_k3->ok").copied(),
+        Some(3)
+    );
+    assert_eq!(
+        store.state().applied_counts.get("external_k2->ok").copied(),
+        Some(7)
+    );
+    let persisted2: LearnerState = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(
+        persisted2.applied_counts.get("local_k3->ok").copied(),
+        Some(3)
+    );
+    assert_eq!(
+        persisted2.applied_counts.get("external_k2->ok").copied(),
+        Some(7)
+    );
+
+    store.with_file_lock(|s| {
+        s.state_mut()
+            .applied_counts
+            .insert("inside_lock->ok".to_string(), 1);
+        s.flush_state().unwrap();
+        s.flush_now().unwrap();
+    });
+    store.flush_now().unwrap();
+    let persisted3: LearnerState = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(
+        persisted3.applied_counts.get("inside_lock->ok").copied(),
+        Some(1)
+    );
+
+    let empty_store = RuleStore::in_memory(Preset::Balanced);
+    let mut no_pack_engine =
+        SmartKeyEngine::from_registry(smartkey_core::LexiconRegistry::new(), empty_store);
+    let mut np_session = SmartKeySession::new();
+    for _ in 0..4 {
+        let ev = no_pack_engine.record_untouched_unknown_token(&LangId::en(), "zorblax");
+        assert!(matches!(ev, LearnEvent::None));
+        let evs = np_session.on_mobile_manual_fix(&mut no_pack_engine, "teh", "the");
+        assert!(evs.iter().all(|e| matches!(e, LearnEvent::None)));
+    }
+    assert!(no_pack_engine.store().lookup_correction("teh").is_none());
+    assert!(
+        !no_pack_engine
+            .store()
+            .compiled()
+            .personal_dict
+            .contains("zorblax"),
+        "missing pack must fail closed without graduating OOV words"
+    );
+
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn d2_chat_profile_editing_restored_undo_stages_without_global_block() {
+    let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+    let mut chat_session = SmartKeySession::new();
+    chat_session.set_profile(AppProfile::Chat);
+
+    let mut buf = String::new();
+    feed_keys(&mut chat_session, &mut engine, &mut buf, "teh <BS><BS><BS><BS><BS>teh ");
+    assert_eq!(buf, "teh ");
+
+    assert!(
+        !engine
+            .store()
+            .compiled()
+            .blocklist
+            .iter()
+            .any(|p| p.0 == "teh" && p.1 == "the"),
+        "1x EditingRestored undo in AppProfile::Chat must not add a permanent global [blocklist] entry"
+    );
+    buf.clear();
+    feed_keys(&mut chat_session, &mut engine, &mut buf, "teh ");
+    assert_eq!(
+        buf, "teh ",
+        "Chat session must remain shielded on 'teh' after 1x EditingRestored undo"
+    );
+    assert!(
+        !engine
+            .store()
+            .state()
+            .staged_contraction_rejects
+            .is_empty(),
+        "1x Chat EditingRestored undo must stage the rejection count rather than permanently blocking"
+    );
 }

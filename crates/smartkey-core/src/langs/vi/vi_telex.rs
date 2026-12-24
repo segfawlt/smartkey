@@ -432,70 +432,69 @@ fn has_any_vietnamese_vowel(word: &str) -> bool {
     word.chars().any(is_vowel)
 }
 
+const TONE_ORDER: [Tone; 6] = [
+    Tone::None,
+    Tone::Dot,
+    Tone::Acute,
+    Tone::Grave,
+    Tone::Hook,
+    Tone::Tilde,
+];
+
+fn add_mark_dsl(rules: &mut Vec<Rule>, key: char, effective_ons: &[char], results: &[char]) {
+    for (&eff_on, &res) in effective_ons.iter().zip(results.iter()) {
+        let Some(fam) = mark_family(res) else {
+            continue;
+        };
+        let Some(mark_idx) = fam.iter().position(|&c| c == res) else {
+            continue;
+        };
+        let effect = match mark_idx {
+            1 => Mark::Hat,
+            2 => Mark::Breve,
+            3 => Mark::Horn,
+            4 => Mark::Dash,
+            _ => Mark::None,
+        };
+        let Some(eff_fam) = mark_family(eff_on) else {
+            continue;
+        };
+        for &cp in &eff_fam {
+            if cp == '_' {
+                continue;
+            }
+            if cp == res {
+                rules.push(Rule {
+                    key,
+                    effect_type: EffectType::MarkTransformation(Mark::None),
+                    effect_on: res,
+                    result: eff_on,
+                });
+            } else if is_vowel(cp) {
+                for &tone in &TONE_ORDER {
+                    rules.push(Rule {
+                        key,
+                        effect_type: EffectType::MarkTransformation(effect),
+                        effect_on: add_tone_to_char(cp, tone),
+                        result: add_tone_to_char(res, tone),
+                    });
+                }
+            } else {
+                rules.push(Rule {
+                    key,
+                    effect_type: EffectType::MarkTransformation(effect),
+                    effect_on: cp,
+                    result: res,
+                });
+            }
+        }
+    }
+}
+
 fn telex_rules() -> &'static Vec<Rule> {
     static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
     RULES.get_or_init(|| {
         let mut rules = Vec::new();
-        let tone_order = [
-            Tone::None,
-            Tone::Dot,
-            Tone::Acute,
-            Tone::Grave,
-            Tone::Hook,
-            Tone::Tilde,
-        ];
-
-        let add_mark_dsl =
-            |rules: &mut Vec<Rule>, key: char, effective_ons: &[char], results: &[char]| {
-                for (&eff_on, &res) in effective_ons.iter().zip(results.iter()) {
-                    let Some(fam) = mark_family(res) else {
-                        continue;
-                    };
-                    let Some(mark_idx) = fam.iter().position(|&c| c == res) else {
-                        continue;
-                    };
-                    let effect = match mark_idx {
-                        1 => Mark::Hat,
-                        2 => Mark::Breve,
-                        3 => Mark::Horn,
-                        4 => Mark::Dash,
-                        _ => Mark::None,
-                    };
-                    let Some(eff_fam) = mark_family(eff_on) else {
-                        continue;
-                    };
-                    for &cp in &eff_fam {
-                        if cp == '_' {
-                            continue;
-                        }
-                        if cp == res {
-                            rules.push(Rule {
-                                key,
-                                effect_type: EffectType::MarkTransformation(Mark::None),
-                                effect_on: res,
-                                result: eff_on,
-                            });
-                        } else if is_vowel(cp) {
-                            for &tone in &tone_order {
-                                rules.push(Rule {
-                                    key,
-                                    effect_type: EffectType::MarkTransformation(effect),
-                                    effect_on: add_tone_to_char(cp, tone),
-                                    result: add_tone_to_char(res, tone),
-                                });
-                            }
-                        } else {
-                            rules.push(Rule {
-                                key,
-                                effect_type: EffectType::MarkTransformation(effect),
-                                effect_on: cp,
-                                result: res,
-                            });
-                        }
-                    }
-                }
-            };
-
         add_mark_dsl(&mut rules, 'a', &['a'], &['â']);
         add_mark_dsl(&mut rules, 'd', &['d'], &['đ']);
         add_mark_dsl(&mut rules, 'e', &['e'], &['ê']);
@@ -537,18 +536,69 @@ fn telex_rules() -> &'static Vec<Rule> {
             effect_on: '\0',
             result: '\0',
         });
+        rules
+    })
+}
 
+fn vni_rules() -> &'static Vec<Rule> {
+    static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        let mut rules = Vec::new();
+        rules.push(Rule {
+            key: '0',
+            effect_type: EffectType::ToneTransformation(Tone::None),
+            effect_on: '\0',
+            result: '\0',
+        });
+        rules.push(Rule {
+            key: '1',
+            effect_type: EffectType::ToneTransformation(Tone::Acute),
+            effect_on: '\0',
+            result: '\0',
+        });
+        rules.push(Rule {
+            key: '2',
+            effect_type: EffectType::ToneTransformation(Tone::Grave),
+            effect_on: '\0',
+            result: '\0',
+        });
+        rules.push(Rule {
+            key: '3',
+            effect_type: EffectType::ToneTransformation(Tone::Hook),
+            effect_on: '\0',
+            result: '\0',
+        });
+        rules.push(Rule {
+            key: '4',
+            effect_type: EffectType::ToneTransformation(Tone::Tilde),
+            effect_on: '\0',
+            result: '\0',
+        });
+        rules.push(Rule {
+            key: '5',
+            effect_type: EffectType::ToneTransformation(Tone::Dot),
+            effect_on: '\0',
+            result: '\0',
+        });
+        add_mark_dsl(&mut rules, '6', &['a', 'e', 'o'], &['â', 'ê', 'ô']);
+        add_mark_dsl(&mut rules, '7', &['u', 'o'], &['ư', 'ơ']);
+        add_mark_dsl(&mut rules, '8', &['a'], &['ă']);
+        add_mark_dsl(&mut rules, '9', &['d'], &['đ']);
         rules
     })
 }
 
 fn applicable_rules(key: char) -> Vec<Rule> {
+    applicable_rules_for(key, ViInputMethod::Telex)
+}
+
+fn applicable_rules_for(key: char, method: ViInputMethod) -> Vec<Rule> {
     let lower = key.to_ascii_lowercase();
-    telex_rules()
-        .iter()
-        .copied()
-        .filter(|r| r.key == lower)
-        .collect()
+    let table = match method {
+        ViInputMethod::Vni => vni_rules(),
+        ViInputMethod::Telex | ViInputMethod::SimpleTelex => telex_rules(),
+    };
+    table.iter().copied().filter(|r| r.key == lower).collect()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1067,7 +1117,16 @@ pub enum W2uMode {
 }
 
 /// Effective `fcitx5-lotus` engine options mirrored by `LotusSimEngine`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViInputMethod {
+    #[default]
+    Telex,
+    SimpleTelex,
+    Vni,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+
 pub struct LotusOptions {
     pub auto_non_vn_restore: bool,
     pub dd_free_style: bool,
@@ -1076,6 +1135,7 @@ pub struct LotusOptions {
     pub free_marking: bool,
     pub w2u: W2uMode,
     pub bracket_transform: bool,
+    pub input_method: ViInputMethod,
 }
 
 impl Default for LotusOptions {
@@ -1088,6 +1148,7 @@ impl Default for LotusOptions {
             free_marking: true,
             w2u: W2uMode::NonStart,
             bracket_transform: false,
+            input_method: ViInputMethod::Telex,
         }
     }
 }
@@ -1152,6 +1213,13 @@ impl LotusOptions {
                         val.to_ascii_lowercase().as_str(),
                         "disabled" | "false" | "off" | "none" | "0" | "no"
                     );
+                }
+                "InputMethod" | "Mode" => {
+                    opts.input_method = match val.to_ascii_lowercase().as_str() {
+                        "vni" | "2" => ViInputMethod::Vni,
+                        "simple_telex" | "simple" | "simpletelex" | "1" => ViInputMethod::SimpleTelex,
+                        _ => ViInputMethod::Telex,
+                    };
                 }
                 _ => {}
             }
@@ -1342,9 +1410,17 @@ impl<'a> LotusSimEngine<'a> {
     fn process_key(&mut self, ch: char, english_mode: bool) {
         let lower_key = ch.to_ascii_lowercase();
         let is_upper_case = ch.is_uppercase();
-        let is_bracket_key = self.opts.bracket_transform && matches!(ch, '[' | ']' | '{' | '}');
+        let is_bracket_key = self.opts.input_method == ViInputMethod::Telex
+            && self.opts.bracket_transform
+            && matches!(ch, '[' | ']' | '{' | '}');
+        let is_rule_key = match self.opts.input_method {
+            ViInputMethod::Vni => ch.is_ascii_digit() || lower_key.is_ascii_alphabetic(),
+            ViInputMethod::Telex | ViInputMethod::SimpleTelex => {
+                lower_key.is_ascii_alphabetic() || is_bracket_key
+            }
+        };
 
-        if english_mode || (!lower_key.is_ascii_alphabetic() && !is_bracket_key) {
+        if english_mode || !is_rule_key {
             let app = self.make_appending(lower_key, is_upper_case);
             self.composition.push(app);
             return;
@@ -1396,7 +1472,7 @@ impl<'a> LotusSimEngine<'a> {
         }
 
         // Even with W2U disabled, `w` still acts as Horn mark transformation in Telex (`ow -> ơ`, `uw -> ư`, `aw -> ă`)!
-        let rules = applicable_rules(lower_key);
+        let rules = applicable_rules_for(lower_key, self.opts.input_method);
         let mut transformations: Vec<Transformation> = Vec::new();
         let std_style = self.std_style();
         let free_marking = self.opts.free_marking;
@@ -1509,10 +1585,14 @@ impl<'a> LotusSimEngine<'a> {
 
         if transformations.is_empty() {
             let mut app = self.make_appending(lower_key, is_upper_case);
-            let can_apply_w2u = match self.opts.w2u {
-                W2uMode::Disabled => false,
-                W2uMode::NonStart => !self.composition.is_empty(),
-                W2uMode::Everywhere => true,
+            let can_apply_w2u = if self.opts.input_method == ViInputMethod::Telex {
+                match self.opts.w2u {
+                    W2uMode::Disabled => false,
+                    W2uMode::NonStart => !self.composition.is_empty(),
+                    W2uMode::Everywhere => true,
+                }
+            } else {
+                false
             };
             if can_apply_w2u && lower_key == 'w' {
                 app.rule.result = 'ư';
@@ -1941,6 +2021,9 @@ pub fn rescue_telex_typo_ranked_with_dict(
     vi_pack: Option<&crate::lexicon::PackLexicon>,
     prev_vi: Option<&str>,
 ) -> Option<TelexRescue> {
+    if opts.input_method == ViInputMethod::Vni {
+        return None;
+    }
     if raw_keys.len() < 2 || raw_keys.len() > 16 || !raw_keys.is_ascii() {
         return None;
     }
@@ -2744,5 +2827,66 @@ mod tests {
             vec!["an", "em"]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_vni_input_method_and_conf_parsing() {
+        let opts = LotusOptions::from_fcitx5_conf_str("InputMethod=vni\n");
+        assert_eq!(opts.input_method, ViInputMethod::Vni);
+        let opts2 = LotusOptions::from_fcitx5_conf_str("InputMethod=2\n");
+        assert_eq!(opts2.input_method, ViInputMethod::Vni);
+        let opts_simple = LotusOptions::from_fcitx5_conf_str("InputMethod=simple_telex\n");
+        assert_eq!(opts_simple.input_method, ViInputMethod::SimpleTelex);
+        assert_eq!(
+            simulate_lotus_word_with_options("vie65t", opts).committed_at_break,
+            "việt"
+        );
+        assert_eq!(
+            simulate_lotus_word_with_options("tie6ng1", opts).committed_at_break,
+            "tiếng"
+        );
+        assert_eq!(
+            simulate_lotus_word_with_options("d9u7o75c", opts).committed_at_break,
+            "được"
+        );
+        assert_eq!(
+            simulate_lotus_word_with_options("a81", opts).committed_at_break,
+            "ắ"
+        );
+        assert_eq!(
+            simulate_lotus_word_with_options("a10", opts).committed_at_break,
+            "a"
+        );
+        assert_eq!(rescue_telex_typo_with_options("tieengss", opts), None);
+        assert_eq!(
+            simulate_lotus_word_with_options("window", opts).committed_at_break,
+            "window"
+        );
+        assert_eq!(
+            simulate_lotus_word_with_options("a66", opts).committed_at_break,
+            "a6"
+        );
+        assert_eq!(
+            simulate_lotus_word_with_options("d99", opts).committed_at_break,
+            "d9"
+        );
+        let popped = backspace_telex_keys("vie6t5", opts, &[]);
+        assert_eq!(popped, "vie65");
+        assert_eq!(
+            simulate_lotus_word_with_options(&popped, opts).preedit_before_break,
+            "vịê"
+        );
+        assert_eq!(
+            simulate_lotus_word_with_options(&(popped + "c"), opts).committed_at_break,
+            "việc"
+        );
+        assert_eq!(
+            simulate_lotus_word_with_options("w", opts_simple).committed_at_break,
+            "w"
+        );
+        assert_eq!(
+            simulate_lotus_word_with_options("aw", opts_simple).committed_at_break,
+            "ă"
+        );
     }
 }

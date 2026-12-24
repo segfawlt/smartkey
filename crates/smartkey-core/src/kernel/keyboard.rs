@@ -40,6 +40,14 @@ fn qwerty_pos(c: u8) -> Option<(i8, i8)> {
     }
 }
 
+/// Physical key coordinates `(row, col_x2)` for a given `KeyboardLayout`.
+#[inline]
+pub fn pos_for_layout(layout: crate::traits::KeyboardLayout, c: u8) -> Option<(i8, i8)> {
+    match layout {
+        crate::traits::KeyboardLayout::AnsiQwerty => qwerty_pos(c),
+    }
+}
+
 /// Returns true if two ASCII letters are physical neighbors on ANSI QWERTY.
 #[inline]
 pub fn are_keys_adjacent(a: u8, b: u8) -> bool {

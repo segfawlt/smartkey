@@ -4,20 +4,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use smartkey_core::neural_ctx::train::{train_neural_context_model, NeuralTrainConfig};
 use smartkey_core::neural_ctx::NeuralContextModel;
-use smartkey_core::reranker::train::{train_monotonic_gbdt, TrainConfig};
 use smartkey_core::reranker::FeatureVec;
 use smartkey_core::vi_telex::{
     load_lotus_dict_from_path, rescue_telex_typo_ranked_with_dict, resolve_lotus_dict_path,
     LotusOptions,
 };
 use smartkey_core::{
-    apply_key_to_buffer, build_pack_from_dir, default_state_log_dir, Aggressiveness,
-    DiagnosticEvent, Dialect, EmptyUserRules, EvalContext, EvalOutcome, EventLog, KeyInput,
-    LanguageScorer, LatinScorer, LearningConfig, LearningMode, LexiconRegistry, PackBuildOptions,
-    PackLexicon, PackTier, Preset, RuleStore, ScorerConfig, SmartKeyEngine, SmartKeySession,
-    UserRuleView,
+    apply_key_to_buffer, default_state_log_dir, Aggressiveness, DiagnosticEvent, Dialect,
+    EmptyUserRules, EvalContext, EvalOutcome, EventLog, KeyInput, LanguageScorer, LatinScorer,
+    LearningConfig, LearningMode, LexiconRegistry, PackLexicon, PackTier, Preset, RuleStore,
+    ScorerConfig, SmartKeyEngine, SmartKeySession, UserRuleView,
+};
+use smartkey_packgen::{
+    build_pack_from_dir, train_monotonic_gbdt, train_neural_context_model, NeuralTrainConfig,
+    PackBuildOptions, TrainConfig,
 };
 
 fn workspace_root() -> PathBuf {

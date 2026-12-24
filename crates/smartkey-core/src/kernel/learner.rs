@@ -3,18 +3,27 @@ use serde::{Deserialize, Serialize};
 use crate::casing::is_expressive_stretch;
 use crate::event_log::current_epoch_ms;
 use crate::keyboard::{damerau_levenshtein_chars, weighted_keyboard_cost};
-use crate::lexicon::PackLexicon;
-use crate::scorer::{
-    allows_personal_proper_case, is_staged_rejection_pair_for, UserRuleView, RARE_FUZZY_MIN_FREQ,
+use crate::lexicon::{
+    allows_personal_proper_case, is_staged_rejection_pair_for, PackLexicon, RARE_FUZZY_MIN_FREQ,
 };
+use crate::traits::UserRuleView;
 use crate::store::{LearnerState, RuleStore, UndoResolution};
-use crate::types::{LangId, LearningMode, SpaceHabitKind};
+use crate::types::{AppProfile, LangId, LearningMode, SpaceHabitKind};
 
 #[inline]
 fn is_lexicon_known_word(lex: &PackLexicon, lower: &str) -> bool {
     lex.contains_any_variant_or_elided(lower)
         || (!lex.syllable_dict().is_empty()
-            && crate::vi_telex::is_dict_word_in(lex.syllable_dict(), lower))
+            && {
+                #[cfg(feature = "lang-vi")]
+                {
+                    crate::vi_telex::is_dict_word_in(lex.syllable_dict(), lower)
+                }
+                #[cfg(not(feature = "lang-vi"))]
+                {
+                    lex.syllable_dict().binary_search_by(|s| s.as_ref().cmp(lower)).is_ok()
+                }
+            })
         || lex.is_slang_word(lower)
 }
 
@@ -307,12 +316,80 @@ fn clear_pair_rejection(
 ///   the rest of the session.
 /// - `2x`: Permanently promotes `typed` to `personal_dict` in `rules.toml` (or downgrades uppercase
 ///   `personal_dict` canonical casing on case-only rejections).
+/// Demotes/removes a machine-learned `[corrections]` or `[context_corrections]` rule when its
+/// recorded `undos` strictly exceed its recorded `hits`.
+fn maybe_demote_misfiring_machine_rule(
+    store: &mut RuleStore,
+    lang: &LangId,
+    prev_word: Option<&str>,
+    typed_lower: &str,
+    rejected_lower: &str,
+) -> bool {
+    let undo_key = format!("{typed_lower}->{rejected_lower}");
+    let undos = store.state().undo_counts.get(&undo_key).copied().unwrap_or(0);
+    let fix_key = RuleStore::stat_key_fix(lang.as_str(), typed_lower);
+    let fix_matches_rejected = store
+        .view_for(lang.as_str())
+        .lookup_correction(typed_lower)
+        .is_some_and(|t| t.to_lowercase() == rejected_lower);
+    let fix_misfiring = fix_matches_rejected
+        && store
+            .state()
+            .rule_stats
+            .get(&fix_key)
+            .is_some_and(|s| s.origin.is_machine_learned() && undos > s.hits);
+    let ctx_misfiring = prev_word
+        .map(|p| p.trim().to_lowercase())
+        .filter(|p| !p.is_empty())
+        .is_some_and(|prev_l| {
+            let ctx_matches_rejected = store
+                .view_for(lang.as_str())
+                .lookup_context_rule(&prev_l, typed_lower)
+                .is_some_and(|t| t.to_lowercase() == rejected_lower);
+            let ctx_key = RuleStore::stat_key_ctx(&prev_l, typed_lower);
+            ctx_matches_rejected
+                && store
+                    .state()
+                    .rule_stats
+                    .get(&ctx_key)
+                    .is_some_and(|s| s.origin.is_machine_learned() && undos > s.hits)
+        });
+    if fix_misfiring || ctx_misfiring {
+        let _ = store.remove_misfiring_machine_rule(lang, prev_word, typed_lower, rejected_lower);
+        store.add_permanent_block(typed_lower, rejected_lower);
+        return true;
+    }
+    false
+}
+
 pub fn record_undo_keep_verbatim(
     store: &mut RuleStore,
     lexicon: Option<&PackLexicon>,
     lang: &LangId,
     typed_raw: &str,
     rejected: &str,
+) -> LearnEvent {
+    record_undo_keep_verbatim_in_profile(
+        store,
+        lexicon,
+        lang,
+        typed_raw,
+        rejected,
+        AppProfile::Prose,
+    )
+}
+
+/// Profile-aware variant of `record_undo_keep_verbatim`.
+/// In `AppProfile::Chat`, `1x` undo records a session block + `staged_contraction_rejects`
+/// (via `reject_pair_permanently_with_min(..., 2)`) and requires `2x` across sessions before
+/// writing a permanent `[blocklist]` entry, without polluting the global `undo_shielded_words`.
+pub fn record_undo_keep_verbatim_in_profile(
+    store: &mut RuleStore,
+    lexicon: Option<&PackLexicon>,
+    lang: &LangId,
+    typed_raw: &str,
+    rejected: &str,
+    profile: AppProfile,
 ) -> LearnEvent {
     let trimmed_raw = typed_raw.trim();
     let typed_lower = trimmed_raw.to_lowercase();
@@ -337,6 +414,13 @@ pub fn record_undo_keep_verbatim(
             return LearnEvent::ShieldedWordSession { word: typed_lower };
         }
         store.sync_state_before_write();
+        if maybe_demote_misfiring_machine_rule(store, lang, None, &typed_lower, &rejected_lower) {
+            let _ = store.flush_state();
+            return LearnEvent::BlockedPairPermanent {
+                typed: typed_lower,
+                rejected: rejected_lower,
+            };
+        }
         let personal_target_lang = if lang.as_str() != "en"
             && !store
                 .compiled()
@@ -359,6 +443,25 @@ pub fn record_undo_keep_verbatim(
         }
         let is_curated_pair =
             is_staged_rejection_pair_for(lexicon, lang.as_str(), &typed_lower, &rejected_lower);
+        if profile == AppProfile::Chat && !is_curated_pair {
+            let promoted = reject_pair_permanently_with_min(
+                store,
+                lexicon,
+                lang,
+                &typed_lower,
+                &rejected_lower,
+                learn_cfg.block_threshold.max(2),
+            );
+            store.penalize_motor_edit(&typed_lower, &rejected_lower);
+            let _ = store.flush_state();
+            if !promoted {
+                return LearnEvent::ShieldedWordSession { word: typed_lower };
+            }
+            return LearnEvent::BlockedPairPermanent {
+                typed: typed_lower,
+                rejected: rejected_lower,
+            };
+        }
         if !reject_pair_permanently(store, lexicon, lang, &typed_lower, &rejected_lower) {
             let penalized = store.penalize_motor_edit(&typed_lower, &rejected_lower);
             if penalized {
@@ -378,6 +481,7 @@ pub fn record_undo_keep_verbatim(
                 rejected: rejected_lower,
             };
         }
+        #[cfg(feature = "lang-vi")]
         if crate::vi_telex::has_any_vietnamese_rune(&typed_lower) && rejected_lower.is_ascii() {
             store.remove_telex_passthrough_if_machine_learned(&rejected_lower);
         }
@@ -464,20 +568,36 @@ fn is_ambiguous_competitor(
 }
 
 fn is_unswitched_vi_telex_oov(store: &RuleStore, lower: &str) -> bool {
-    let undo_prefix = format!("en:{lower}->");
-    let has_prior_undo = store
-        .state()
-        .staged_undo_keep
-        .iter()
-        .any(|(k, &v)| v >= 1 && k.starts_with(&undo_prefix));
-    if has_prior_undo {
-        return false;
+    #[cfg(feature = "lang-vi")]
+    {
+        let undo_prefix = format!("en:{lower}->");
+        let has_prior_undo = store
+            .state()
+            .staged_undo_keep
+            .iter()
+            .any(|(k, &v)| v >= 1 && k.starts_with(&undo_prefix));
+        if has_prior_undo {
+            return false;
+        }
+        let opts = store.lotus_options();
+        let sim = crate::vi_telex::simulate_lotus_word_with_options(lower, opts);
+        sim.is_composed_vietnamese
+            || sim.needs_uinput_restore_on_break
+            || crate::vi_telex::rescue_telex_typo_with_options(lower, opts).is_some()
     }
-    let opts = store.lotus_options();
-    let sim = crate::vi_telex::simulate_lotus_word_with_options(lower, opts);
-    sim.is_composed_vietnamese
-        || sim.needs_uinput_restore_on_break
-        || crate::vi_telex::rescue_telex_typo_with_options(lower, opts).is_some()
+    #[cfg(not(feature = "lang-vi"))]
+    {
+        let _ = (store, lower);
+        false
+    }
+}
+
+/// Tokens involved in resolving a restored edit after an undo backspace.
+pub struct RestoredEdit<'a> {
+    pub prev_word: Option<&'a str>,
+    pub raw_typed: &'a str,
+    pub rejected: &'a str,
+    pub final_committed: &'a str,
 }
 
 /// Row 1 & Row 3: Resolves an `EditingRestored` word after an autocorrect undo (`1x BackSpace`).
@@ -497,6 +617,49 @@ pub fn resolve_restored_edit(
     rejected: &str,
     final_committed: &str,
 ) -> Vec<LearnEvent> {
+    resolve_restored_edit_inner(
+        store,
+        lexicon,
+        None,
+        lang,
+        AppProfile::Prose,
+        RestoredEdit {
+            prev_word,
+            raw_typed,
+            rejected,
+            final_committed,
+        },
+    )
+}
+
+/// Profile- and oracle-aware variant of `resolve_restored_edit`.
+/// Routes Row 2 (`final == raw_typed`) through `record_undo_keep_verbatim_in_profile`
+/// and fails closed via `oracle` when `lexicon` is `None` on Row 1.
+pub fn resolve_restored_edit_in_profile(
+    store: &mut RuleStore,
+    lexicon: Option<&PackLexicon>,
+    oracle: &dyn crate::traits::VocabularyOracle,
+    lang: &LangId,
+    profile: AppProfile,
+    edit: RestoredEdit<'_>,
+) -> Vec<LearnEvent> {
+    resolve_restored_edit_inner(store, lexicon, Some(oracle), lang, profile, edit)
+}
+
+fn resolve_restored_edit_inner(
+    store: &mut RuleStore,
+    lexicon: Option<&PackLexicon>,
+    oracle: Option<&dyn crate::traits::VocabularyOracle>,
+    lang: &LangId,
+    profile: AppProfile,
+    edit: RestoredEdit<'_>,
+) -> Vec<LearnEvent> {
+    let RestoredEdit {
+        prev_word,
+        raw_typed,
+        rejected,
+        final_committed,
+    } = edit;
     store.with_file_lock(|store| {
         let raw_lower = raw_typed.to_lowercase();
         let rej_lower = rejected.to_lowercase();
@@ -529,8 +692,8 @@ pub fn resolve_restored_edit(
         // Row 2: Kept verbatim (`"hok " -> "hot " -> BS -> "hok "`)
         if final_is_raw {
             store.resolve_pending_undo_log(raw_typed, rejected, UndoResolution::KeptVerbatim);
-            return vec![record_undo_keep_verbatim(
-                store, lexicon, lang, raw_typed, rejected,
+            return vec![record_undo_keep_verbatim_in_profile(
+                store, lexicon, lang, raw_typed, rejected, profile,
             )];
         }
 
@@ -598,7 +761,17 @@ pub fn resolve_restored_edit(
             store.record_pair_cooldown(&raw_lower, &rej_lower);
             return vec![LearnEvent::None];
         }
-        let edit_ev = record_manual_edit(store, lexicon, lang, prev_word, raw_typed, final_committed);
+        let edit_ev = match (lexicon, oracle) {
+            (None, Some(oracle)) => record_manual_edit_with_oracle(
+                store,
+                oracle,
+                lang,
+                prev_word,
+                raw_typed,
+                final_committed,
+            ),
+            _ => record_manual_edit(store, lexicon, lang, prev_word, raw_typed, final_committed),
+        };
         if matches!(
             edit_ev,
             LearnEvent::Ignored(
@@ -612,7 +785,9 @@ pub fn resolve_restored_edit(
         }
         store.sync_state_before_write();
         store.penalize_motor_edit(&raw_lower, &rej_lower);
-        let pair_blocked = if from_machine_learned_rule {
+        let pair_blocked = if from_machine_learned_rule
+            || maybe_demote_misfiring_machine_rule(store, lang, prev_word, &raw_lower, &rej_lower)
+        {
             store.add_permanent_block(&raw_lower, &rej_lower);
             true
         } else {
@@ -694,6 +869,30 @@ pub fn record_manual_edit(
         }
         ev
     })
+}
+
+/// Fail-closed oracle-backed variant of `record_manual_edit` used when no `PackLexicon` is loaded.
+pub fn record_manual_edit_with_oracle(
+    store: &mut RuleStore,
+    oracle: &dyn crate::traits::VocabularyOracle,
+    lang: &LangId,
+    prev_word: Option<&str>,
+    orig_raw: &str,
+    fixed_raw: &str,
+) -> LearnEvent {
+    let fixed_lower = fixed_raw.trim().to_lowercase();
+    if oracle.check_word(&fixed_lower) == crate::traits::WordValidity::Unavailable {
+        let ev = LearnEvent::Ignored(SkipReason::TargetNotValidWord);
+        store.with_file_lock(|store| {
+            store.log_manual_backspace_fix(
+                orig_raw,
+                fixed_raw,
+                &format!("skipped:{}", SkipReason::TargetNotValidWord.as_str()),
+            );
+        });
+        return ev;
+    }
+    record_manual_edit(store, None, lang, prev_word, orig_raw, fixed_raw)
 }
 
 fn is_intentional_cased_token(trimmed: &str) -> bool {
@@ -1157,9 +1356,19 @@ fn record_manual_edit_inner(
             .entry(fixed_lower.clone())
             .or_insert(0) += 1;
 
+        let is_inflection = {
+            #[cfg(feature = "lang-latin")]
+            {
+                crate::scorer::is_english_inflection_of(&orig_lower, &fixed_lower)
+                    || crate::scorer::is_english_inflection_of(&fixed_lower, &orig_lower)
+            }
+            #[cfg(not(feature = "lang-latin"))]
+            {
+                false
+            }
+        };
         if learn_cfg.allows_fix_learning()
-            && !crate::scorer::is_english_inflection_of(&orig_lower, &fixed_lower)
-            && !crate::scorer::is_english_inflection_of(&fixed_lower, &orig_lower)
+            && !is_inflection
             && !is_grammar_suffix_edit(&orig_lower, &fixed_lower)
         {
             store.record_motor_edit(&orig_lower, &fixed_lower);

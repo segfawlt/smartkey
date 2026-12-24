@@ -8,6 +8,9 @@ description = "Shared UI-agnostic manager backend, domain types, and store opera
 
 [features]
 default = ["bundled-en", "bundled-vi"]
+lang-latin = ["smartkey-core/lang-latin"]
+neural-ctx = ["smartkey-core/neural-ctx"]
+lang-vi = ["smartkey-core/lang-vi"]
 bundled-en = ["smartkey-core/bundled-en"]
 bundled-vi = ["smartkey-core/bundled-vi"]
 
