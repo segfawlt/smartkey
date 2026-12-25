@@ -531,8 +531,9 @@ void showNotificationTip(Instance *instance, const std::string &tag,
 
 } // namespace
 
-SmartKeyAddon::SmartKeyAddon(Instance *instance)
+SmartKeyAddon::SmartKeyAddon(Instance *instance, AddonHostHooks hooks)
     : instance_(instance),
+      hooks_(std::move(hooks)),
       factory_([](InputContext &) { return new SmartKeyState(); }) {
     {
         SmartKeyIniConfig iniCfg{};
@@ -569,6 +570,9 @@ SmartKeyAddon::SmartKeyAddon(Instance *instance)
                  << ", state: " << statePath << ")";
 
     if (instance_ == nullptr) {
+        if (hooks_.icManager != nullptr) {
+            hooks_.icManager->registerProperty("smartkeyState", &factory_);
+        }
         return;
     }
 
@@ -613,13 +617,7 @@ SmartKeyAddon::SmartKeyAddon(Instance *instance)
         EventType::InputContextDestroyed, EventWatcherPhase::PreInputMethod,
         [this](Event &event) {
             auto &icEvent = static_cast<InputContextEvent &>(event);
-            if (auto *ic = icEvent.inputContext();
-                ic != nullptr && factory_.registered()) {
-                if (auto *state = ic->propertyFor(&factory_)) {
-                    state->resetSurroundingTrust();
-                }
-            }
-            resetContext(icEvent.inputContext());
+            onInputContextDestroyed(icEvent.inputContext());
         }));
     eventWatchers_.emplace_back(instance_->watchEvent(
         EventType::InputContextReset, EventWatcherPhase::PreInputMethod,
@@ -645,6 +643,47 @@ SmartKeyAddon::~SmartKeyAddon() {
         smartkey_engine_free(engine_);
         engine_ = nullptr;
     }
+}
+
+uint64_t SmartKeyAddon::hostNowMs() const {
+    return hooks_.nowMs ? hooks_.nowMs() : monotonicNowMs();
+}
+
+std::string SmartKeyAddon::hostInputMethod(InputContext *ic) const {
+    if (ic == nullptr) {
+        return {};
+    }
+    if (hooks_.inputMethod) {
+        return hooks_.inputMethod(ic);
+    }
+    return instance_ != nullptr ? instance_->inputMethod(ic) : std::string{};
+}
+
+bool SmartKeyAddon::hasTimerSupport() const {
+    if (hooks_.hasTimer) {
+        return hooks_.hasTimer();
+    }
+    return hooks_.scheduleTimer || instance_ != nullptr;
+}
+
+std::unique_ptr<EventSourceTime> SmartKeyAddon::scheduleHostTimer(
+    uint64_t delayUsec, std::function<void()> cb) const {
+    if (hooks_.scheduleTimer) {
+        return hooks_.scheduleTimer(delayUsec, std::move(cb));
+    }
+    if (instance_ == nullptr) {
+        return nullptr;
+    }
+    const uint64_t baseUsec =
+        hooks_.nowUsec ? hooks_.nowUsec() : fcitx::now(CLOCK_MONOTONIC);
+    return instance_->eventLoop().addTimeEvent(
+        CLOCK_MONOTONIC, baseUsec + delayUsec, 0,
+        [fn = std::move(cb)](EventSourceTime *, uint64_t) {
+            if (fn) {
+                fn();
+            }
+            return false;
+        });
 }
 
 void SmartKeyAddon::syncConfigFromEngine() const {
@@ -768,13 +807,22 @@ bool SmartKeyAddon::canTraceContext(InputContext *ic,
            classifyProfile(ic, appName, nullptr) != SMARTKEY_PROFILE_BYPASS;
 }
 
+void SmartKeyAddon::onInputContextDestroyed(InputContext *ic) {
+    if (ic != nullptr && factory_.registered()) {
+        if (auto *state = ic->propertyFor(&factory_)) {
+            state->resetSurroundingTrust();
+        }
+    }
+    resetContext(ic);
+}
+
 void SmartKeyAddon::focusOutContext(InputContext *ic) {
     if (ic == nullptr || engine_ == nullptr || !factory_.registered()) {
         return;
     }
     auto *state = ic->propertyFor(&factory_);
     if (state != nullptr) {
-        const uint64_t nowMs = monotonicNowMs();
+        const uint64_t nowMs = hostNowMs();
         const bool traceEnabled = isTraceActive();
         const std::string appName =
             traceEnabled ? normalizeProgramId(ic->program()) : std::string{};
@@ -807,7 +855,7 @@ void SmartKeyAddon::focusOutContext(InputContext *ic) {
             f.s0 = s0;
             f.s1 = snapshotSessionCompact(state->session());
             const std::string imName =
-                instance_ != nullptr ? instance_->inputMethod(ic) : "";
+                hostInputMethod(ic);
             emitTraceRecord(trace_, ic, state, appName, imName, nowMs, f);
         }
     }
@@ -818,7 +866,7 @@ void SmartKeyAddon::onInputContextReset(InputContext *ic) {
         return;
     }
     auto *state = ic->propertyFor(&factory_);
-    const uint64_t nowMs = monotonicNowMs();
+    const uint64_t nowMs = hostNowMs();
     const bool traceEnabled = isTraceActive();
     const std::string appName =
         traceEnabled ? normalizeProgramId(ic->program()) : std::string{};
@@ -842,7 +890,7 @@ void SmartKeyAddon::onInputContextReset(InputContext *ic) {
             f.out = "ignored_self_guard";
             f.s0 = s0;
             const std::string imName =
-                instance_ != nullptr ? instance_->inputMethod(ic) : "";
+                hostInputMethod(ic);
             emitTraceRecord(trace_, ic, state, appName, imName, nowMs, f);
         }
         return;
@@ -855,7 +903,7 @@ void SmartKeyAddon::onInputContextReset(InputContext *ic) {
         f.s0 = s0;
         f.s1 = snapshotSessionCompact(state->session());
         const std::string imName =
-            instance_ != nullptr ? instance_->inputMethod(ic) : "";
+            hostInputMethod(ic);
         emitTraceRecord(trace_, ic, state, appName, imName, nowMs, f);
     }
 }
@@ -865,7 +913,7 @@ void SmartKeyAddon::onSwitchInputMethod(InputContext *ic) {
         return;
     }
     auto *state = ic->propertyFor(&factory_);
-    const uint64_t nowMs = monotonicNowMs();
+    const uint64_t nowMs = hostNowMs();
     const bool traceEnabled = isTraceActive();
     const std::string appName =
         traceEnabled ? normalizeProgramId(ic->program()) : std::string{};
@@ -882,7 +930,7 @@ void SmartKeyAddon::onSwitchInputMethod(InputContext *ic) {
          s0 != "Idle" || state->hasPendingBoundary() ||
          state->isInLotusBurst(nowMs));
     const std::string imName =
-        shouldTrace && instance_ != nullptr ? instance_->inputMethod(ic) : "";
+        shouldTrace ? hostInputMethod(ic) : "";
 
     if (state != nullptr) {
         state->resetSurroundingTrust();
@@ -937,12 +985,20 @@ void SmartKeyAddon::resetContext(InputContext *ic, bool forLangSwitch) {
 }
 
 std::string SmartKeyAddon::resolveDirectKeyboardLang(InputContext *ic) const {
-    if (instance_ == nullptr || ic == nullptr) {
+    if (ic == nullptr) {
         return {};
     }
-    const std::string im = instance_->inputMethod(ic);
-    if (const auto *entry = instance_->inputMethodEntry(ic)) {
-        return normalizeKeyboardLangCode(im, entry->languageCode());
+    const std::string im = hostInputMethod(ic);
+    if (im.empty()) {
+        return {};
+    }
+    if (hooks_.inputMethodLangCode) {
+        return normalizeKeyboardLangCode(im, hooks_.inputMethodLangCode(ic));
+    }
+    if (instance_ != nullptr) {
+        if (const auto *entry = instance_->inputMethodEntry(ic)) {
+            return normalizeKeyboardLangCode(im, entry->languageCode());
+        }
     }
     if (im == "keyboard-us" || im.starts_with("keyboard-us-") ||
         im == "keyboard-gb" || im.starts_with("keyboard-gb-")) {
@@ -952,13 +1008,13 @@ std::string SmartKeyAddon::resolveDirectKeyboardLang(InputContext *ic) const {
 }
 
 bool SmartKeyAddon::isLotusActive(InputContext *ic) const {
-    if (instance_ == nullptr || ic == nullptr || engine_ == nullptr) {
+    if (ic == nullptr || engine_ == nullptr) {
         return false;
     }
     if (!smartkey_engine_is_vi_lotus_enabled(engine_)) {
         return false;
     }
-    return instance_->inputMethod(ic) == "lotus";
+    return hostInputMethod(ic) == "lotus";
 }
 
 uint8_t SmartKeyAddon::classifyProfile(InputContext *ic,
@@ -1144,7 +1200,7 @@ void SmartKeyAddon::flushPendingDelayedCommit(InputContext *ic,
         if (classifyProfile(ic, appName, nullptr) == SMARTKEY_PROFILE_BYPASS) {
             return;
         }
-        const uint64_t nowMs = monotonicNowMs();
+        const uint64_t nowMs = hostNowMs();
         state->markSelfReplace(nowMs);
         ScopedSelfCommit guard(state);
         state->markClientMutated();
@@ -1157,7 +1213,7 @@ void SmartKeyAddon::flushPendingDelayedCommit(InputContext *ic,
             f.txt = text;
             f.s0 = snapshotSessionCompact(state->session());
             const std::string imName =
-                instance_ != nullptr ? instance_->inputMethod(ic) : "";
+                hostInputMethod(ic);
             emitTraceRecord(trace_, ic, state, appName, imName, nowMs, f);
         }
     }
@@ -1168,14 +1224,13 @@ void SmartKeyAddon::scheduleNextPacedKey(InputContext *ic,
     if (ic == nullptr || state == nullptr || !state->hasPacedKeys()) {
         return;
     }
-    if (instance_ == nullptr) {
+    if (!hasTimerSupport()) {
         replayNextPacedKey(ic, state);
         return;
     }
-    auto timer = instance_->eventLoop().addTimeEvent(
-        CLOCK_MONOTONIC,
-        fcitx::now(CLOCK_MONOTONIC) + LotusSameBatchPacer::kPaceDelayUsec, 0,
-        [this, icRef = ic->watch()](EventSourceTime *, uint64_t) {
+    auto timer = scheduleHostTimer(
+        LotusSameBatchPacer::kPaceDelayUsec,
+        [this, icRef = ic->watch()]() {
             if (auto *liveIc = icRef.get()) {
                 if (factory_.registered()) {
                     if (auto *st = liveIc->propertyFor(&factory_)) {
@@ -1183,7 +1238,6 @@ void SmartKeyAddon::scheduleNextPacedKey(InputContext *ic,
                     }
                 }
             }
-            return false;
         });
     if (timer) {
         state->setPacedKeyTimer(std::move(timer));
@@ -1293,8 +1347,8 @@ void SmartKeyAddon::applyDeleteAndCommit(InputContext *ic, SmartKeyState *state,
         }
         f.s0 = snapshotSessionCompact(state->session());
         const std::string imName =
-            instance_ != nullptr ? instance_->inputMethod(ic) : "";
-        emitTraceRecord(trace_, ic, state, appName, imName, monotonicNowMs(),
+            hostInputMethod(ic);
+        emitTraceRecord(trace_, ic, state, appName, imName, hostNowMs(),
                         f);
     };
 
@@ -1309,7 +1363,7 @@ void SmartKeyAddon::applyDeleteAndCommit(InputContext *ic, SmartKeyState *state,
         const bool fallbackAvailable =
             canForwardBackspace(feName, ic->capabilityFlags());
         state->checkUnansweredBeforeDelete(fallbackAvailable);
-        state->markSelfReplace(monotonicNowMs());
+        state->markSelfReplace(hostNowMs());
         if (state->canUseDeleteSurrounding(
                 ic->capabilityFlags().test(CapabilityFlag::SurroundingText),
                 ic->surroundingText().isValid(),
@@ -1334,15 +1388,11 @@ void SmartKeyAddon::applyDeleteAndCommit(InputContext *ic, SmartKeyState *state,
             }
             state->markClientMutated();
             if (!insertStr.empty()) {
-                if (isWaylandFrontend(feName) && instance_ != nullptr) {
+                if (isWaylandFrontend(feName) && hasTimerSupport()) {
                     constexpr uint64_t kWaylandPostBackspaceDelayUsec = 15000;
-                    auto timer = instance_->eventLoop().addTimeEvent(
-                        CLOCK_MONOTONIC,
-                        fcitx::now(CLOCK_MONOTONIC) +
-                            kWaylandPostBackspaceDelayUsec,
-                        0,
-                        [this, icRef = ic->watch()](EventSourceTime *,
-                                                    uint64_t) {
+                    auto timer = scheduleHostTimer(
+                        kWaylandPostBackspaceDelayUsec,
+                        [this, icRef = ic->watch()]() {
                             if (auto *liveIc = icRef.get()) {
                                 if (factory_.registered()) {
                                     if (auto *st =
@@ -1351,7 +1401,6 @@ void SmartKeyAddon::applyDeleteAndCommit(InputContext *ic, SmartKeyState *state,
                                     }
                                 }
                             }
-                            return false;
                         });
                     if (timer) {
                         replaceOut = "forward_bs_delay15ms";
@@ -1374,12 +1423,12 @@ void SmartKeyAddon::applyDeleteAndCommit(InputContext *ic, SmartKeyState *state,
             }
         } else {
             state->markClientMutated();
-            disarmSessionJustAutocorrected(state, monotonicNowMs());
+            disarmSessionJustAutocorrected(state, hostNowMs());
             replaceOut = "aborted_no_delete";
         }
     } else if (!insertStr.empty()) {
         replaceOut = "insert_only";
-        state->markSelfReplace(monotonicNowMs());
+        state->markSelfReplace(hostNowMs());
         ScopedSelfCommit guard(state);
         state->markClientMutated();
         ic->commitString(insertStr);
@@ -1404,7 +1453,7 @@ void SmartKeyAddon::applyReplaceAction(InputContext *ic, SmartKeyState *state,
         auto abortReplace = [&](std::string_view traceOut) {
             flushPendingDelayedCommit(ic, state);
             state->markClientMutated();
-            disarmSessionJustAutocorrected(state, monotonicNowMs());
+            disarmSessionJustAutocorrected(state, hostNowMs());
             if (canTraceContext(ic, normalizeProgramId(ic->program()))) {
                 TraceEventFields f{};
                 f.ev = "replace";
@@ -1418,9 +1467,9 @@ void SmartKeyAddon::applyReplaceAction(InputContext *ic, SmartKeyState *state,
                 f.s0 = snapshotSessionCompact(state->session());
                 const std::string appName = normalizeProgramId(ic->program());
                 const std::string imName =
-                    instance_ != nullptr ? instance_->inputMethod(ic) : "";
+                    hostInputMethod(ic);
                 emitTraceRecord(trace_, ic, state, appName, imName,
-                                monotonicNowMs(), f);
+                                hostNowMs(), f);
             }
         };
         if (surroundUsable &&
@@ -1513,10 +1562,10 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
         return;
     }
 
-    const uint64_t nowMs = monotonicNowMs();
+    const uint64_t nowMs = hostNowMs();
     const bool trace = isTraceActive();
     const std::string imName =
-        (trace && instance_ != nullptr) ? instance_->inputMethod(ic) : "";
+        trace ? hostInputMethod(ic) : "";
     const Key rawKey = keyEvent.rawKey();
     const bool isModKey = rawKey.isModifier() || keyEvent.key().isModifier();
 
@@ -1821,7 +1870,7 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
     // `directKeyboardActive` (`keyboard-*` with a resolved direct-keyboard language):
     const std::string s0 =
         trace ? snapshotSessionCompact(state->session()) : std::string{};
-    if (instance_->isComposing(ic)) {
+    if (instance_ != nullptr && instance_->isComposing(ic)) {
         state->markClientMutated();
         if (trace && !isModKey) {
             const uint32_t rawCp = Key::keySymToUnicode(rawKey.sym());
@@ -1915,7 +1964,7 @@ void SmartKeyAddon::onPostKeyEvent(KeyEvent &keyEvent) {
         return;
     }
 
-    const uint64_t nowMs = monotonicNowMs();
+    const uint64_t nowMs = hostNowMs();
     if (state->takeSuppressPostKey()) {
         if (isTraceActive() && !keyEvent.rawKey().isModifier() &&
             !keyEvent.key().isModifier()) {
@@ -1934,7 +1983,7 @@ void SmartKeyAddon::onPostKeyEvent(KeyEvent &keyEvent) {
                 }
                 f.s0 = snapshotSessionCompact(state->session());
                 const std::string imName =
-                    instance_ != nullptr ? instance_->inputMethod(ic) : "";
+                    hostInputMethod(ic);
                 emitTraceRecord(trace_, ic, state, appName, imName, nowMs, f);
             }
         }
@@ -1980,7 +2029,7 @@ void SmartKeyAddon::onPostKeyEvent(KeyEvent &keyEvent) {
 
     const bool trace = isTraceActive();
     const std::string imName =
-        (trace && instance_ != nullptr) ? instance_->inputMethod(ic) : "";
+        trace ? hostInputMethod(ic) : "";
     const std::string chUtf8 =
         (trace && keyKind == SMARTKEY_KEY_CHAR && codepoint >= 0x20 &&
          codepoint != 0x7F)
@@ -2096,9 +2145,9 @@ void SmartKeyAddon::onCommitString(CommitStringEvent &commitEvent) {
                 f.txt = commitEvent.text();
                 f.s0 = snapshotSessionCompact(state->session());
                 const std::string imName =
-                    instance_ != nullptr ? instance_->inputMethod(ic) : "";
+                    hostInputMethod(ic);
                 emitTraceRecord(trace_, ic, state, appName, imName,
-                                monotonicNowMs(), f);
+                                hostNowMs(), f);
             }
         }
         return;
@@ -2121,9 +2170,9 @@ void SmartKeyAddon::onCommitString(CommitStringEvent &commitEvent) {
                 f.txt = commitEvent.text();
                 f.s0 = snapshotSessionCompact(state->session());
                 const std::string imName =
-                    instance_ != nullptr ? instance_->inputMethod(ic) : "";
+                    hostInputMethod(ic);
                 emitTraceRecord(trace_, ic, state, appName, imName,
-                                monotonicNowMs(), f);
+                                hostNowMs(), f);
             }
         }
         return;
@@ -2138,10 +2187,10 @@ void SmartKeyAddon::onCommitString(CommitStringEvent &commitEvent) {
         return;
     }
 
-    const uint64_t nowMs = monotonicNowMs();
+    const uint64_t nowMs = hostNowMs();
     const bool trace = isTraceActive();
     const std::string imName =
-        (trace && instance_ != nullptr) ? instance_->inputMethod(ic) : "";
+        trace ? hostInputMethod(ic) : "";
     const std::string &committed = commitEvent.text();
     const std::string boundaryUtf8 = encodeUtf8(state->pendingBoundaryCp());
     const std::size_t pos =
@@ -2253,7 +2302,7 @@ void SmartKeyAddon::onSurroundingTextUpdated(Event &event) {
         state->markClientMutated();
         return;
     }
-    const uint64_t nowMs = monotonicNowMs();
+    const uint64_t nowMs = hostNowMs();
     const auto &st = ic->surroundingText();
     const bool trace = isTraceActive();
     const std::string appName =
@@ -2262,7 +2311,7 @@ void SmartKeyAddon::onSurroundingTextUpdated(Event &event) {
         trace &&
         classifyProfile(ic, appName, nullptr) != SMARTKEY_PROFILE_BYPASS;
     const std::string imName =
-        (traceAllowed && instance_ != nullptr) ? instance_->inputMethod(ic) : "";
+        traceAllowed ? hostInputMethod(ic) : "";
 
     const DeleteCheckVerdict delVerdict =
         state->verifyPendingSurroundingDelete(st.text(), st.cursor(),

@@ -116,3 +116,31 @@ add_test(
     COMMAND addon_load_smoke "$<TARGET_FILE:smartkey>"
 )
 
+option(SMARTKEY_PROTOCOL_SIM_SANITIZE "Enable ASan/UBSan on protocol_sim test binary" OFF)
+add_executable(protocol_sim
+    tests/protocol_sim.cpp
+    src/smartkey-addon.cpp
+)
+add_dependencies(protocol_sim smartkey_ffi_build)
+target_include_directories(protocol_sim PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${SMARTKEY_ROOT}/crates/smartkey-ffi/include"
+)
+target_compile_definitions(protocol_sim PRIVATE
+    "SMARTKEY_TEST_ASSETS_DIR=\"${SMARTKEY_ROOT}/crates/smartkey-core/assets\""
+)
+target_compile_options(protocol_sim PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(protocol_sim PRIVATE
+    Fcitx5::Core
+    Fcitx5::Utils
+    Fcitx5::Config
+    "${SMARTKEY_FFI_LIB}"
+    pthread
+    dl
+    m
+)
+if(SMARTKEY_PROTOCOL_SIM_SANITIZE)
+    target_compile_options(protocol_sim PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -g)
+    target_link_options(protocol_sim PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -g)
+endif()
+add_test(NAME protocol_sim COMMAND protocol_sim)

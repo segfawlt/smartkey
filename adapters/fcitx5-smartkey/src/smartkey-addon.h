@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <fcntl.h>
 #include <filesystem>
+#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <memory>
@@ -1837,9 +1838,23 @@ FCITX_CONFIGURATION(
     Option<SmartKeyDiagnosticsConfig> diagnostics{this, "Diagnostics",
                                                   "Diagnostics"};)
 
+struct AddonHostHooks {
+    InputContextManager *icManager = nullptr;
+    std::function<uint64_t()> nowMs{};
+    std::function<uint64_t()> nowUsec{};
+    std::function<bool()> hasTimer{};
+    std::function<std::unique_ptr<EventSourceTime>(uint64_t delayUsec,
+                                                   std::function<void()> cb)>
+        scheduleTimer{};
+    std::function<std::string(InputContext *)> inputMethod{};
+    std::function<std::string(InputContext *)> inputMethodLangCode{};
+};
+
 class SmartKeyAddon final : public AddonInstance {
+    friend struct SmartKeyProtocolSimPeer;
+
 public:
-    explicit SmartKeyAddon(Instance *instance);
+    explicit SmartKeyAddon(Instance *instance, AddonHostHooks hooks = {});
     ~SmartKeyAddon() override;
 
     const Configuration *getConfig() const override;
@@ -1848,12 +1863,18 @@ public:
     void save() override;
 
 private:
+    uint64_t hostNowMs() const;
+    std::string hostInputMethod(InputContext *ic) const;
+    bool hasTimerSupport() const;
+    std::unique_ptr<EventSourceTime> scheduleHostTimer(
+        uint64_t delayUsec, std::function<void()> cb) const;
     void onKeyEvent(KeyEvent &keyEvent);
     void onPostKeyEvent(KeyEvent &keyEvent);
     void onCommitString(CommitStringEvent &commitEvent);
     void onUpdatePreedit(Event &event);
     void onSurroundingTextUpdated(Event &event);
     void focusOutContext(InputContext *ic);
+    void onInputContextDestroyed(InputContext *ic);
     void onInputContextReset(InputContext *ic);
     void onSwitchInputMethod(InputContext *ic);
     void resetContext(InputContext *ic, bool forLangSwitch = false);
@@ -1878,6 +1899,7 @@ private:
     void syncConfigFromEngine() const;
 
     Instance *instance_ = nullptr;
+    AddonHostHooks hooks_{};
     SmartKeyEngineHandle *engine_ = nullptr;
     mutable SmartKeyConfig config_{};
     FactoryFor<SmartKeyState> factory_;
