@@ -10,8 +10,8 @@ name = "smartkey-gui"
 path = "src/main.rs"
 
 [dependencies]
-smartkey-core = { path = "../smartkey-core" }
-smartkey-ui = { path = "../smartkey-ui" }
+smartkey-core = { path = "../smartkey-core", default-features = false, features = ["threaded-flush"] }
+smartkey-ui = { path = "../smartkey-ui", default-features = false, features = ["lang-latin", "lang-vi", "threaded-flush"] }
 iced = { version = "0.14.0", features = ["advanced", "smol", "svg"] }
 
 [profile.release]

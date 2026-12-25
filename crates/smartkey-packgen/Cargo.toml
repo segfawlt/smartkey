@@ -7,7 +7,7 @@ repository.workspace = true
 description = "Offline lexicon pack compiler, homograph linter, and ML trainers for SmartKey"
 
 [dependencies]
-smartkey-core = { path = "../smartkey-core", default-features = false, features = ["lang-latin", "neural-ctx", "lang-vi"] }
+smartkey-core = { path = "../smartkey-core", default-features = false, features = ["lang-latin", "neural-ctx", "lang-vi", "dev-tools"] }
 fst.workspace = true
 serde.workspace = true
 serde_json.workspace = true

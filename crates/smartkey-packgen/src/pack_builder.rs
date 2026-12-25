@@ -9,10 +9,9 @@ use fst::MapBuilder;
 use serde::Deserialize;
 use toml_edit::DocumentMut;
 
+use crate::fetch::{run_curl_to_path, validate_https_url};
 use crate::lint::{lint_proper_nouns, PROPER_NOUN_MIN_CASE_GAP};
-use smartkey_core::dict_fetch::{
-    run_curl_to_path, sha256_bytes, sha256_hex, sha256_reader_hex, validate_https_url,
-};
+use smartkey_core::dict_fetch::{sha256_bytes, sha256_hex, sha256_reader_hex};
 #[cfg(unix)]
 use smartkey_core::event_log::unix_o_nofollow;
 use smartkey_core::keyboard::ascii_letter_mask;

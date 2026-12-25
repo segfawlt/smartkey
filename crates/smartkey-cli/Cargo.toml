@@ -8,13 +8,14 @@ default-run = "smartkey"
 description = "Control CLI (`smartkey` / `smartkeyctl`) and maintainer corpus tools (`smartkey-dev`) for SmartKey"
 
 [features]
-default = ["bundled-en", "bundled-vi", "dev-tools"]
+default = ["bundled-en", "bundled-vi", "dev-tools", "threaded-flush"]
+threaded-flush = ["smartkey-core/threaded-flush", "smartkey-ui/threaded-flush"]
 lang-latin = ["smartkey-core/lang-latin", "smartkey-ui/lang-latin"]
 neural-ctx = ["smartkey-core/neural-ctx", "smartkey-ui/neural-ctx"]
 lang-vi = ["smartkey-core/lang-vi", "smartkey-ui/lang-vi"]
 bundled-en = ["smartkey-core/bundled-en", "smartkey-ui/bundled-en"]
 bundled-vi = ["smartkey-core/bundled-vi", "smartkey-ui/bundled-vi"]
-dev-tools = ["dep:smartkey-packgen"]
+dev-tools = ["dep:smartkey-packgen", "smartkey-core/dev-tools"]
 
 [[bin]]
 name = "smartkey"

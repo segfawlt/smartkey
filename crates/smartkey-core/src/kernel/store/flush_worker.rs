@@ -1,18 +1,53 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+#[cfg(feature = "threaded-flush")]
+use std::sync::{Condvar, Mutex};
+#[cfg(feature = "threaded-flush")]
 use std::thread::{self, JoinHandle};
 
 use super::state::{
     atomic_write_bytes, merge_learner_state_three_way, quarantine_corrupt_file, FileStamp,
     LearnerState,
 };
+#[cfg(feature = "threaded-flush")]
 use super::RuleStore;
 
+pub(super) fn flush_one_unlocked(
+    state_path: &Path,
+    base: &LearnerState,
+    local: &LearnerState,
+) -> io::Result<(LearnerState, Option<FileStamp>)> {
+    let disk = match fs::read(state_path) {
+        Ok(raw_bytes) if !raw_bytes.iter().all(|b| b.is_ascii_whitespace()) => {
+            match serde_json::from_slice::<LearnerState>(&raw_bytes) {
+                Ok(mut parsed) => {
+                    parsed.migrate_legacy_unfixed_unknowns();
+                    parsed.sanitize();
+                    parsed
+                }
+                Err(_) => {
+                    let _ = quarantine_corrupt_file(state_path, &raw_bytes, true);
+                    LearnerState::default()
+                }
+            }
+        }
+        Ok(_) => LearnerState::default(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => LearnerState::default(),
+        Err(e) => return Err(e),
+    };
+    let merged = merge_learner_state_three_way(base, local, &disk);
+    let bytes = serde_json::to_vec(&merged).map_err(io::Error::other)?;
+    atomic_write_bytes(state_path, &bytes)?;
+    let stamp = FileStamp::of(state_path);
+    Ok((merged, stamp))
+}
+
+#[cfg(feature = "threaded-flush")]
 #[derive(Default)]
 pub(super) struct CoalescedFlushState {
-    pub(super) pending_snapshot: Option<(LearnerState, LearnerState)>,
+    pub(super) pending_snapshot: Option<(Arc<LearnerState>, Arc<LearnerState>)>,
     last_merged: Option<(LearnerState, Option<FileStamp>)>,
     pub(super) dirty_gen: u64,
     pub(super) in_flight_gen: Option<u64>,
@@ -23,13 +58,16 @@ pub(super) struct CoalescedFlushState {
     pub(super) last_error: Option<String>,
 }
 
-pub(super) type FlushAttemptResult = std::thread::Result<io::Result<Option<(LearnerState, Option<FileStamp>)>>>;
+#[cfg(feature = "threaded-flush")]
+pub(super) type FlushAttemptResult =
+    std::thread::Result<io::Result<Option<(LearnerState, Option<FileStamp>)>>>;
 
+#[cfg(feature = "threaded-flush")]
 impl CoalescedFlushState {
     pub(super) fn finish_flush_generation(
         &mut self,
         target_gen: u64,
-        failed_snapshot: Option<(LearnerState, LearnerState)>,
+        failed_snapshot: Option<(Arc<LearnerState>, Arc<LearnerState>)>,
         result: FlushAttemptResult,
     ) {
         match result {
@@ -72,13 +110,14 @@ impl CoalescedFlushState {
 }
 
 /// Non-blocking coalescing background writer for `learner_state.json`.
-/// Guarantees deadlock-free lock ordering: `Mutex<CoalescedFlushState>` is NEVER held while
-/// acquiring `.smartkey.lock` or performing disk I/O.
+/// `Mutex<CoalescedFlushState>` is never held while acquiring `.smartkey.lock` or performing disk I/O.
+#[cfg(feature = "threaded-flush")]
 pub(super) struct FlushWorker {
     pub(super) shared: Arc<(Mutex<CoalescedFlushState>, Condvar)>,
     handle: Option<JoinHandle<()>>,
 }
 
+#[cfg(feature = "threaded-flush")]
 impl FlushWorker {
     pub(super) fn spawn(state_path: PathBuf, lock_path: Option<PathBuf>) -> io::Result<Self> {
         let shared = Arc::new((Mutex::new(CoalescedFlushState::default()), Condvar::new()));
@@ -123,7 +162,7 @@ impl FlushWorker {
                     if skip_stale {
                         return Ok(None);
                     }
-                    Self::flush_one_unlocked(&state_path, &base, &local).map(Some)
+                    flush_one_unlocked(&state_path, &base, &local).map(Some)
                 }));
 
                 let failed_snapshot = if matches!(&result, Ok(Err(_)) | Err(_)) {
@@ -150,32 +189,10 @@ impl FlushWorker {
         base: &LearnerState,
         local: &LearnerState,
     ) -> io::Result<(LearnerState, Option<FileStamp>)> {
-        let disk = match fs::read(state_path) {
-            Ok(raw_bytes) if !raw_bytes.iter().all(|b| b.is_ascii_whitespace()) => {
-                match serde_json::from_slice::<LearnerState>(&raw_bytes) {
-                    Ok(mut parsed) => {
-                        parsed.migrate_legacy_unfixed_unknowns();
-                        parsed.sanitize();
-                        parsed
-                    }
-                    Err(_) => {
-                        let _ = quarantine_corrupt_file(state_path, &raw_bytes, true);
-                        LearnerState::default()
-                    }
-                }
-            }
-            Ok(_) => LearnerState::default(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => LearnerState::default(),
-            Err(e) => return Err(e),
-        };
-        let merged = merge_learner_state_three_way(base, local, &disk);
-        let bytes = serde_json::to_vec(&merged).map_err(io::Error::other)?;
-        atomic_write_bytes(state_path, &bytes)?;
-        let stamp = FileStamp::of(state_path);
-        Ok((merged, stamp))
+        flush_one_unlocked(state_path, base, local)
     }
 
-    pub(super) fn enqueue(&self, base: LearnerState, local: LearnerState) -> u64 {
+    pub(super) fn enqueue(&self, base: Arc<LearnerState>, snapshot: Arc<LearnerState>) -> u64 {
         let (lock, cvar) = &*self.shared;
         let mut guard = match lock.lock() {
             Ok(g) => g,
@@ -188,7 +205,7 @@ impl FlushWorker {
             .take()
             .map(|(old_base, _)| old_base)
             .unwrap_or(base);
-        guard.pending_snapshot = Some((preserved_base, local));
+        guard.pending_snapshot = Some((preserved_base, snapshot));
         cvar.notify_all();
         gen
     }
@@ -214,8 +231,6 @@ impl FlushWorker {
         }
     }
 
-    /// Drains any pending snapshot synchronously while the caller already holds `.smartkey.lock`,
-    /// without blocking on `cvar.wait()` (preventing self-deadlock if the worker waits on `.smartkey.lock`).
     pub(super) fn drain_pending_unlocked(
         &self,
         state_path: &Path,
@@ -234,7 +249,7 @@ impl FlushWorker {
         let Some((base, local, target_gen)) = taken else {
             return Ok(None);
         };
-        let res = Self::flush_one_unlocked(state_path, &base, &local);
+        let res = flush_one_unlocked(state_path, &base, &local);
         let (lock, cvar) = &*self.shared;
         let mut guard = match lock.lock() {
             Ok(g) => g,
@@ -259,6 +274,7 @@ impl FlushWorker {
     }
 }
 
+#[cfg(feature = "threaded-flush")]
 impl Drop for FlushWorker {
     fn drop(&mut self) {
         {
@@ -273,5 +289,41 @@ impl Drop for FlushWorker {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(not(feature = "threaded-flush"))]
+pub(super) struct FlushWorker;
+
+#[cfg(not(feature = "threaded-flush"))]
+impl FlushWorker {
+    pub(super) fn spawn(_state_path: PathBuf, _lock_path: Option<PathBuf>) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "threaded-flush feature disabled",
+        ))
+    }
+
+    pub(super) fn flush_one_unlocked(
+        state_path: &Path,
+        base: &LearnerState,
+        local: &LearnerState,
+    ) -> io::Result<(LearnerState, Option<FileStamp>)> {
+        flush_one_unlocked(state_path, base, local)
+    }
+
+    pub(super) fn enqueue(&self, _base: Arc<LearnerState>, _snapshot: Arc<LearnerState>) -> u64 {
+        0
+    }
+
+    pub(super) fn flush_now(&self) -> io::Result<Option<(LearnerState, Option<FileStamp>)>> {
+        Ok(None)
+    }
+
+    pub(super) fn drain_pending_unlocked(
+        &self,
+        _state_path: &Path,
+    ) -> io::Result<Option<(LearnerState, Option<FileStamp>)>> {
+        Ok(None)
     }
 }

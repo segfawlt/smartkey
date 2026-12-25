@@ -10,7 +10,8 @@ description = "Panic-safe C ABI and mobile word-level FFI for SmartKey (fcitx5-l
 crate-type = ["rlib", "staticlib", "cdylib"]
 
 [features]
-default = ["bundled-en", "bundled-vi"]
+default = ["bundled-en", "bundled-vi", "threaded-flush"]
+threaded-flush = ["smartkey-core/threaded-flush"]
 lang-latin = ["smartkey-core/lang-latin"]
 neural-ctx = ["smartkey-core/neural-ctx"]
 lang-vi = ["smartkey-core/lang-vi"]

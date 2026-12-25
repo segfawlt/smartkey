@@ -823,6 +823,63 @@ fn merge_u64_max_three_way(
     out
 }
 
+fn merge_ring_buffer_three_way_by<T: Clone>(
+    base: &[T],
+    local: &[T],
+    disk: &[T],
+    cap: usize,
+    eq: impl Fn(&T, &T) -> bool,
+) -> Vec<T> {
+    let slice_eq = |a: &[T], b: &[T]| a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| eq(x, y));
+    let largest_overlap = |old: &[T], cur: &[T]| -> usize {
+        let max_k = old.len().min(cur.len());
+        (1..=max_k)
+            .rev()
+            .find(|&k| slice_eq(&old[old.len() - k..], &cur[..k]))
+            .unwrap_or(0)
+    };
+
+    let k_local = largest_overlap(base, local);
+    let local_added = &local[k_local..];
+
+    let k_disk = largest_overlap(base, disk);
+    let disk_added = &disk[k_disk..];
+
+    let mut out = disk.to_vec();
+    let shared_prefix = disk_added
+        .iter()
+        .zip(local_added.iter())
+        .take_while(|(a, b)| eq(a, b))
+        .count();
+    let unmerged_local = &local_added[shared_prefix..];
+    if !unmerged_local.is_empty() {
+        out.extend(unmerged_local.iter().cloned());
+    }
+    if out.len() > cap {
+        let excess = out.len() - cap;
+        out.drain(..excess);
+    }
+    out
+}
+
+pub fn merge_ring_buffer_three_way<T: PartialEq + Clone>(
+    base: &[T],
+    local: &[T],
+    disk: &[T],
+    cap: usize,
+) -> Vec<T> {
+    merge_ring_buffer_three_way_by(base, local, disk, cap, PartialEq::eq)
+}
+
+fn skipped_entry_eq(a: &SkippedEditEntry, b: &SkippedEditEntry) -> bool {
+    a.lang == b.lang
+        && a.prev_word == b.prev_word
+        && a.orig == b.orig
+        && a.fixed == b.fixed
+        && a.reason == b.reason
+        && a.count == b.count
+}
+
 /// Race-free 3-way merge of `LearnerState` (`base` -> `local` applied onto concurrent `disk`).
 /// Preserves external writes to disjoint keys and sanitizes any non-finite/negative motor entries.
 pub fn merge_learner_state_three_way(
@@ -999,19 +1056,19 @@ pub fn merge_learner_state_three_way(
         }
     }
 
-    if local.recent_events.len() > base.recent_events.len() {
-        for ev in &local.recent_events[base.recent_events.len()..] {
-            out.push_event(ev.clone());
-        }
-    }
-    if local.skipped_edits.len() > base.skipped_edits.len() {
-        for entry in &local.skipped_edits[base.skipped_edits.len()..] {
-            out.skipped_edits.push(entry.clone());
-        }
-        while out.skipped_edits.len() > MAX_RECENT_EVENTS {
-            out.skipped_edits.remove(0);
-        }
-    }
+    out.recent_events = merge_ring_buffer_three_way(
+        &base.recent_events,
+        &local.recent_events,
+        &disk.recent_events,
+        MAX_RECENT_EVENTS,
+    );
+    out.skipped_edits = merge_ring_buffer_three_way_by(
+        &base.skipped_edits,
+        &local.skipped_edits,
+        &disk.skipped_edits,
+        MAX_RECENT_EVENTS,
+        skipped_entry_eq,
+    );
 
     out.sanitize();
     out

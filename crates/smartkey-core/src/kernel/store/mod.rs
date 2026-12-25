@@ -12,6 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use toml_edit::DocumentMut;
 
@@ -27,9 +29,9 @@ pub use self::schema::{Preset, SettingDescriptor, SETTINGS_SCHEMA};
 pub(crate) use self::state::atomic_write_bytes;
 use self::state::{quarantine_corrupt_file, salvage_safety_flags_from_broken_toml, FileStamp};
 pub use self::state::{
-    merge_learner_state_three_way, BlockPair, ConfidenceTier, DiagnosticEvent, LearnerState,
-    PruneCandidate, PruneKinds, PruneOptions, PruneReport, RuleOrigin, RuleStat,
-    SkippedEditEntry, SpaceHabitStats, UndoResolution,
+    merge_learner_state_three_way, merge_ring_buffer_three_way, BlockPair, ConfidenceTier,
+    DiagnosticEvent, LearnerState, PruneCandidate, PruneKinds, PruneOptions, PruneReport,
+    RuleOrigin, RuleStat, SkippedEditEntry, SpaceHabitStats, UndoResolution,
 };
 
 pub const RECENT_WORD_CAP: usize = 512;
@@ -60,14 +62,25 @@ pub enum FlushPolicy {
 pub const MAX_TRACKED_SESSIONS: usize = 64;
 
 /// Per-window isolated runtime state for shields, session-scoped blocks, and decaying pair cooldowns.
-/// Slot `0` is reserved for direct `RuleStore` calls without an owning `SmartKeySession`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct SessionRuntimeSlot {
     pub session_shielded_words: BTreeSet<(String, String)>,
     pub session_blocked_pairs: BTreeSet<(String, String, String)>,
     pub pair_cooldowns: HashMap<(String, String, String), u32>,
     pub committed_word_seq: u32,
-    last_touch_seq: u64,
+    last_access_seq: AtomicU64,
+}
+
+impl Clone for SessionRuntimeSlot {
+    fn clone(&self) -> Self {
+        Self {
+            session_shielded_words: self.session_shielded_words.clone(),
+            session_blocked_pairs: self.session_blocked_pairs.clone(),
+            pair_cooldowns: self.pair_cooldowns.clone(),
+            committed_word_seq: self.committed_word_seq,
+            last_access_seq: AtomicU64::new(self.last_access_seq.load(Ordering::Relaxed)),
+        }
+    }
 }
 
 /// Never reads `$HOME` implicitly; paths are always injected by the host or kept in-memory.
@@ -91,21 +104,18 @@ pub struct RuleStore {
     state: LearnerState,
     active_lang: LangId,
     event_log: EventLog,
-    /// Session-scoped instant shields `(lang, lower_word)` for slot `0` (legacy direct `RuleStore` calls).
-    session_shielded_words: BTreeSet<(String, String)>,
-    session_blocked_pairs: BTreeSet<(String, String)>,
     /// Derived `O(1)` set of `(lang, lower_word)` shielded by `staged_undo_keep` intersected with `scoped_blocklist`.
     undo_shielded_words: BTreeSet<(String, String)>,
-    /// Currently active session slot ID for direct `RuleStore` mutations (`0` = global/legacy slot).
+    /// Currently active session slot ID for direct `RuleStore` mutations (`0` = default slot).
     active_session_id: u64,
-    /// Per-window isolated `SessionRuntimeSlot`s keyed by non-zero `session_id` (capped at `MAX_TRACKED_SESSIONS`).
+    /// Per-window isolated `SessionRuntimeSlot`s keyed by `session_id` (capped at `MAX_TRACKED_SESSIONS`).
     session_slots: BTreeMap<u64, SessionRuntimeSlot>,
-    /// Monotonic counter used for LRU eviction when `> MAX_TRACKED_SESSIONS` non-zero slots are active.
-    session_touch_counter: u64,
+    /// Monotonic counter used for LRU eviction when `> MAX_TRACKED_SESSIONS` slots are active.
+    access_clock: AtomicU64,
     /// Controls synchronous vs off-thread coalescing flushes for `learner_state.json`.
     flush_policy: FlushPolicy,
     /// Last synced baseline `LearnerState` used for 3-way merge when `FlushPolicy::Deferred` is active.
-    base_state: LearnerState,
+    base_state: Arc<LearnerState>,
     /// Background coalescing writer spawned lazily when `FlushPolicy::Deferred` is enabled on a file-backed store.
     flush_worker: Option<FlushWorker>,
     /// In-memory personal-word hit increments (`key -> (delta_hits, last_hit_epoch_ms)`), flushed lazily on reset/Drop.
@@ -114,10 +124,6 @@ pub struct RuleStore {
     pending_pack_notices: Vec<(String, String)>,
     /// RAM-only confirmed recent prose words (512-word LRU per language, preserved across reloads).
     recent_words: RecentWordCache,
-    /// Monotonic count of committed word boundaries in the active session/runtime.
-    committed_word_seq: u32,
-    /// In-memory decaying pair cooldowns for ambiguous 3rd-word undos `(typed_lower, rejected_lower) -> seq`.
-    pair_cooldowns: HashMap<(String, String), u32>,
 }
 
 impl Drop for RuleStore {
@@ -153,20 +159,16 @@ impl RuleStore {
             state: LearnerState::default(),
             active_lang: LangId::en(),
             event_log: EventLog::new(),
-            session_shielded_words: BTreeSet::new(),
-            session_blocked_pairs: BTreeSet::new(),
             undo_shielded_words: BTreeSet::new(),
             active_session_id: 0,
             session_slots: BTreeMap::new(),
-            session_touch_counter: 0,
+            access_clock: AtomicU64::new(0),
             flush_policy: FlushPolicy::Immediate,
-            base_state: LearnerState::default(),
+            base_state: Arc::new(LearnerState::default()),
             flush_worker: None,
             pending_personal_hits: BTreeMap::new(),
             pending_pack_notices: Vec::new(),
             recent_words: RecentWordCache::default(),
-            committed_word_seq: 0,
-            pair_cooldowns: HashMap::new(),
         }
     }
 
@@ -195,20 +197,16 @@ impl RuleStore {
             state: LearnerState::default(),
             active_lang: LangId::en(),
             event_log: EventLog::new(),
-            session_shielded_words: BTreeSet::new(),
-            session_blocked_pairs: BTreeSet::new(),
             undo_shielded_words: BTreeSet::new(),
             active_session_id: 0,
             session_slots: BTreeMap::new(),
-            session_touch_counter: 0,
+            access_clock: AtomicU64::new(0),
             flush_policy: FlushPolicy::Immediate,
-            base_state: LearnerState::default(),
+            base_state: Arc::new(LearnerState::default()),
             flush_worker: None,
             pending_personal_hits: BTreeMap::new(),
             pending_pack_notices: Vec::new(),
             recent_words: RecentWordCache::default(),
-            committed_word_seq: 0,
-            pair_cooldowns: HashMap::new(),
         })
     }
 
@@ -271,7 +269,7 @@ impl RuleStore {
         let migrated = state.migrate_legacy_unfixed_unknowns();
         let swept = state.prune_expired_staged(current_epoch_ms(), compiled.learning.staged_ttl_days);
         let last_state_stamp = FileStamp::of(&state_path);
-        let base_state = state.clone();
+        let base_state = Arc::new(state.clone());
 
         // Discover sibling `$XDG_CONFIG_HOME/fcitx5/conf/lotus.conf` relative to `rules_path`
         // (`$XDG_CONFIG_HOME/smartkey/rules.toml`) without reading `$HOME` implicitly.
@@ -317,20 +315,16 @@ impl RuleStore {
             state,
             active_lang: LangId::en(),
             event_log: EventLog::new(),
-            session_shielded_words: BTreeSet::new(),
-            session_blocked_pairs: BTreeSet::new(),
             undo_shielded_words: BTreeSet::new(),
             active_session_id: 0,
             session_slots: BTreeMap::new(),
-            session_touch_counter: 0,
+            access_clock: AtomicU64::new(0),
             flush_policy: FlushPolicy::Immediate,
             base_state,
             flush_worker: None,
             pending_personal_hits: BTreeMap::new(),
             pending_pack_notices: Vec::new(),
             recent_words: RecentWordCache::default(),
-            committed_word_seq: 0,
-            pair_cooldowns: HashMap::new(),
         };
         store.rebuild_undo_shielded_words();
         drop(_init_lock);
@@ -419,7 +413,7 @@ impl RuleStore {
             .filter(|lp| lp.exists())
             .and_then(FileStamp::of);
 
-        let base_state = state.clone();
+        let base_state = Arc::new(state.clone());
         let mut store = Self {
             rules_path: if rules_exists {
                 Some(rules_path.clone())
@@ -448,20 +442,16 @@ impl RuleStore {
             state,
             active_lang: LangId::en(),
             event_log: EventLog::new(),
-            session_shielded_words: BTreeSet::new(),
-            session_blocked_pairs: BTreeSet::new(),
             undo_shielded_words: BTreeSet::new(),
             active_session_id: 0,
             session_slots: BTreeMap::new(),
-            session_touch_counter: 0,
+            access_clock: AtomicU64::new(0),
             flush_policy: FlushPolicy::Immediate,
             base_state,
             flush_worker: None,
             pending_personal_hits: BTreeMap::new(),
             pending_pack_notices: Vec::new(),
             recent_words: RecentWordCache::default(),
-            committed_word_seq: 0,
-            pair_cooldowns: HashMap::new(),
         };
         store.state.sanitize();
         store.rebuild_undo_shielded_words();
@@ -554,40 +544,24 @@ impl RuleStore {
 
     pub fn bump_committed_word_seq(&mut self) {
         let sid = self.active_session_id;
-        if sid == 0 {
-            self.committed_word_seq = self.committed_word_seq.saturating_add(1);
-            if !self.pair_cooldowns.is_empty() {
-                let cur = self.committed_word_seq;
-                self.pair_cooldowns
-                    .retain(|_, &mut seq| cur.saturating_sub(seq) < 32);
-            }
-        } else {
-            let slot = self.slot_mut(sid);
-            slot.committed_word_seq = slot.committed_word_seq.saturating_add(1);
-            if !slot.pair_cooldowns.is_empty() {
-                let cur = slot.committed_word_seq;
-                slot.pair_cooldowns
-                    .retain(|_, &mut seq| cur.saturating_sub(seq) < 32);
-            }
+        let slot = self.slot_mut(sid);
+        slot.committed_word_seq = slot.committed_word_seq.saturating_add(1);
+        if !slot.pair_cooldowns.is_empty() {
+            let cur = slot.committed_word_seq;
+            slot.pair_cooldowns
+                .retain(|_, &mut seq| cur.saturating_sub(seq) < 32);
         }
     }
 
     pub fn record_pair_cooldown(&mut self, typed_lower: &str, rejected_lower: &str) {
         let sid = self.active_session_id;
-        if sid == 0 {
-            self.pair_cooldowns.insert(
-                (typed_lower.to_string(), rejected_lower.to_string()),
-                self.committed_word_seq,
-            );
-        } else {
-            let lang = self.active_lang.as_str().to_string();
-            let slot = self.slot_mut(sid);
-            let seq = slot.committed_word_seq;
-            slot.pair_cooldowns.insert(
-                (lang, typed_lower.to_string(), rejected_lower.to_string()),
-                seq,
-            );
-        }
+        let lang = self.active_lang.as_str().to_string();
+        let slot = self.slot_mut(sid);
+        let seq = slot.committed_word_seq;
+        slot.pair_cooldowns.insert(
+            (lang, typed_lower.to_string(), rejected_lower.to_string()),
+            seq,
+        );
     }
 
     pub fn pair_cooldown_penalty_for(&self, typed_lower: &str, candidate_lower: &str) -> f32 {
@@ -606,24 +580,11 @@ impl RuleStore {
         typed_lower: &str,
         candidate_lower: &str,
     ) -> f32 {
-        if session_id == 0 {
-            if self.pair_cooldowns.is_empty() {
-                return 0.0;
-            }
-            if let Some(&seq) = self
-                .pair_cooldowns
-                .get(&(typed_lower.to_string(), candidate_lower.to_string()))
-            {
-                let words_since_undo = self.committed_word_seq.saturating_sub(seq);
-                if words_since_undo < 32 {
-                    return -0.25 * 0.90_f32.powi(words_since_undo as i32);
-                }
-            }
-            return 0.0;
-        }
         let Some(slot) = self.session_slots.get(&session_id) else {
             return 0.0;
         };
+        let touch = self.access_clock.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        slot.last_access_seq.store(touch, Ordering::Relaxed);
         if slot.pair_cooldowns.is_empty() {
             return 0.0;
         }
@@ -640,7 +601,7 @@ impl RuleStore {
         0.0
     }
 
-    /// Sets the active session slot ID used by direct `RuleStore` mutation methods (`0` = global slot).
+    /// Sets the active session slot ID used by direct `RuleStore` mutation methods (`0` = default slot).
     pub fn set_active_session_id(&mut self, session_id: u64) {
         self.active_session_id = session_id;
     }
@@ -649,7 +610,7 @@ impl RuleStore {
         self.active_session_id
     }
 
-    /// Releases a non-zero `SessionRuntimeSlot` when a host window closes.
+    /// Releases a `SessionRuntimeSlot` when a host window closes.
     pub fn release_session(&mut self, session_id: u64) {
         if session_id == 0 {
             return;
@@ -662,7 +623,7 @@ impl RuleStore {
 
     /// Returns the number of currently tracked non-zero `SessionRuntimeSlot`s.
     pub fn active_session_slot_count(&self) -> usize {
-        self.session_slots.len()
+        self.session_slots.keys().filter(|&&id| id != 0).count()
     }
 
     /// Clones runtime shields/blocks/cooldowns from `from_session_id` into a fresh `to_session_id`.
@@ -670,36 +631,74 @@ impl RuleStore {
         if to_session_id == 0 || from_session_id == to_session_id {
             return;
         }
-        let cloned = if from_session_id == 0 {
-            return;
-        } else if let Some(src) = self.session_slots.get(&from_session_id) {
+        let cloned = if let Some(src) = self.session_slots.get(&from_session_id) {
             src.clone()
         } else {
             return;
         };
         let dst = self.slot_mut(to_session_id);
-        let touch = dst.last_touch_seq;
+        let touch = dst.last_access_seq.load(Ordering::Relaxed);
         *dst = cloned;
-        dst.last_touch_seq = touch;
+        dst.last_access_seq.store(touch, Ordering::Relaxed);
+    }
+
+    pub(super) fn touch_session_read(&self, session_id: u64) {
+        if let Some(slot) = self.session_slots.get(&session_id) {
+            let touch = self.access_clock.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+            slot.last_access_seq.store(touch, Ordering::Relaxed);
+        }
     }
 
     fn slot_mut(&mut self, session_id: u64) -> &mut SessionRuntimeSlot {
-        self.session_touch_counter = self.session_touch_counter.saturating_add(1);
-        let touch = self.session_touch_counter;
-        if !self.session_slots.contains_key(&session_id)
-            && self.session_slots.len() >= MAX_TRACKED_SESSIONS
+        let touch = self.access_clock.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        if session_id != 0
+            && !self.session_slots.contains_key(&session_id)
+            && self.active_session_slot_count() >= MAX_TRACKED_SESSIONS
         {
             if let Some((&oldest_id, _)) = self
                 .session_slots
                 .iter()
-                .min_by_key(|(_, s)| s.last_touch_seq)
+                .filter(|(&id, _)| id != 0)
+                .min_by_key(|(_, s)| s.last_access_seq.load(Ordering::Relaxed))
             {
                 self.session_slots.remove(&oldest_id);
             }
         }
         let slot = self.session_slots.entry(session_id).or_default();
-        slot.last_touch_seq = touch;
+        slot.last_access_seq.store(touch, Ordering::Relaxed);
         slot
+    }
+
+    /// Returns whether a background flush worker thread is active.
+    pub fn has_background_flush_worker(&self) -> bool {
+        #[cfg(feature = "threaded-flush")]
+        {
+            self.flush_worker.is_some()
+        }
+        #[cfg(not(feature = "threaded-flush"))]
+        {
+            false
+        }
+    }
+
+    /// Mutates passive `learner_state.json` fields without taking `.smartkey.lock` when `Deferred`
+    /// flush mode and a background worker are active at `lock_depth == 0`.
+    pub fn mutate_state_passive<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        if self.flush_policy == FlushPolicy::Deferred
+            && self.has_background_flush_worker()
+            && self.lock_depth == 0
+        {
+            let out = f(self);
+            let _ = self.flush_state();
+            out
+        } else {
+            self.with_file_lock(|this| {
+                this.sync_external_state_before_write();
+                let out = f(this);
+                let _ = this.flush_state();
+                out
+            })
+        }
     }
 
     /// Returns the active `FlushPolicy` for `learner_state.json`.
@@ -715,7 +714,7 @@ impl RuleStore {
         if policy == FlushPolicy::Immediate {
             let _ = self.flush_now();
             self.flush_worker.take();
-        } else if self.flush_worker.is_none() {
+        } else if cfg!(feature = "threaded-flush") && self.flush_worker.is_none() {
             if let Some(state_path) = self.state_path.clone() {
                 if let Ok(worker) = FlushWorker::spawn(state_path, self.lock_path.clone()) {
                     self.flush_worker = Some(worker);
@@ -745,7 +744,7 @@ impl RuleStore {
             merged_state.sanitize();
             let reconciled =
                 merge_learner_state_three_way(&self.base_state, &self.state, &merged_state);
-            self.base_state = merged_state;
+            self.base_state = Arc::new(merged_state);
             self.state = reconciled;
             self.last_state_stamp = merged_stamp;
             self.rebuild_undo_shielded_words();
@@ -941,21 +940,16 @@ impl RuleStore {
         self.add_session_word_shield_for_session(self.active_session_id, lang, lower_word);
     }
 
-    /// Adds a session-level word shield isolated to `session_id` (`0` = global legacy slot).
+    /// Adds a session-level word shield isolated to `session_id`.
     pub fn add_session_word_shield_for_session(
         &mut self,
         session_id: u64,
         lang: &str,
         lower_word: &str,
     ) {
-        if session_id == 0 {
-            self.session_shielded_words
-                .insert((lang.to_string(), lower_word.to_string()));
-        } else {
-            self.slot_mut(session_id)
-                .session_shielded_words
-                .insert((lang.to_string(), lower_word.to_string()));
-        }
+        self.slot_mut(session_id)
+            .session_shielded_words
+            .insert((lang.to_string(), lower_word.to_string()));
     }
 
     /// Adds an immediate session-level pair block.
@@ -977,15 +971,10 @@ impl RuleStore {
         typed_lower: &str,
         rejected_lower: &str,
     ) {
-        if session_id == 0 {
-            self.session_blocked_pairs
-                .insert((typed_lower.to_string(), rejected_lower.to_string()));
-        } else {
-            self.slot_mut(session_id).session_blocked_pairs.insert((
-                lang.to_string(),
-                typed_lower.to_string(),
-                rejected_lower.to_string(),
-            ));
-        }
+        self.slot_mut(session_id).session_blocked_pairs.insert((
+            lang.to_string(),
+            typed_lower.to_string(),
+            rejected_lower.to_string(),
+        ));
     }
 }

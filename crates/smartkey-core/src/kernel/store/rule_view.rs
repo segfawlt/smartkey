@@ -201,14 +201,11 @@ pub struct LangRuleView<'a> {
 
 impl RuleStore {
     pub fn view_for<'a>(&'a self, lang: &'a str) -> LangRuleView<'a> {
-        LangRuleView {
-            store: self,
-            lang,
-            session_id: self.active_session_id,
-        }
+        self.view_for_session(lang, self.active_session_id)
     }
 
     pub fn view_for_session<'a>(&'a self, lang: &'a str, session_id: u64) -> LangRuleView<'a> {
+        self.touch_session_read(session_id);
         LangRuleView {
             store: self,
             lang,
@@ -321,11 +318,7 @@ impl UserRuleView for LangRuleView<'_> {
 
     fn is_undo_shielded(&self, lower_word: &str) -> bool {
         let key = &(self.lang, lower_word) as &dyn StrPairKey;
-        if self.session_id == 0 {
-            if self.store.session_shielded_words.contains(key) {
-                return true;
-            }
-        } else if let Some(slot) = self.store.session_slots.get(&self.session_id) {
+        if let Some(slot) = self.store.session_slots.get(&self.session_id) {
             if slot.session_shielded_words.contains(key) {
                 return true;
             }
@@ -334,15 +327,7 @@ impl UserRuleView for LangRuleView<'_> {
     }
 
     fn is_pair_blocked(&self, typed_lower: &str, candidate_lower: &str) -> bool {
-        if self.session_id == 0 {
-            if self
-                .store
-                .session_blocked_pairs
-                .contains(&(typed_lower, candidate_lower) as &dyn StrPairKey)
-            {
-                return true;
-            }
-        } else if let Some(slot) = self.store.session_slots.get(&self.session_id) {
+        if let Some(slot) = self.store.session_slots.get(&self.session_id) {
             if slot
                 .session_blocked_pairs
                 .contains(&(self.lang, typed_lower, candidate_lower) as &dyn StrTripleKey)

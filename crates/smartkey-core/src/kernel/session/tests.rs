@@ -1484,3 +1484,72 @@ fn f05_filter_and_rerank_candidates_dedups_personal_word_case_variants() {
     assert_eq!(candidates[0].kind, MatchKind::ValidWord);
     assert_eq!(candidates.len(), 2);
 }
+
+#[cfg(feature = "bundled-en")]
+#[test]
+fn mobile_filter_and_rerank_orders_context_before_correction_and_respects_blocks() {
+    let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+    engine
+        .store_mut()
+        .add_correction(&LangId::en(), "teh", "thecorr");
+    engine
+        .store_mut()
+        .add_context_correction("in", "teh", "thectx");
+
+    let mut session = SmartKeySession::new();
+    for (idx, ch) in "in ".chars().enumerate() {
+        session.process_key(&mut engine, KeyInput::Char(ch), (idx as u64 + 1) * 10);
+    }
+    let mut candidates = Vec::new();
+    session.filter_and_rerank_candidates(&engine, "teh", &mut candidates);
+    assert_eq!(candidates.len(), 2);
+    assert_eq!(candidates[0].replacement, "thectx");
+    assert_eq!(candidates[0].kind, MatchKind::UserContextRule);
+    assert_eq!(candidates[0].score, 9.0);
+    assert_eq!(candidates[1].replacement, "thecorr");
+    assert_eq!(candidates[1].kind, MatchKind::UserCorrectionRule);
+    assert_eq!(candidates[1].score, 8.5);
+
+    engine.store_mut().add_permanent_block("teh", "thectx");
+    let mut after_ctx_block = Vec::new();
+    session.filter_and_rerank_candidates(&engine, "teh", &mut after_ctx_block);
+    assert_eq!(after_ctx_block.len(), 1);
+    assert_eq!(after_ctx_block[0].replacement, "thecorr");
+    assert_eq!(after_ctx_block[0].kind, MatchKind::UserCorrectionRule);
+
+    engine.store_mut().add_permanent_block("teh", "thecorr");
+    let mut after_both_blocked = Vec::new();
+    session.filter_and_rerank_candidates(&engine, "teh", &mut after_both_blocked);
+    assert!(after_both_blocked.is_empty());
+}
+
+#[cfg(feature = "bundled-en")]
+#[test]
+fn set_profile_resets_markdown_code_and_sentence_flags() {
+    let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+    engine
+        .store_mut()
+        .set_setting("settings.auto_capitalize_sentence", "true")
+        .unwrap();
+    let mut session = SmartKeySession::new();
+    session.set_profile(AppProfile::Chat);
+    for (idx, ch) in "`code ".chars().enumerate() {
+        session.process_key(&mut engine, KeyInput::Char(ch), (idx as u64 + 1) * 10);
+    }
+    assert!(session.in_markdown_code());
+    session.suppress_sentence_cap = true;
+    session.last_space_ms = Some(150);
+
+    session.set_profile(AppProfile::Prose);
+    assert!(!session.in_markdown_code());
+    assert!(session.at_sentence_start);
+    assert!(!session.suppress_sentence_cap);
+    assert_eq!(session.last_space_ms, None);
+
+    let mut buf = String::new();
+    for (idx, ch) in "teh ".chars().enumerate() {
+        let out = session.process_key(&mut engine, KeyInput::Char(ch), 500 + idx as u64 * 10);
+        apply_key_to_buffer(&mut buf, KeyInput::Char(ch), &out.action);
+    }
+    assert_eq!(buf, "The ");
+}

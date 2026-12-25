@@ -7,7 +7,9 @@ repository.workspace = true
 description = "Pure-Rust on-device PC autocorrect and deterministic backspace-learning engine"
 
 [features]
-default = ["bundled-en", "bundled-vi"]
+default = ["bundled-en", "bundled-vi", "threaded-flush"]
+threaded-flush = []
+dev-tools = []
 lang-latin = []
 neural-ctx = []
 lang-vi = []

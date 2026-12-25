@@ -83,7 +83,7 @@ pub(crate) fn current_euid() -> u32 {
 }
 
 #[cfg(unix)]
-pub(crate) fn ensure_private_owner_dir(dir: &Path) -> io::Result<()> {
+pub fn ensure_private_owner_dir(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     match fs::symlink_metadata(dir) {
         Ok(meta) => {

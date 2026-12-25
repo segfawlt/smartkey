@@ -7,7 +7,8 @@ repository.workspace = true
 description = "Shared UI-agnostic manager backend, domain types, and store operations for SmartKey TUI and GUI"
 
 [features]
-default = ["bundled-en", "bundled-vi"]
+default = ["bundled-en", "bundled-vi", "threaded-flush"]
+threaded-flush = ["smartkey-core/threaded-flush"]
 lang-latin = ["smartkey-core/lang-latin"]
 neural-ctx = ["smartkey-core/neural-ctx"]
 lang-vi = ["smartkey-core/lang-vi"]

@@ -12,7 +12,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 serde_json.workspace = true
-smartkey-core = { path = "../../crates/smartkey-core" }
+smartkey-core = { path = "../../crates/smartkey-core", default-features = false }
 smartkey-ffi = { path = "../../crates/smartkey-ffi" }
 smartkey-adapter-kit = { path = "../../crates/smartkey-adapter-kit" }
 

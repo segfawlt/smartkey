@@ -236,6 +236,10 @@ impl SmartKeySession {
             self.last_contiguous = None;
             self.context_ring.clear();
             self.lang_momentum.clear();
+            self.at_sentence_start = true;
+            self.suppress_sentence_cap = false;
+            self.in_markdown_code = false;
+            self.last_space_ms = None;
         }
         self.profile = profile;
     }

@@ -466,38 +466,42 @@ impl SmartKeySession {
         let lower = typed.to_lowercase();
         candidates.retain(|c| !view.is_pair_blocked(&lower, &c.replacement.to_lowercase()));
 
-        if let Some(prev) = self.prev_word.as_deref() {
-            if let Some(ctx_target) = view.lookup_context_rule(&prev.to_lowercase(), &lower) {
-                let ctx_lower = ctx_target.to_lowercase();
-                candidates.retain(|c| c.replacement.to_lowercase() != ctx_lower);
+        if let Some(corr) = view.lookup_correction(&lower) {
+            let corr_lower = corr.to_lowercase();
+            if !view.is_pair_blocked(&lower, &corr_lower) {
+                candidates.retain(|c| c.replacement.to_lowercase() != corr_lower);
                 candidates.insert(
                     0,
                     Candidate {
-                        replacement: ctx_target.to_string(),
-                        score: 9.0,
+                        replacement: corr.to_string(),
+                        score: 8.5,
                         edit_cost: 0.0,
                         freq: 255,
-                        bigram_boost: 1.0,
-                        kind: MatchKind::UserContextRule,
+                        bigram_boost: 0.0,
+                        kind: MatchKind::UserCorrectionRule,
                     },
                 );
             }
         }
 
-        if let Some(corr) = view.lookup_correction(&lower) {
-            let corr_lower = corr.to_lowercase();
-            candidates.retain(|c| c.replacement.to_lowercase() != corr_lower);
-            candidates.insert(
-                0,
-                Candidate {
-                    replacement: corr.to_string(),
-                    score: 8.5,
-                    edit_cost: 0.0,
-                    freq: 255,
-                    bigram_boost: 0.0,
-                    kind: MatchKind::UserCorrectionRule,
-                },
-            );
+        if let Some(prev) = self.prev_word.as_deref() {
+            if let Some(ctx_target) = view.lookup_context_rule(&prev.to_lowercase(), &lower) {
+                let ctx_lower = ctx_target.to_lowercase();
+                if !view.is_pair_blocked(&lower, &ctx_lower) {
+                    candidates.retain(|c| c.replacement.to_lowercase() != ctx_lower);
+                    candidates.insert(
+                        0,
+                        Candidate {
+                            replacement: ctx_target.to_string(),
+                            score: 9.0,
+                            edit_cost: 0.0,
+                            freq: 255,
+                            bigram_boost: 1.0,
+                            kind: MatchKind::UserContextRule,
+                        },
+                    );
+                }
+            }
         }
 
         for cand in candidates.iter_mut() {

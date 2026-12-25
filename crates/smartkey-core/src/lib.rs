@@ -12,9 +12,7 @@ pub use langs::vi::vi_telex;
 
 pub use casing::project_shorthand_case;
 pub use dict_fetch::{
-    create_exclusive_staging_file, download_https_verified_with_sidecar,
-    parse_sha256_checksum_text, sha256_bytes, sha256_hex, sha256_reader, sha256_reader_hex,
-    stage_local_file_exclusive, Sha256,
+    parse_sha256_checksum_text, sha256_bytes, sha256_hex, sha256_reader, sha256_reader_hex, Sha256,
 };
 pub use event_log::{
     default_config_dir, default_state_log_dir, parse_trace_filename_days, resolve_home_dir,

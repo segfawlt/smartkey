@@ -1,5 +1,6 @@
 //! Offline lexicon pack compiler, homograph linter, and ML trainers for SmartKey.
 
+pub mod fetch;
 pub mod lint;
 pub mod neural_train;
 pub mod pack_builder;

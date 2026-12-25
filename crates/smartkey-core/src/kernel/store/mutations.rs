@@ -35,8 +35,13 @@ impl RuleStore {
             this.sync_external_edits_before_write();
             this.sync_external_state_before_write();
             if this.parse_locked {
-                this.session_blocked_pairs
-                    .insert((typed_lower.to_string(), rejected_lower.to_string()));
+                let lang = this.active_lang.as_str().to_string();
+                let sid = this.active_session_id;
+                this.slot_mut(sid).session_blocked_pairs.insert((
+                    lang,
+                    typed_lower.to_string(),
+                    rejected_lower.to_string(),
+                ));
                 return Ok(());
             }
             let mut modified = false;
@@ -212,11 +217,14 @@ impl RuleStore {
     /// (without falling through to global English `personal_dict`), preventing English homographs
     /// from blocking Vietnamese Telex typo rescue unless explicitly added under `[lang.vi]`.
     pub fn is_lang_only_personal_word(&self, lang: &str, lower_word: &str) -> bool {
-        if self
-            .session_shielded_words
-            .contains(&(lang.to_string(), lower_word.to_string()))
-        {
-            return true;
+        if let Some(slot) = self.session_slots.get(&self.active_session_id) {
+            self.touch_session_read(self.active_session_id);
+            if slot
+                .session_shielded_words
+                .contains(&(lang.to_string(), lower_word.to_string()))
+            {
+                return true;
+            }
         }
         self.compiled
             .lang_personal_dict
@@ -271,14 +279,18 @@ impl RuleStore {
         self.with_file_lock(|this| {
             this.sync_external_edits_before_write();
             this.sync_external_state_before_write();
+            let sid = this.active_session_id;
             if this.parse_locked {
-                this.session_shielded_words
+                this.slot_mut(sid)
+                    .session_shielded_words
                     .insert((lang.as_str().to_string(), word_lower));
                 return Ok(());
             }
             if stage != "undo_keep_2x" {
-                this.session_shielded_words
-                    .remove(&(lang.as_str().to_string(), word_lower.clone()));
+                if let Some(slot) = this.session_slots.get_mut(&sid) {
+                    slot.session_shielded_words
+                        .remove(&(lang.as_str().to_string(), word_lower.clone()));
+                }
             }
             let origin = Self::origin_for_personal_stage(stage);
             let stat_key = Self::stat_key_word(lang.as_str(), &word_lower);
@@ -569,10 +581,7 @@ impl RuleStore {
     /// manually edits `word_lower` into a different word.
     pub fn clear_undo_shield(&mut self, lang: &LangId, word_lower: &str) {
         let sid = self.active_session_id;
-        if sid == 0 {
-            self.session_shielded_words
-                .remove(&(lang.as_str().to_string(), word_lower.to_string()));
-        } else if let Some(slot) = self.session_slots.get_mut(&sid) {
+        if let Some(slot) = self.session_slots.get_mut(&sid) {
             slot.session_shielded_words
                 .remove(&(lang.as_str().to_string(), word_lower.to_string()));
         }
@@ -1419,7 +1428,6 @@ impl RuleStore {
 
     fn remove_blocklist_pair_entry(&mut self, typed_l: &str, rejected_l: &str) -> bool {
         let pair = (typed_l.to_string(), rejected_l.to_string());
-        self.session_blocked_pairs.remove(&pair);
         for slot in self.session_slots.values_mut() {
             slot.session_blocked_pairs
                 .retain(|(_, t, r)| !(t == typed_l && r == rejected_l));
@@ -1480,7 +1488,6 @@ impl RuleStore {
             .keys()
             .any(|k| k.contains(&word_mid))
         {
-            self.session_shielded_words.retain(|(_, w)| w != typed_l);
             for slot in self.session_slots.values_mut() {
                 slot.session_shielded_words.retain(|(_, w)| w != typed_l);
             }

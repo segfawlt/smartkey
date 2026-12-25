@@ -82,7 +82,7 @@ impl RuleStore {
                             &self.state,
                             &fresh_state,
                         );
-                        self.base_state = fresh_state;
+                        self.base_state = std::sync::Arc::new(fresh_state);
                         self.state = merged;
                         self.rebuild_undo_shielded_words();
                         self.last_state_stamp = current_stamp;
@@ -102,10 +102,10 @@ impl RuleStore {
                 self.last_state_stamp = current_stamp;
             }
             Err(_) if current_stamp.is_none() => {
-                // External deletion of `learner_state.json`: reset in-memory state cleanly.
                 self.state = LearnerState::default();
-                self.base_state = LearnerState::default();
+                self.base_state = std::sync::Arc::new(LearnerState::default());
                 self.last_state_stamp = None;
+                self.rebuild_undo_shielded_words();
             }
             Err(_) => {}
         }
@@ -183,7 +183,7 @@ impl RuleStore {
                                 &self.state,
                                 &fresh_state,
                             );
-                            self.base_state = fresh_state;
+                            self.base_state = std::sync::Arc::new(fresh_state);
                             self.state = merged;
                             self.rebuild_undo_shielded_words();
                             self.last_state_stamp = current_stamp;
@@ -198,9 +198,10 @@ impl RuleStore {
                     self.last_state_stamp = current_stamp;
                 }
                 Err(_) if current_stamp.is_none() => {
-                    // External deletion of `learner_state.json`: reset in-memory state cleanly.
                     self.state = LearnerState::default();
+                    self.base_state = std::sync::Arc::new(LearnerState::default());
                     self.last_state_stamp = None;
+                    self.rebuild_undo_shielded_words();
                 }
                 Err(_) => {}
             }
@@ -761,13 +762,11 @@ impl RuleStore {
         self.state.sanitize();
         if self.flush_policy == FlushPolicy::Deferred && self.lock_depth == 0 {
             if let Some(worker) = self.flush_worker.as_ref() {
-                let base = std::mem::replace(&mut self.base_state, self.state.clone());
-                worker.enqueue(base, self.state.clone());
+                let snapshot = std::sync::Arc::new(self.state.clone());
+                let base = std::mem::replace(&mut self.base_state, std::sync::Arc::clone(&snapshot));
+                worker.enqueue(base, snapshot);
                 return Ok(());
             }
-        }
-        if self.flush_policy == FlushPolicy::Deferred && self.lock_depth > 0 {
-            let _ = self.flush_now();
         }
         self.with_file_lock(|this| {
             if let Some(path) = this.state_path.as_ref().cloned() {
@@ -776,14 +775,14 @@ impl RuleStore {
                         FlushWorker::flush_one_unlocked(&path, &this.base_state, &this.state)?;
                     merged.sanitize();
                     this.state = merged.clone();
-                    this.base_state = merged;
+                    this.base_state = std::sync::Arc::new(merged);
                     this.last_state_stamp = stamp;
                     this.rebuild_undo_shielded_words();
                 } else {
                     let json = serde_json::to_vec(&this.state).map_err(io::Error::other)?;
                     atomic_write_bytes(&path, &json)?;
                     this.last_state_stamp = FileStamp::of(&path);
-                    this.base_state = this.state.clone();
+                    this.base_state = std::sync::Arc::new(this.state.clone());
                 }
             }
             Ok(())
@@ -801,11 +800,10 @@ impl RuleStore {
         applied: &str,
         kind: MatchKind,
     ) {
-        self.with_file_lock(|this| {
-            if !this.should_flush_passive_state() {
-                return;
-            }
-            this.sync_external_state_before_write();
+        if !self.should_flush_passive_state() {
+            return;
+        }
+        self.mutate_state_passive(|this| {
             this.record_rule_hit_from_autocorrect(prev_word, typed, applied, kind);
             let key = format!("{}->{}", typed.to_lowercase(), applied.to_lowercase());
             let total_count = {
@@ -821,16 +819,14 @@ impl RuleStore {
             };
             this.record_event_only(&ev);
             this.state.push_event(ev);
-            let _ = this.flush_state();
         });
     }
 
     pub fn log_backspace_undo(&mut self, typed: &str, rejected: &str, resolution: UndoResolution) {
-        self.with_file_lock(|this| {
-            if !this.should_flush_passive_state() {
-                return;
-            }
-            this.sync_external_state_before_write();
+        if !self.should_flush_passive_state() {
+            return;
+        }
+        self.mutate_state_passive(|this| {
             let key = format!("{}->{}", typed.to_lowercase(), rejected.to_lowercase());
             let undo_count = {
                 let e = this.state.undo_counts.entry(key).or_insert(0);
@@ -848,7 +844,6 @@ impl RuleStore {
                 this.record_event_only(&ev);
             }
             this.state.push_event(ev);
-            let _ = this.flush_state();
         });
     }
 
@@ -860,11 +855,10 @@ impl RuleStore {
         rejected: &str,
         resolution: UndoResolution,
     ) {
-        self.with_file_lock(|this| {
-            if !this.should_flush_passive_state() {
-                return;
-            }
-            this.sync_external_state_before_write();
+        if !self.should_flush_passive_state() {
+            return;
+        }
+        let pending_ev = self.mutate_state_passive(|this| {
             let mut resolved_count = None;
             if let Some(DiagnosticEvent::BackspaceUndo {
                 typed: t,
@@ -886,31 +880,52 @@ impl RuleStore {
                 }
             }
             if let Some(undo_count) = resolved_count {
-                let _ = this.flush_state();
+                Some(DiagnosticEvent::BackspaceUndo {
+                    typed: typed.to_string(),
+                    rejected: rejected.to_string(),
+                    resolution,
+                    undo_count,
+                })
+            } else {
+                let key = format!("{}->{}", typed.to_lowercase(), rejected.to_lowercase());
+                let undo_count = {
+                    let e = this.state.undo_counts.entry(key).or_insert(0);
+                    *e = e.saturating_add(1);
+                    *e
+                };
                 let ev = DiagnosticEvent::BackspaceUndo {
                     typed: typed.to_string(),
                     rejected: rejected.to_string(),
                     resolution,
                     undo_count,
                 };
-                this.record_event_only(&ev);
-                return;
+                this.state.push_event(ev.clone());
+                Some(ev)
             }
-            this.log_backspace_undo(typed, rejected, resolution);
         });
+        if let Some(ev) = pending_ev {
+            if !matches!(
+                ev,
+                DiagnosticEvent::BackspaceUndo {
+                    resolution: UndoResolution::Triggered,
+                    ..
+                }
+            ) {
+                self.record_event_only(&ev);
+            }
+        }
     }
 
     pub fn record_space_habit(&mut self, habit: SpaceHabitKind) -> u32 {
-        self.with_file_lock(|this| {
-            if !this.should_flush_passive_state() {
-                return match habit {
-                    SpaceHabitKind::MissedSpace => this.state.space_habits.missed_space,
-                    SpaceHabitKind::LateSpace => this.state.space_habits.late_space,
-                    SpaceHabitKind::EarlySpace => this.state.space_habits.early_space,
-                    SpaceHabitKind::ExtraSpace => this.state.space_habits.extra_space,
-                };
-            }
-            this.sync_external_state_before_write();
+        if !self.should_flush_passive_state() {
+            return match habit {
+                SpaceHabitKind::MissedSpace => self.state.space_habits.missed_space,
+                SpaceHabitKind::LateSpace => self.state.space_habits.late_space,
+                SpaceHabitKind::EarlySpace => self.state.space_habits.early_space,
+                SpaceHabitKind::ExtraSpace => self.state.space_habits.extra_space,
+            };
+        }
+        self.mutate_state_passive(|this| {
             let slot = match habit {
                 SpaceHabitKind::MissedSpace => &mut this.state.space_habits.missed_space,
                 SpaceHabitKind::LateSpace => &mut this.state.space_habits.late_space,
@@ -918,23 +933,18 @@ impl RuleStore {
                 SpaceHabitKind::ExtraSpace => &mut this.state.space_habits.extra_space,
             };
             *slot = slot.saturating_add(1);
-            let count = *slot;
-            let _ = this.flush_state();
-            count
+            *slot
         })
     }
 
     pub fn record_space_fix_undo(&mut self) -> u32 {
-        self.with_file_lock(|this| {
-            if !this.should_flush_passive_state() {
-                return this.state.space_habits.space_fix_undos;
-            }
-            this.sync_external_state_before_write();
+        if !self.should_flush_passive_state() {
+            return self.state.space_habits.space_fix_undos;
+        }
+        self.mutate_state_passive(|this| {
             let slot = &mut this.state.space_habits.space_fix_undos;
             *slot = slot.saturating_add(1);
-            let count = *slot;
-            let _ = this.flush_state();
-            count
+            *slot
         })
     }
 
@@ -946,11 +956,10 @@ impl RuleStore {
         if orig_t.is_empty() || fixed_t.is_empty() || orig_t == fixed_t {
             return;
         }
-        self.with_file_lock(|this| {
-            if !this.should_flush_passive_state() {
-                return;
-            }
-            this.sync_external_state_before_write();
+        if !self.should_flush_passive_state() {
+            return;
+        }
+        self.mutate_state_passive(|this| {
             let key = if orig_l == fixed_l {
                 format!("{orig_t}->{fixed_t}")
             } else {
@@ -969,7 +978,6 @@ impl RuleStore {
             };
             this.record_event_only(&ev);
             this.state.push_event(ev);
-            let _ = this.flush_state();
         });
     }
 
@@ -988,8 +996,7 @@ impl RuleStore {
         if word_l.is_empty() {
             return;
         }
-        self.with_file_lock(|this| {
-            this.sync_external_state_before_write();
+        self.mutate_state_passive(|this| {
             let total_count = {
                 let e = this
                     .state
@@ -1008,7 +1015,6 @@ impl RuleStore {
             };
             this.record_event_only(&ev);
             this.state.push_event(ev);
-            let _ = this.flush_state();
         });
     }
 

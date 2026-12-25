@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use smartkey_core::dict_fetch::{sha256_hex, sha256_reader_hex};
+use smartkey_core::store::merge_ring_buffer_three_way;
 use smartkey_core::{
-    merge_learner_state_three_way, FlushPolicy, LearnerState, Preset, RuleStore,
-    UserRuleView,
+    merge_learner_state_three_way, DiagnosticEvent, FlushPolicy, LearnerState, MatchKind, Preset,
+    RuleStore, UserRuleView, MAX_TRACKED_SESSIONS,
 };
 
 static NONCE: AtomicU64 = AtomicU64::new(1);
@@ -241,4 +242,221 @@ fn stress_transient_chmod_000_preserves_state_and_recovers() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn make_applied(idx: u32) -> DiagnosticEvent {
+    DiagnosticEvent::AutocorrectApplied {
+        typed: format!("t{idx}"),
+        applied: format!("a{idx}"),
+        kind: MatchKind::UserCorrectionRule,
+        total_count: idx,
+    }
+}
+
+#[test]
+fn rf1_ring_buffer_three_way_merge_capped_and_idempotent() {
+    let base: Vec<DiagnosticEvent> = (0..256).map(make_applied).collect();
+    let mut local = base.clone();
+    local.drain(..3);
+    local.push(make_applied(256));
+    local.push(make_applied(257));
+    local.push(make_applied(258));
+
+    let mut disk = base.clone();
+    disk.drain(..2);
+    disk.push(make_applied(900));
+    disk.push(make_applied(901));
+
+    let merged = merge_ring_buffer_three_way(&base, &local, &disk, 256);
+    assert_eq!(merged.len(), 256);
+    assert!(merged.contains(&make_applied(900)));
+    assert!(merged.contains(&make_applied(901)));
+    assert!(merged.contains(&make_applied(256)));
+    assert!(merged.contains(&make_applied(257)));
+    assert!(merged.contains(&make_applied(258)));
+
+    let idem = merge_ring_buffer_three_way(&base, &local, &local, 256);
+    assert_eq!(idem, local);
+
+    let p_base = vec![make_applied(0), make_applied(1)];
+    let p_local = vec![
+        make_applied(0),
+        make_applied(1),
+        make_applied(10),
+        make_applied(12),
+    ];
+    let p_disk = vec![
+        make_applied(0),
+        make_applied(1),
+        make_applied(10),
+        make_applied(11),
+    ];
+    let p_merged = merge_ring_buffer_three_way(&p_base, &p_local, &p_disk, 256);
+    assert_eq!(
+        p_merged,
+        vec![
+            make_applied(0),
+            make_applied(1),
+            make_applied(10),
+            make_applied(11),
+            make_applied(12),
+        ]
+    );
+    let p_sub_local = vec![make_applied(0), make_applied(1), make_applied(10)];
+    assert_eq!(
+        merge_ring_buffer_three_way(&p_base, &p_sub_local, &p_disk, 256),
+        p_disk
+    );
+
+    let roll_base: Vec<DiagnosticEvent> = (0..256).map(make_applied).collect();
+    let roll_local: Vec<DiagnosticEvent> = (256..512).map(make_applied).collect();
+    let roll_disk: Vec<DiagnosticEvent> = (512..768).map(make_applied).collect();
+    let roll_merged = merge_ring_buffer_three_way(&roll_base, &roll_local, &roll_disk, 256);
+    assert_eq!(roll_merged, roll_local);
+    assert_eq!(
+        merge_ring_buffer_three_way(&roll_base, &roll_local, &roll_local, 256),
+        roll_local
+    );
+
+    let rep_base = vec![make_applied(7), make_applied(7)];
+    let rep_local = vec![make_applied(7), make_applied(7), make_applied(7)];
+    let rep_merged = merge_ring_buffer_three_way(&rep_base, &rep_local, &rep_base, 256);
+    assert_eq!(rep_merged.len(), 3);
+
+    let empty_base: Vec<DiagnosticEvent> = Vec::new();
+    let empty_merged = merge_ring_buffer_three_way(
+        &empty_base,
+        &[make_applied(1)],
+        &[make_applied(1)],
+        256,
+    );
+    assert_eq!(empty_merged.len(), 1);
+}
+
+#[test]
+fn rf2_parse_locked_session_isolation_and_read_lru_survival() {
+    let dir = temp_dir("rf2_parse_locked");
+    let rules_path = dir.join("rules.toml");
+    let state_path = dir.join("learner_state.json");
+    fs::write(&rules_path, "[settings\nbroken = true").unwrap();
+
+    let mut store =
+        RuleStore::load_or_init(rules_path, state_path, Preset::Balanced).unwrap();
+    assert!(store.is_parse_locked());
+
+    store.set_active_session_id(10);
+    store.add_permanent_block("teh", "the");
+    assert!(store.view_for_session("en", 10).is_pair_blocked("teh", "the"));
+    assert!(!store.view_for_session("en", 20).is_pair_blocked("teh", "the"));
+    assert!(!store.view_for_session("en", 0).is_pair_blocked("teh", "the"));
+
+    store.set_active_session_id(0);
+    store.add_session_word_shield_for_session(1, "en", "hotwin");
+    assert!(store.view_for_session("en", 1).is_undo_shielded("hotwin"));
+
+    for sid in 2..=(MAX_TRACKED_SESSIONS as u64 + 2) {
+        let _ = store.view_for_session("en", 1);
+        store.add_session_word_shield_for_session(sid, "en", &format!("w{sid}"));
+    }
+    assert!(store.active_session_slot_count() <= MAX_TRACKED_SESSIONS);
+    assert!(
+        store.view_for_session("en", 1).is_undo_shielded("hotwin"),
+        "read-only view_for_session must refresh LRU recency"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn rf3_deferred_passive_log_non_blocking_under_flock_and_external_delete_reset() {
+    use std::fs::OpenOptions;
+    use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
+
+    let dir = temp_dir("rf3_deferred");
+    let rules_path = dir.join("rules.toml");
+    let state_path = dir.join("learner_state.json");
+    let lock_path = dir.join(".smartkey.lock");
+
+    let mut store =
+        RuleStore::load_or_init(rules_path.clone(), state_path.clone(), Preset::Balanced).unwrap();
+    store.set_flush_policy(FlushPolicy::Deferred);
+
+    store.add_permanent_block("teh", "the");
+    store
+        .state_mut()
+        .staged_undo_keep
+        .insert("en:teh->the".to_string(), 1);
+    store.flush_state().unwrap();
+    store.flush_now().unwrap();
+    assert!(store.view_for("en").is_undo_shielded("teh"));
+
+    let locked_ready = Arc::new(Barrier::new(2));
+    let locked_ready_t = Arc::clone(&locked_ready);
+    let lp = lock_path.clone();
+    let holder = thread::spawn(move || {
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lp)
+            .unwrap();
+        file.lock().unwrap();
+        locked_ready_t.wait();
+        thread::sleep(Duration::from_millis(250));
+    });
+
+    locked_ready.wait();
+    let t0 = Instant::now();
+    store.log_autocorrect_applied_with_context(
+        None,
+        "recieve",
+        "receive",
+        MatchKind::UserCorrectionRule,
+    );
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(80),
+        "Deferred passive log blocked for {elapsed:?}"
+    );
+
+    holder.join().unwrap();
+    store.flush_now().unwrap();
+
+    let saved = fs::read_to_string(&state_path).unwrap();
+    assert!(saved.contains("recieve->receive"));
+
+    fs::remove_file(&state_path).unwrap();
+    store.reload_if_modified();
+    assert!(store.state().applied_counts.is_empty());
+    assert!(store.state().staged_undo_keep.is_empty());
+    assert!(!store.view_for("en").is_undo_shielded("teh"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rf2b_unified_slot_zero_isolation_and_lang_scoping() {
+    let mut store = RuleStore::in_memory(Preset::Balanced);
+
+    store.add_session_word_shield_for_session(0, "en", "customzero");
+    store.add_session_pair_block_for_session(0, "en", "teh", "the");
+    store.add_session_word_shield_for_session(42, "en", "otherword");
+
+    assert!(store.view_for_session("en", 0).is_undo_shielded("customzero"));
+    assert!(!store.view_for_session("en", 42).is_undo_shielded("customzero"));
+    assert!(store.view_for_session("en", 42).is_undo_shielded("otherword"));
+    assert!(!store.view_for_session("en", 0).is_undo_shielded("otherword"));
+
+    assert!(store.view_for_session("en", 0).is_pair_blocked("teh", "the"));
+    assert!(
+        !store.view_for_session("vi", 0).is_pair_blocked("teh", "the"),
+        "slot 0 pair block must be language-scoped"
+    );
+    assert!(
+        !store.view_for_session("en", 42).is_pair_blocked("teh", "the"),
+        "slot 0 pair block must not leak into session 42"
+    );
 }

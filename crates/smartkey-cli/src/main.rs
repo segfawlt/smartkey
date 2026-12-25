@@ -16,6 +16,7 @@ use smartkey_core::{
     SmartKeySession, UndoResolution,
 };
 
+mod fetch;
 mod tui;
 
 /// Git state stamped at build time by `build.rs`: HEAD hash or tag (e.g.
@@ -3608,11 +3609,11 @@ fn cmd_dict(args: &[String]) -> CliResult {
                 )));
             } else if source.starts_with("https://") {
                 println!("Downloading {source}...");
-                smartkey_core::download_https_verified_with_sidecar(source, &user_dir, &prefix)
+                crate::fetch::download_https_verified_with_sidecar(source, &user_dir, &prefix)
                     .map_err(CliError::Runtime)?
             } else {
                 let src_path = PathBuf::from(source);
-                smartkey_core::stage_local_file_exclusive(&src_path, &user_dir, &prefix)
+                crate::fetch::stage_local_file_exclusive(&src_path, &user_dir, &prefix)
                     .map_err(CliError::Runtime)?
             };
 
@@ -3680,7 +3681,7 @@ fn cmd_dict(args: &[String]) -> CliResult {
             let prefix = format!("{lang}.skdict");
 
             let staged_path =
-                smartkey_core::download_https_verified_with_sidecar(&url, &user_dir, &prefix)
+                crate::fetch::download_https_verified_with_sidecar(&url, &user_dir, &prefix)
                     .map_err(|err| {
                         CliError::Runtime(format!(
                             "could not download verified pack from {url}: {err} (you can manually place {lang}.skdict in {})",
