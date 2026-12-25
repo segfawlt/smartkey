@@ -532,6 +532,71 @@ SmartKeyTurnResult smartkey_session_step_turn(
 
 void smartkey_turn_result_free(SmartKeyTurnResult result);
 
+typedef struct SmartKeyFlightEvent {
+    uint64_t ctx_id;
+    const char* app_utf8;
+    const char* frontend_utf8;
+    const char* im_utf8;
+    const char* ev_utf8;
+    const char* out_utf8;
+    bool has_code;
+    uint32_t code;
+    const char* ch_utf8;
+    bool has_del;
+    uint32_t del;
+    const char* txt_utf8;
+    const char* s0_utf8;
+    const char* s1_utf8;
+} SmartKeyFlightEvent;
+
+/*
+ * Fallible structured flight-recorder write. Fails closed (returns false) on NULL/poisoned
+ * recorder, NULL event, invalid UTF-8 in any non-NULL string field, or I/O/symlink errors.
+ */
+bool smartkey_flight_recorder_try_record(
+    SmartKeyFlightRecorderHandle* recorder,
+    const SmartKeyFlightEvent* event
+);
+
+/* Closes any open flight-recorder file descriptor without freeing the handle. */
+void smartkey_flight_recorder_close(SmartKeyFlightRecorderHandle* recorder);
+
+/*
+ * Checks whether `word_utf8` is known for `lang_utf8` (personal word list, VI dict/slang
+ * when `lang_utf8 == "vi"`, or loaded lexicon pack with dialect enforcement for `"en"`).
+ */
+bool smartkey_engine_is_known_word_for_lang(
+    const SmartKeyEngineHandle* engine,
+    const char* lang_utf8,
+    const char* word_utf8,
+    uint8_t* out_freq
+);
+
+/* Session-scoped pair-block check respecting session language and session ID. */
+bool smartkey_session_is_pair_blocked(
+    const SmartKeySessionHandle* session,
+    const SmartKeyEngineHandle* engine,
+    const char* typed_utf8,
+    const char* candidate_utf8
+);
+
+/* Session-scoped personal-word check respecting session language and session ID. */
+bool smartkey_session_is_personal_word(
+    const SmartKeySessionHandle* session,
+    const SmartKeyEngineHandle* engine,
+    const char* word_utf8
+);
+
+/*
+ * Reads the session's stateful `AdapterTurnRunner` active preedit UTF-8 string into `out_buf`.
+ * Returns 0 when empty, NULL, or poisoned; writes at most `out_cap - 1` bytes on a UTF-8 boundary.
+ */
+uint32_t smartkey_session_get_turn_preedit(
+    const SmartKeySessionHandle* session,
+    char* out_buf,
+    size_t out_cap
+);
+
 #ifdef __cplusplus
 }
 #endif

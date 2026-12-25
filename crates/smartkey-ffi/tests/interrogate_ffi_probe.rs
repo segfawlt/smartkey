@@ -201,3 +201,87 @@ fn probe_ffi_null_invalid_utf8_and_fail_closed() {
         smartkey_engine_free(eng);
     }
 }
+
+#[test]
+fn rf3_window_title_reason_and_symlink_flight_recorder_rejected() {
+    unsafe {
+        let eng = smartkey_engine_new(ptr::null(), ptr::null(), SMARTKEY_PRESET_BALANCED);
+        assert!(!eng.is_null());
+
+        let empty = CString::new("").unwrap();
+        let kitty = CString::new("kitty").unwrap();
+        let mut reason: *const std::ffi::c_char = ptr::null();
+        let prof = smartkey_engine_classify_field_and_app_with_reason(
+            eng,
+            SMARTKEY_FIELD_HINT_NONE,
+            empty.as_ptr(),
+            kitty.as_ptr(),
+            &mut reason,
+        );
+        assert_eq!(prof, SMARTKEY_PROFILE_BYPASS);
+        assert!(!reason.is_null());
+        assert_eq!(CStr::from_ptr(reason).to_str().unwrap(), "program-list");
+
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "smartkey_ffi_rf3_sym_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let target = dir.join("real.jsonl");
+            std::fs::write(&target, "").unwrap();
+            let link = dir.join("trace.jsonl");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+
+            let c_link = CString::new(link.to_str().unwrap()).unwrap();
+            let rec = smartkey_flight_recorder_new(c_link.as_ptr());
+            assert!(!rec.is_null());
+
+            let c_ev = CString::new("key").unwrap();
+            let c_app = CString::new("kate").unwrap();
+            let c_det = CString::new("rf3").unwrap();
+            assert!(!smartkey_flight_recorder_record(
+                rec,
+                c_ev.as_ptr(),
+                1,
+                c_app.as_ptr(),
+                SMARTKEY_PROFILE_PROSE,
+                b'a' as u32,
+                c_det.as_ptr(),
+            ));
+
+            let ev = SmartKeyFlightEvent {
+                ctx_id: 1,
+                app_utf8: c_app.as_ptr(),
+                frontend_utf8: c_ev.as_ptr(),
+                im_utf8: c_ev.as_ptr(),
+                ev_utf8: c_ev.as_ptr(),
+                out_utf8: c_ev.as_ptr(),
+                has_code: true,
+                code: b'a' as u32,
+                ch_utf8: ptr::null(),
+                has_del: false,
+                del: 0,
+                txt_utf8: ptr::null(),
+                s0_utf8: c_det.as_ptr(),
+                s1_utf8: ptr::null(),
+            };
+            assert!(!smartkey_flight_recorder_try_record(rec, &ev));
+
+            // Invalid UTF-8 in try_record must also fail closed.
+            let bad_utf8: [u8; 3] = [0xFF, 0xFE, 0x00];
+            let bad_ev = SmartKeyFlightEvent {
+                app_utf8: bad_utf8.as_ptr() as *const std::ffi::c_char,
+                ..ev
+            };
+            assert!(!smartkey_flight_recorder_try_record(rec, &bad_ev));
+
+            smartkey_flight_recorder_free(rec);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        smartkey_engine_free(eng);
+    }
+}

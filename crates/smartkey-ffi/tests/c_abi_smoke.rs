@@ -455,3 +455,286 @@ fn rf5_ffi_v2_fail_closed_and_additive_surface() {
         smartkey_engine_free(eng);
     }
 }
+
+#[test]
+fn rf2_stateful_turn_and_additive_v2_abi() {
+    unsafe {
+        let eng = smartkey_engine_new(ptr::null(), ptr::null(), SMARTKEY_PRESET_BALANCED);
+        assert!(!eng.is_null());
+        let sess = smartkey_session_new();
+        assert!(!sess.is_null());
+
+        let read_turn_preedit = |s: *const SmartKeySessionHandle| -> String {
+            let mut buf = [0 as std::ffi::c_char; 128];
+            let n = smartkey_session_get_turn_preedit(s, buf.as_mut_ptr(), buf.len());
+            if n == 0 {
+                String::new()
+            } else {
+                let bytes = std::slice::from_raw_parts(buf.as_ptr() as *const u8, n as usize);
+                std::str::from_utf8(bytes).unwrap().to_string()
+            }
+        };
+
+        let caps = SmartKeyHostCaps {
+            supports_preedit: true,
+            supports_surrounding_text: true,
+        };
+
+        // 1. Seed active_preedit_utf8, then pass NULL across turns -> preserved statefully until boundary space clears.
+        let seeded = CString::new("te").unwrap();
+        let r1 = smartkey_session_step_turn(
+            sess,
+            eng,
+            SMARTKEY_KEY_CHAR,
+            b't' as u32,
+            100,
+            caps,
+            ptr::null(),
+            seeded.as_ptr(),
+        );
+        smartkey_turn_result_free(r1);
+        let r2 = smartkey_session_step_turn(
+            sess,
+            eng,
+            SMARTKEY_KEY_CHAR,
+            b'e' as u32,
+            110,
+            caps,
+            ptr::null(),
+            ptr::null(),
+        );
+        smartkey_turn_result_free(r2);
+        let r3 = smartkey_session_step_turn(
+            sess,
+            eng,
+            SMARTKEY_KEY_CHAR,
+            b'h' as u32,
+            120,
+            caps,
+            ptr::null(),
+            ptr::null(),
+        );
+        smartkey_turn_result_free(r3);
+        let mid_pre = read_turn_preedit(sess);
+        assert!(!mid_pre.is_empty(), "expected stateful preedit to remain set");
+
+        // Boundary space clears active preedit.
+        let r_sp = smartkey_session_step_turn(
+            sess,
+            eng,
+            SMARTKEY_KEY_CHAR,
+            b' ' as u32,
+            130,
+            caps,
+            ptr::null(),
+            ptr::null(),
+        );
+        smartkey_turn_result_free(r_sp);
+        assert_eq!(read_turn_preedit(sess), "");
+
+        // 2. Explicit empty string "" clears active preedit; reset also clears.
+        let r_seed2 = smartkey_session_step_turn(
+            sess,
+            eng,
+            SMARTKEY_KEY_CHAR,
+            b'a' as u32,
+            200,
+            caps,
+            ptr::null(),
+            seeded.as_ptr(),
+        );
+        smartkey_turn_result_free(r_seed2);
+        assert!(!read_turn_preedit(sess).is_empty());
+
+        let empty = CString::new("").unwrap();
+        let r_clr = smartkey_session_step_turn(
+            sess,
+            eng,
+            SMARTKEY_KEY_CHAR,
+            b' ' as u32,
+            210,
+            caps,
+            ptr::null(),
+            empty.as_ptr(),
+        );
+        smartkey_turn_result_free(r_clr);
+        assert_eq!(read_turn_preedit(sess), "");
+
+        let r_seed3 = smartkey_session_step_turn(
+            sess,
+            eng,
+            SMARTKEY_KEY_CHAR,
+            b'a' as u32,
+            220,
+            caps,
+            ptr::null(),
+            seeded.as_ptr(),
+        );
+        smartkey_turn_result_free(r_seed3);
+        assert!(!read_turn_preedit(sess).is_empty());
+        let before_bad = read_turn_preedit(sess);
+        let r_bad_key = smartkey_session_step_turn(
+            sess,
+            eng,
+            255,
+            b'x' as u32,
+            225,
+            caps,
+            ptr::null(),
+            empty.as_ptr(),
+        );
+        assert_eq!(r_bad_key.kind, SMARTKEY_TURN_FORWARD_KEY);
+        smartkey_turn_result_free(r_bad_key);
+        assert_eq!(read_turn_preedit(sess), before_bad);
+
+        smartkey_session_reset(sess, eng);
+        assert_eq!(read_turn_preedit(sess), "");
+
+        let r_seed4 = smartkey_session_step_turn(
+            sess,
+            eng,
+            SMARTKEY_KEY_CHAR,
+            b'a' as u32,
+            230,
+            caps,
+            ptr::null(),
+            seeded.as_ptr(),
+        );
+        smartkey_turn_result_free(r_seed4);
+        assert!(!read_turn_preedit(sess).is_empty());
+        let c_lang_en = CString::new("en").unwrap();
+        smartkey_session_set_lang(sess, c_lang_en.as_ptr());
+        assert_eq!(read_turn_preedit(sess), "");
+
+        let r_seed5 = smartkey_session_step_turn(
+            sess,
+            eng,
+            SMARTKEY_KEY_CHAR,
+            b'a' as u32,
+            235,
+            caps,
+            ptr::null(),
+            seeded.as_ptr(),
+        );
+        smartkey_turn_result_free(r_seed5);
+        assert!(!read_turn_preedit(sess).is_empty());
+        smartkey_session_set_profile(sess, SMARTKEY_PROFILE_PROSE);
+        assert_eq!(read_turn_preedit(sess), "");
+
+        // 3. pre_cursor_utf8 = "" fails closed to SMARTKEY_TURN_FORWARD_KEY on committed delete without polluting store.
+        let no_preedit_caps = SmartKeyHostCaps {
+            supports_preedit: false,
+            supports_surrounding_text: true,
+        };
+        for (i, ch) in "teh".chars().enumerate() {
+            let r = smartkey_session_step_turn(
+                sess,
+                eng,
+                SMARTKEY_KEY_CHAR,
+                ch as u32,
+                300 + i as u64 * 10,
+                no_preedit_caps,
+                ptr::null(),
+                ptr::null(),
+            );
+            smartkey_turn_result_free(r);
+        }
+        let r_fail = smartkey_session_step_turn(
+            sess,
+            eng,
+            SMARTKEY_KEY_CHAR,
+            b' ' as u32,
+            350,
+            no_preedit_caps,
+            empty.as_ptr(),
+            empty.as_ptr(),
+        );
+        assert_eq!(r_fail.kind, SMARTKEY_TURN_FORWARD_KEY);
+        smartkey_turn_result_free(r_fail);
+        let c_teh = CString::new("teh").unwrap();
+        let c_the = CString::new("the").unwrap();
+        assert!(!smartkey_session_is_pair_blocked(
+            sess,
+            eng,
+            c_teh.as_ptr(),
+            c_the.as_ptr()
+        ));
+
+        // 4. Additive v2 queries: is_known_word_for_lang, session_is_pair_blocked, session_is_personal_word.
+        let c_en = CString::new("en").unwrap();
+        let c_is = CString::new("is").unwrap();
+        let c_vi = CString::new("vi").unwrap();
+        let c_anh = CString::new("anh").unwrap();
+        let c_zzz = CString::new("zzzzqx").unwrap();
+        let mut freq: u8 = 0;
+        assert!(smartkey_engine_is_known_word_for_lang(
+            eng,
+            c_en.as_ptr(),
+            c_is.as_ptr(),
+            &mut freq
+        ));
+        assert!(freq >= 180);
+        assert!(smartkey_engine_is_known_word_for_lang(
+            eng,
+            c_vi.as_ptr(),
+            c_anh.as_ptr(),
+            &mut freq
+        ));
+        assert_eq!(freq, 200);
+        assert!(!smartkey_engine_is_known_word_for_lang(
+            eng,
+            c_en.as_ptr(),
+            c_zzz.as_ptr(),
+            &mut freq
+        ));
+        assert!(!smartkey_session_is_personal_word(sess, eng, c_zzz.as_ptr()));
+
+        let fomr = CString::new("fomr").unwrap();
+        let foam = CString::new("foam").unwrap();
+        let form = CString::new("form").unwrap();
+        smartkey_mobile_on_auto_commit(sess, fomr.as_ptr(), foam.as_ptr());
+        smartkey_mobile_on_manual_fix(sess, eng, fomr.as_ptr(), form.as_ptr());
+        assert!(smartkey_session_is_pair_blocked(
+            sess,
+            eng,
+            fomr.as_ptr(),
+            foam.as_ptr()
+        ));
+
+        // 5. Additive flight recorder try_record & close.
+        let log_dir =
+            std::env::temp_dir().join(format!("smartkey_ffi_rf2_rec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&log_dir);
+        let c_log_dir = CString::new(log_dir.to_str().unwrap()).unwrap();
+        let rec = smartkey_flight_recorder_new(c_log_dir.as_ptr());
+        assert!(!rec.is_null());
+        let c_ev = CString::new("key").unwrap();
+        let c_fe = CString::new("ffi").unwrap();
+        let c_im = CString::new("prose").unwrap();
+        let c_out = CString::new("ok").unwrap();
+        let ev = SmartKeyFlightEvent {
+            ctx_id: 42,
+            app_utf8: empty.as_ptr(),
+            frontend_utf8: c_fe.as_ptr(),
+            im_utf8: c_im.as_ptr(),
+            ev_utf8: c_ev.as_ptr(),
+            out_utf8: c_out.as_ptr(),
+            has_code: true,
+            code: b'a' as u32,
+            ch_utf8: ptr::null(),
+            has_del: false,
+            del: 0,
+            txt_utf8: ptr::null(),
+            s0_utf8: empty.as_ptr(),
+            s1_utf8: ptr::null(),
+        };
+        assert!(smartkey_flight_recorder_try_record(rec, &ev));
+        smartkey_flight_recorder_close(rec);
+        assert!(!smartkey_flight_recorder_try_record(rec, ptr::null()));
+        smartkey_flight_recorder_free(rec);
+        let _ = fs::remove_dir_all(&log_dir);
+
+        smartkey_session_free_with_engine(sess, eng);
+        smartkey_engine_free(eng);
+    }
+}
