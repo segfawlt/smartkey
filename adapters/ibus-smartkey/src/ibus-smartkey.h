@@ -18,7 +18,20 @@
 
 #include <ibus.h>
 
+#include "smartkey_utf8.h"
+#include "surrounding_sync.h"
+
 namespace ibus::smartkey {
+
+using ::smartkey::common::countUtf8Chars;
+using ::smartkey::common::decodeUtf8Codepoint;
+using ::smartkey::common::DeleteCheckVerdict;
+using ::smartkey::common::encodeUtf8;
+using ::smartkey::common::hasPrecedingWordChar;
+using ::smartkey::common::isUnicodeWordCodepoint;
+using ::smartkey::common::stepUtf8Codepoint;
+using ::smartkey::common::SurroundingDeleteTracker;
+using ::smartkey::common::SurroundingSyncTracker;
 
 // Must match `SMARTKEY_KEY_*` in `crates/smartkey-ffi/include/smartkey.h`.
 inline constexpr uint8_t kKeyChar = 0;
@@ -27,6 +40,17 @@ inline constexpr uint8_t kKeyCtrlBackSpace = 2;
 inline constexpr uint8_t kKeyEnter = 3;
 inline constexpr uint8_t kKeyTab = 4;
 inline constexpr uint8_t kKeyNavOrClick = 5;
+
+// Must match `SMARTKEY_FIELD_HINT_*` in `crates/smartkey-ffi/include/smartkey.h`.
+inline constexpr uint32_t kFieldHintNone = 0u;
+inline constexpr uint32_t kFieldHintPassword = (1u << 0);
+inline constexpr uint32_t kFieldHintPin = (1u << 1);
+inline constexpr uint32_t kFieldHintEmail = (1u << 4);
+inline constexpr uint32_t kFieldHintUrl = (1u << 5);
+inline constexpr uint32_t kFieldHintTerminal = (1u << 7);
+inline constexpr uint32_t kFieldHintNoSpellcheck = (1u << 9);
+inline constexpr uint32_t kFieldHintPersonalName = (1u << 13);
+inline constexpr uint32_t kFieldHintNumber = (1u << 15);
 
 inline std::string toAsciiLower(std::string_view s) {
     std::string out;
@@ -246,40 +270,40 @@ inline std::string extractClientAppName(std::string_view rawClient) {
 }
 
 inline uint32_t contentTypeToFieldHints(uint32_t purpose, uint32_t hints) {
-    uint32_t out = SMARTKEY_FIELD_HINT_NONE;
+    uint32_t out = kFieldHintNone;
     switch (purpose) {
     case IBUS_INPUT_PURPOSE_PASSWORD:
-        out |= SMARTKEY_FIELD_HINT_PASSWORD;
+        out |= kFieldHintPassword;
         break;
     case IBUS_INPUT_PURPOSE_PIN:
-        out |= SMARTKEY_FIELD_HINT_PIN;
+        out |= kFieldHintPin;
         break;
     case IBUS_INPUT_PURPOSE_URL:
-        out |= SMARTKEY_FIELD_HINT_URL;
+        out |= kFieldHintUrl;
         break;
     case IBUS_INPUT_PURPOSE_EMAIL:
-        out |= SMARTKEY_FIELD_HINT_EMAIL;
+        out |= kFieldHintEmail;
         break;
     case IBUS_INPUT_PURPOSE_NAME:
-        out |= SMARTKEY_FIELD_HINT_PERSONAL_NAME;
+        out |= kFieldHintPersonalName;
         break;
     case IBUS_INPUT_PURPOSE_NUMBER:
     case IBUS_INPUT_PURPOSE_DIGITS:
     case IBUS_INPUT_PURPOSE_PHONE:
-        out |= SMARTKEY_FIELD_HINT_NUMBER;
+        out |= kFieldHintNumber;
         break;
     case IBUS_INPUT_PURPOSE_TERMINAL:
-        out |= SMARTKEY_FIELD_HINT_TERMINAL;
+        out |= kFieldHintTerminal;
         break;
     default:
         break;
     }
 
     if ((hints & IBUS_INPUT_HINT_NO_SPELLCHECK) != 0) {
-        out |= SMARTKEY_FIELD_HINT_NO_SPELLCHECK;
+        out |= kFieldHintNoSpellcheck;
     }
     if ((hints & IBUS_INPUT_HINT_PRIVATE) != 0) {
-        out |= SMARTKEY_FIELD_HINT_PASSWORD;
+        out |= kFieldHintPassword;
     }
     return out;
 }
@@ -287,7 +311,7 @@ inline uint32_t contentTypeToFieldHints(uint32_t purpose, uint32_t hints) {
 /// Returns true when IBus `set_content_type(purpose, hints)` indicates a field
 /// where autocorrect must stay completely hands-off.
 inline bool isBypassContentType(uint32_t purpose, uint32_t hints) {
-    return contentTypeToFieldHints(purpose, hints) != SMARTKEY_FIELD_HINT_NONE;
+    return contentTypeToFieldHints(purpose, hints) != kFieldHintNone;
 }
 
 inline bool isIBusModifierKeyval(uint32_t keyval) {
@@ -410,333 +434,6 @@ inline bool decodeIBusKeyEvent(uint32_t keyval, uint32_t state,
     codepoint = cp;
     return true;
 }
-
-inline std::size_t stepUtf8Codepoint(std::string_view text, std::size_t idx) {
-    if (idx >= text.size()) {
-        return text.size();
-    }
-    const unsigned char b0 = static_cast<unsigned char>(text[idx]);
-    std::size_t len = 1;
-    if (b0 < 0x80) {
-        len = 1;
-    } else if ((b0 & 0xE0) == 0xC0) {
-        len = 2;
-    } else if ((b0 & 0xF0) == 0xE0) {
-        len = 3;
-    } else if ((b0 & 0xF8) == 0xF0) {
-        len = 4;
-    }
-    if (idx + len > text.size()) {
-        return text.size();
-    }
-    for (std::size_t j = 1; j < len; ++j) {
-        if ((static_cast<unsigned char>(text[idx + j]) & 0xC0) != 0x80) {
-            return idx + 1;
-        }
-    }
-    return idx + len;
-}
-
-inline uint32_t decodeUtf8Codepoint(std::string_view text, std::size_t idx,
-                                    std::size_t &nextIdx) {
-    if (idx >= text.size()) {
-        nextIdx = text.size();
-        return 0xFFFD;
-    }
-    const unsigned char b0 = static_cast<unsigned char>(text[idx]);
-    if (b0 < 0x80) {
-        nextIdx = idx + 1;
-        return b0;
-    }
-    if (b0 >= 0xC2 && b0 <= 0xDF && idx + 1 < text.size()) {
-        const unsigned char b1 = static_cast<unsigned char>(text[idx + 1]);
-        if ((b1 & 0xC0) == 0x80) {
-            nextIdx = idx + 2;
-            return ((static_cast<uint32_t>(b0 & 0x1F) << 6) |
-                    static_cast<uint32_t>(b1 & 0x3F));
-        }
-    } else if (b0 >= 0xE0 && b0 <= 0xEF && idx + 2 < text.size()) {
-        const unsigned char b1 = static_cast<unsigned char>(text[idx + 1]);
-        const unsigned char b2 = static_cast<unsigned char>(text[idx + 2]);
-        const bool validLead =
-            (b0 != 0xE0 || b1 >= 0xA0) && (b0 != 0xED || b1 <= 0x9F);
-        if (validLead && (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
-            nextIdx = idx + 3;
-            return ((static_cast<uint32_t>(b0 & 0x0F) << 12) |
-                    (static_cast<uint32_t>(b1 & 0x3F) << 6) |
-                    static_cast<uint32_t>(b2 & 0x3F));
-        }
-    } else if (b0 >= 0xF0 && b0 <= 0xF4 && idx + 3 < text.size()) {
-        const unsigned char b1 = static_cast<unsigned char>(text[idx + 1]);
-        const unsigned char b2 = static_cast<unsigned char>(text[idx + 2]);
-        const unsigned char b3 = static_cast<unsigned char>(text[idx + 3]);
-        const bool validLead =
-            (b0 != 0xF0 || b1 >= 0x90) && (b0 != 0xF4 || b1 <= 0x8F);
-        if (validLead && (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 &&
-            (b3 & 0xC0) == 0x80) {
-            nextIdx = idx + 4;
-            return ((static_cast<uint32_t>(b0 & 0x07) << 18) |
-                    (static_cast<uint32_t>(b1 & 0x3F) << 12) |
-                    (static_cast<uint32_t>(b2 & 0x3F) << 6) |
-                    static_cast<uint32_t>(b3 & 0x3F));
-        }
-    }
-    nextIdx = idx + 1;
-    return 0xFFFD;
-}
-
-inline uint32_t countUtf8Chars(std::string_view text) {
-    uint32_t count = 0;
-    std::size_t idx = 0;
-    while (idx < text.size()) {
-        idx = stepUtf8Codepoint(text, idx);
-        ++count;
-    }
-    return count;
-}
-
-inline bool isUnicodeWordCodepoint(uint32_t cp) {
-    if (cp < 0x80) {
-        return (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') ||
-               (cp >= '0' && cp <= '9') || cp == '_';
-    }
-    if (cp < 0x00C0 || cp == 0x00D7 || cp == 0x00F7) {
-        return false;
-    }
-    if ((cp >= 0x2000 && cp <= 0x206F) || (cp >= 0x20A0 && cp <= 0x2BFF) ||
-        (cp >= 0x3000 && cp <= 0x303F) || (cp >= 0xFF01 && cp <= 0xFF0F) ||
-        (cp >= 0xFF1A && cp <= 0xFF20) || (cp >= 0xFF3B && cp <= 0xFF40) ||
-        (cp >= 0xFF5B && cp <= 0xFF65) || (cp >= 0xFFF0 && cp <= 0xFFFF)) {
-        return false;
-    }
-    return true;
-}
-
-inline bool hasPrecedingWordChar(std::string_view textUtf8,
-                                 uint32_t cursorChars, uint32_t deleteChars) {
-    if (deleteChars == 0 || cursorChars <= deleteChars ||
-        cursorChars > 16384) {
-        return false;
-    }
-    const uint32_t precedingCharIdx = cursorChars - deleteChars - 1;
-    std::size_t byteIdx = 0;
-    for (uint32_t cp = 0; cp < precedingCharIdx; ++cp) {
-        if (byteIdx >= textUtf8.size()) {
-            return false;
-        }
-        byteIdx = stepUtf8Codepoint(textUtf8, byteIdx);
-    }
-    if (byteIdx >= textUtf8.size()) {
-        return false;
-    }
-    std::size_t nextIdx = byteIdx;
-    const uint32_t prevCp = decodeUtf8Codepoint(textUtf8, byteIdx, nextIdx);
-    return isUnicodeWordCodepoint(prevCp);
-}
-
-enum class DeleteCheckVerdict : uint8_t {
-    NoCheck,
-    Stale,
-    Confirmed,
-    DroppedDeletion,
-};
-
-struct SurroundingDeleteTracker {
-    static constexpr uint32_t kPrefixTailCap = 16;
-    static constexpr uint32_t kMaxUnansweredDeletes = 3;
-
-    struct PendingDeleteCheck {
-        bool active = false;
-        bool atBufferStart = false;
-        uint32_t preCursorChars = 0;
-        uint32_t deleteChars = 0;
-        uint32_t prefixTailChars = 0;
-        uint32_t expectedSuccessCursor = 0;
-        uint32_t expectedDroppedCursor = 0;
-        std::string prefixTailUtf8;
-        std::string preTailUtf8;
-        std::string expectedSuccessSuffix;
-        std::string expectedDroppedSuffix;
-
-        void clear() {
-            active = false;
-            atBufferStart = false;
-            preCursorChars = 0;
-            deleteChars = 0;
-            prefixTailChars = 0;
-            expectedSuccessCursor = 0;
-            expectedDroppedCursor = 0;
-            prefixTailUtf8.clear();
-            preTailUtf8.clear();
-            expectedSuccessSuffix.clear();
-            expectedDroppedSuffix.clear();
-        }
-    };
-
-    bool surroundingSynced = false;
-    bool surroundingUntrusted = false;
-    bool awaitingUpdateSinceDelete = false;
-    uint32_t unansweredDeletes = 0;
-    PendingDeleteCheck pendingCheck_{};
-
-    bool isUntrusted() const { return surroundingUntrusted; }
-
-    bool canIssueDelete() const {
-        return !surroundingUntrusted &&
-               unansweredDeletes < kMaxUnansweredDeletes;
-    }
-
-    void markClientMutated() {
-        surroundingSynced = false;
-        pendingCheck_.clear();
-    }
-
-    void reset() {
-        surroundingSynced = false;
-        awaitingUpdateSinceDelete = false;
-        pendingCheck_.clear();
-    }
-
-    void resetTrust() {
-        reset();
-        surroundingUntrusted = false;
-        unansweredDeletes = 0;
-    }
-
-    void recordPendingDelete(std::string_view preText, uint32_t preCursorChars,
-                             uint32_t deleteChars,
-                             std::string_view insertedUtf8,
-                             bool preSurroundingValid) {
-        if (awaitingUpdateSinceDelete) {
-            ++unansweredDeletes;
-            if (unansweredDeletes >= kMaxUnansweredDeletes) {
-                surroundingUntrusted = true;
-            }
-        }
-        surroundingSynced = false;
-        awaitingUpdateSinceDelete = (deleteChars > 0);
-        pendingCheck_.clear();
-        if (!preSurroundingValid || deleteChars == 0 || insertedUtf8.empty() ||
-            preCursorChars < deleteChars || preCursorChars > 16384) {
-            return;
-        }
-
-        const uint32_t delStartCp = preCursorChars - deleteChars;
-        const uint32_t prefixTailStartCp =
-            (delStartCp > kPrefixTailCap) ? (delStartCp - kPrefixTailCap) : 0;
-
-        std::size_t byteIdx = 0;
-        std::size_t prefixTailStartByte = 0;
-        std::size_t delStartByte = 0;
-        for (uint32_t cp = 0; cp < preCursorChars; ++cp) {
-            if (cp == prefixTailStartCp) {
-                prefixTailStartByte = byteIdx;
-            }
-            if (cp == delStartCp) {
-                delStartByte = byteIdx;
-            }
-            if (byteIdx >= preText.size()) {
-                return;
-            }
-            byteIdx = stepUtf8Codepoint(preText, byteIdx);
-        }
-        const std::size_t preCursorByte = byteIdx;
-
-        pendingCheck_.active = true;
-        pendingCheck_.atBufferStart = (delStartCp == 0);
-        pendingCheck_.preCursorChars = preCursorChars;
-        pendingCheck_.deleteChars = deleteChars;
-        pendingCheck_.prefixTailChars = delStartCp - prefixTailStartCp;
-        pendingCheck_.prefixTailUtf8 = std::string(preText.substr(
-            prefixTailStartByte, delStartByte - prefixTailStartByte));
-        const std::string_view deletedUtf8 =
-            preText.substr(delStartByte, preCursorByte - delStartByte);
-        pendingCheck_.preTailUtf8 = pendingCheck_.prefixTailUtf8;
-        pendingCheck_.preTailUtf8.append(deletedUtf8);
-        pendingCheck_.expectedSuccessSuffix = pendingCheck_.prefixTailUtf8;
-        pendingCheck_.expectedSuccessSuffix.append(insertedUtf8);
-        pendingCheck_.expectedDroppedSuffix = pendingCheck_.preTailUtf8;
-        pendingCheck_.expectedDroppedSuffix.append(insertedUtf8);
-
-        const uint32_t insertedChars = countUtf8Chars(insertedUtf8);
-        pendingCheck_.expectedSuccessCursor = delStartCp + insertedChars;
-        pendingCheck_.expectedDroppedCursor = preCursorChars + insertedChars;
-    }
-
-    DeleteCheckVerdict onSurroundingUpdate(std::string_view text,
-                                             uint32_t cursorChars,
-                                             uint32_t anchorChars) {
-        if (!pendingCheck_.active) {
-            awaitingUpdateSinceDelete = false;
-            unansweredDeletes = 0;
-            surroundingSynced = true;
-            return DeleteCheckVerdict::NoCheck;
-        }
-        if (cursorChars > 16384) {
-            pendingCheck_.clear();
-            awaitingUpdateSinceDelete = false;
-            unansweredDeletes = 0;
-            return DeleteCheckVerdict::Stale;
-        }
-        std::size_t cursorByte = 0;
-        for (uint32_t cp = 0; cp < cursorChars; ++cp) {
-            if (cursorByte >= text.size()) {
-                pendingCheck_.clear();
-                awaitingUpdateSinceDelete = false;
-                unansweredDeletes = 0;
-                return DeleteCheckVerdict::Stale;
-            }
-            cursorByte = stepUtf8Codepoint(text, cursorByte);
-        }
-        const std::string_view before = text.substr(0, cursorByte);
-
-        if (anchorChars == cursorChars) {
-            const bool droppedMatch =
-                pendingCheck_.atBufferStart
-                    ? (cursorChars == pendingCheck_.expectedDroppedCursor &&
-                       before == pendingCheck_.expectedDroppedSuffix)
-                    : (before.ends_with(pendingCheck_.expectedDroppedSuffix) &&
-                       (cursorChars == pendingCheck_.expectedDroppedCursor ||
-                        pendingCheck_.prefixTailChars >= 4));
-            if (droppedMatch) {
-                pendingCheck_.clear();
-                surroundingUntrusted = true;
-                surroundingSynced = false;
-                awaitingUpdateSinceDelete = false;
-                unansweredDeletes = 0;
-                return DeleteCheckVerdict::DroppedDeletion;
-            }
-        }
-
-        const bool confirmedMatch =
-            cursorChars == pendingCheck_.expectedSuccessCursor &&
-            before.ends_with(pendingCheck_.expectedSuccessSuffix);
-
-        if (!confirmedMatch &&
-            cursorChars == pendingCheck_.preCursorChars &&
-            before.ends_with(pendingCheck_.preTailUtf8)) {
-            return DeleteCheckVerdict::Stale;
-        }
-
-        const uint32_t deletedCursor =
-            pendingCheck_.preCursorChars - pendingCheck_.deleteChars;
-        if (cursorChars == deletedCursor &&
-            pendingCheck_.expectedSuccessCursor != cursorChars &&
-            before.ends_with(pendingCheck_.prefixTailUtf8)) {
-            pendingCheck_.clear();
-            awaitingUpdateSinceDelete = false;
-            unansweredDeletes = 0;
-            return DeleteCheckVerdict::Stale;
-        }
-
-        pendingCheck_.clear();
-        awaitingUpdateSinceDelete = false;
-        unansweredDeletes = 0;
-        surroundingSynced = true;
-        return confirmedMatch ? DeleteCheckVerdict::Confirmed
-                              : DeleteCheckVerdict::Stale;
-    }
-};
 
 struct ToggleShortcut {
     bool enabled = false;

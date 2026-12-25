@@ -10,6 +10,7 @@
 // no-op and let this smoke test pass vacuously. Force assertions on for this test binary.
 #undef NDEBUG
 #include <cassert>
+#include <cstdint>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
@@ -352,6 +353,7 @@ void verifyTraceRecorderHelpers() {
         assert(extractSurroundingSlice(text, 99, 99) == "<invalid-cursor>");
         assert(extractSurroundingSlice(text, 20000, 20000) ==
                "<cursor=20000 bytes=" + std::to_string(text.size()) + ">");
+        assert(extractSurroundingSlice("abc", 1, 1, UINT32_MAX, UINT32_MAX) == "a|bc");
     }
 
     // Session snapshot compact formatter across all modes + prev + lotus_composing
@@ -1151,6 +1153,69 @@ int main(int argc, char *argv[]) {
 
     assert(fs::exists(cfgHome / "smartkey" / "rules.toml") &&
            "SmartKeyAddon did not initialize rules.toml in XDG_CONFIG_HOME");
+
+    // RF-5: Shared smartkey_utf8.h overlong/surrogate/truncated parity
+    {
+        using fcitx::smartkey::encodeUtf8;
+        using fcitx::smartkey::stepUtf8Codepoint;
+        assert(encodeUtf8(0xD800).empty());
+        assert(encodeUtf8(0xDFFF).empty());
+        assert(encodeUtf8(0x110000).empty());
+        assert(encodeUtf8(0x10FFFF).size() == 4);
+        assert(encodeUtf8(0x00E9) == "\xC3\xA9");
+
+        auto checkSingleStep = [](std::string_view bad) {
+            const std::size_t next = stepUtf8Codepoint(bad, 0);
+            assert(next == 1);
+        };
+        checkSingleStep(std::string_view("\xE0\x80\xAF", 3));      // overlong 3-byte
+        checkSingleStep(std::string_view("\xED\xA0\x80", 3));      // UTF-16 surrogate
+        checkSingleStep(std::string_view("\xF0\x80\x80\xAF", 4)); // overlong 4-byte
+        checkSingleStep(std::string_view("\xF4\x90\x80\x80", 4)); // above U+10FFFF
+        checkSingleStep(std::string_view("\xE2\x82", 2));           // truncated 3-byte
+        checkSingleStep(std::string_view("\xF0\x9F\x98", 3));      // truncated 4-byte
+    }
+
+    // RF-5: Symlinked XDG_CONFIG_HOME/smartkey and XDG_STATE_HOME/smartkey must fail closed
+    // under AddonManager dlopen (no fallback to raw XDG_*/HOME env vars).
+    {
+        const auto symBase =
+            fs::temp_directory_path() /
+            ("smartkey-fcitx5-sym-" + std::to_string(static_cast<long long>(::getpid())));
+        fs::remove_all(symBase);
+        const auto realCfg = symBase / "real-cfg";
+        const auto realState = symBase / "real-state";
+        const auto symCfgHome = symBase / "sym-cfg-home";
+        const auto symStateHome = symBase / "sym-state-home";
+        fs::create_directories(realCfg);
+        fs::create_directories(realState);
+        fs::create_directories(symCfgHome);
+        fs::create_directories(symStateHome);
+        fs::create_symlink(realCfg, symCfgHome / "smartkey");
+        fs::create_symlink(realState, symStateHome / "smartkey");
+
+        ::setenv("XDG_CONFIG_HOME", symCfgHome.c_str(), 1);
+        ::setenv("XDG_STATE_HOME", symStateHome.c_str(), 1);
+        ::setenv("XDG_DATA_HOME", dataHome.c_str(), 1);
+
+        {
+            fcitx::AddonManager symMgr;
+            symMgr.registerDefaultLoader(nullptr);
+            symMgr.load({"smartkey"}, {"all"});
+            auto *symAddon = symMgr.addon("smartkey", true);
+            assert(symAddon != nullptr && "AddonManager failed to load with symlinked XDG dirs");
+            symAddon->reloadConfig();
+            symMgr.unload();
+        }
+
+        assert(!fs::exists(realCfg / "rules.toml") &&
+               "rules.toml must NOT be created through symlinked XDG_CONFIG_HOME/smartkey");
+        assert(!fs::exists(realCfg / "learner_state.json") &&
+               "learner_state.json must NOT be created through symlinked XDG_CONFIG_HOME/smartkey");
+        assert(!fs::exists(realState / "logs") &&
+               "trace logs dir must NOT be created through symlinked XDG_STATE_HOME/smartkey");
+        fs::remove_all(symBase);
+    }
 
     std::cout << "Fcitx5 AddonManager zero-env user-local load smoke test PASSED.\n";
     return 0;

@@ -53,6 +53,7 @@ add_dependencies(ibus-engine-smartkey smartkey_ffi_build)
 
 target_include_directories(ibus-engine-smartkey PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${SMARTKEY_ROOT}/adapters/common"
     "${SMARTKEY_ROOT}/crates/smartkey-ffi/include"
 )
 
@@ -93,6 +94,7 @@ add_executable(engine_smoke
 add_dependencies(engine_smoke ibus-engine-smartkey smartkey_ffi_build)
 target_include_directories(engine_smoke PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${SMARTKEY_ROOT}/adapters/common"
     "${SMARTKEY_ROOT}/crates/smartkey-ffi/include"
 )
 target_compile_definitions(engine_smoke PRIVATE

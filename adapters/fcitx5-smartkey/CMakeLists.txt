@@ -61,6 +61,7 @@ set_target_properties(smartkey PROPERTIES
 
 target_include_directories(smartkey PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${SMARTKEY_ROOT}/adapters/common"
     "${SMARTKEY_ROOT}/crates/smartkey-ffi/include"
 )
 
@@ -107,6 +108,7 @@ enable_testing()
 add_executable(addon_load_smoke tests/addon_load_smoke.cpp)
 target_include_directories(addon_load_smoke PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${SMARTKEY_ROOT}/adapters/common"
     "${SMARTKEY_ROOT}/crates/smartkey-ffi/include"
 )
 target_link_libraries(addon_load_smoke PRIVATE Fcitx5::Core Fcitx5::Utils Fcitx5::Config)

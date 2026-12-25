@@ -5,6 +5,7 @@
 #ifndef FCITX5_ANDROID_SMARTKEY_ANDROID_H
 #define FCITX5_ANDROID_SMARTKEY_ANDROID_H
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -91,7 +92,9 @@ public:
     SmartKeyAndroidState() : session_(smartkey_session_new()) {}
     ~SmartKeyAndroidState() override {
         if (session_ != nullptr) {
-            smartkey_session_free_with_engine(session_, engineRef_);
+            SmartKeyEngineHandle *engine =
+                engineCell_ ? engineCell_->load(std::memory_order_acquire) : nullptr;
+            smartkey_session_free_with_engine(session_, engine);
             session_ = nullptr;
         }
     }
@@ -99,7 +102,9 @@ public:
     SmartKeyAndroidState(const SmartKeyAndroidState &) = delete;
     SmartKeyAndroidState &operator=(const SmartKeyAndroidState &) = delete;
 
-    void setEngineRef(SmartKeyEngineHandle *engine) { engineRef_ = engine; }
+    void setEngineCell(std::shared_ptr<std::atomic<SmartKeyEngineHandle *>> cell) {
+        engineCell_ = std::move(cell);
+    }
     [[nodiscard]] SmartKeySessionHandle *session() const { return session_; }
 
     std::string activePreedit;
@@ -109,7 +114,7 @@ public:
 
 private:
     SmartKeySessionHandle *session_ = nullptr;
-    SmartKeyEngineHandle *engineRef_ = nullptr;
+    std::shared_ptr<std::atomic<SmartKeyEngineHandle *>> engineCell_;
 };
 
 class SmartKeyAndroidEngine final : public InputMethodEngineV3 {
@@ -150,6 +155,8 @@ private:
     Instance *instance_;
     SmartKeyAndroidConfig config_;
     SmartKeyEngineHandle *engine_ = nullptr;
+    std::shared_ptr<std::atomic<SmartKeyEngineHandle *>> engineCell_ =
+        std::make_shared<std::atomic<SmartKeyEngineHandle *>>(nullptr);
     std::unordered_map<std::string, std::unique_ptr<LanguageComposer>> composers_;
     FactoryFor<SmartKeyAndroidState> factory_{
         [](InputContext &) { return new SmartKeyAndroidState(); }

@@ -26,8 +26,8 @@
 #include <gio/gio.h>
 #include <ibus.h>
 
-#include "../src/ibus-smartkey.h"
 #include "smartkey.h"
+#include "../src/ibus-smartkey.h"
 
 struct SmartKeyIBusEngine;
 
@@ -229,6 +229,23 @@ void verifyUtf8AndDroppedDeleteGuards() {
     tracker.recordPendingDelete("a teh", 5, 3, "the ", true);
     tracker.recordPendingDelete("a teh", 5, 3, "the ", true);
     assert(tracker.isUntrusted());
+
+    // Shared kMaxStaleEchoes == 4 transitions from Stale (3x) to Inconclusive (4th).
+    tracker.resetTrust();
+    static_assert(SurroundingDeleteTracker::kMaxStaleEchoes == 4);
+    tracker.recordPendingDelete("a teh", 5, 3, "the ", true);
+    assert(tracker.onSurroundingUpdate("a teh", 5, 5) ==
+           DeleteCheckVerdict::Stale);
+    assert(tracker.onSurroundingUpdate("a teh", 5, 5) ==
+           DeleteCheckVerdict::Stale);
+    assert(tracker.onSurroundingUpdate("a teh", 5, 5) ==
+           DeleteCheckVerdict::Stale);
+    assert(tracker.onSurroundingUpdate("a teh", 5, 5) ==
+           DeleteCheckVerdict::Inconclusive);
+    assert(!tracker.isUntrusted());
+
+    // Hardened truncated multi-byte UTF-8 stepping advances by 1 byte.
+    assert(stepUtf8Codepoint("\xE2\x82", 0) == 1);
 }
 
 void verifyXmlSubprocessReadOnly(const std::string &engineBin,
@@ -678,6 +695,191 @@ void verifyProductionDbusLifecycle(const std::string &assetsDir) {
     std::filesystem::remove_all(tmpRoot, ec);
 }
 
+void verifyReloadResetsSessionAndDeleteTracker(const std::string &assetsDir) {
+    const auto tmpRoot = makeTempDir("reload-reset");
+    const auto cfgDir = tmpRoot / "cfg";
+    const auto dataDir = tmpRoot / "data";
+    const auto stateDir = tmpRoot / "state";
+    const auto dictDir = tmpRoot / "dicts";
+    std::filesystem::create_directories(cfgDir);
+    std::filesystem::create_directories(dataDir);
+    std::filesystem::create_directories(stateDir);
+    std::filesystem::create_directories(dictDir);
+    std::filesystem::copy_file(assetsDir + "/en_lexicon.skdict",
+                               dictDir / "en.skdict");
+
+    g_setenv("XDG_CONFIG_HOME", cfgDir.c_str(), TRUE);
+    g_setenv("XDG_DATA_HOME", dataDir.c_str(), TRUE);
+    g_setenv("XDG_STATE_HOME", stateDir.c_str(), TRUE);
+    g_setenv("SMARTKEY_DICT_DIR", dictDir.c_str(), TRUE);
+
+    ibus_init();
+    GError *err = nullptr;
+    GDBusConnection *conn =
+        g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+    assert(conn != nullptr && err == nullptr);
+
+    auto &rt = SmartKeyIBusRuntime::instance();
+    assert(rt.init(false, conn));
+
+    const char *objPath = "/org/freedesktop/IBus/Engine/SmokeReloadReset";
+    SignalLog log{};
+    const guint subId = g_dbus_connection_signal_subscribe(
+        conn, nullptr, "org.freedesktop.IBus.Engine", nullptr, objPath, nullptr,
+        G_DBUS_SIGNAL_FLAGS_NONE, onEngineDbusSignal, &log, nullptr);
+    assert(subId != 0);
+    g_dbus_connection_flush_sync(conn, nullptr, &err);
+    assert(err == nullptr);
+
+    IBusEngine *eng = IBUS_ENGINE(g_object_new(
+        smartkey_ibus_engine_get_type(), "engine-name", "smartkey:en",
+        "object-path", objPath, "connection", conn, "has-focus-id", TRUE,
+        nullptr));
+    assert(eng != nullptr);
+    IBusEngineClass *klass = IBUS_ENGINE_GET_CLASS(eng);
+    klass->enable(eng);
+    klass->focus_in_id(eng, "/org/freedesktop/IBus/InputContext_R1",
+                       "gtk4-im:org.gnome.TextEditor");
+    klass->set_capabilities(eng, IBUS_CAP_SURROUNDING_TEXT);
+
+    // Type "teh", feed surrounding "teh", then type " " so deleteTracker arms a check for "teh" -> "the ".
+    log.events.clear();
+    typeWord(eng, klass, "teh");
+    IBusText *preText = ibus_text_new_from_static_string("teh");
+    g_object_ref_sink(preText);
+    klass->set_surrounding_text(eng, preText, 3, 3);
+    g_object_unref(preText);
+
+    typeWord(eng, klass, " ");
+    pumpMainContext();
+    assert(log.events.size() == 2);
+
+    // Simulate a dropped deletion so deleteTracker latches untrusted.
+    IBusText *droppedText = ibus_text_new_from_static_string("tehthe ");
+    g_object_ref_sink(droppedText);
+    klass->set_surrounding_text(eng, droppedText, 7, 7);
+    g_object_unref(droppedText);
+
+    // While untrusted, typing "teh " must pass through without emitting signals.
+    log.events.clear();
+    typeWord(eng, klass, "teh ");
+    pumpMainContext();
+    assert(log.events.empty());
+
+    // Queue a partial composing buffer before reloadAll().
+    typeWord(eng, klass, "teh");
+    rt.reloadAll();
+
+    // After reloadAll(), the pre-reload composing buffer must be cleared (bare ' ' does nothing).
+    log.events.clear();
+    typeWord(eng, klass, " ");
+    pumpMainContext();
+    assert(log.events.empty());
+
+    // And deleteTracker trust latch must be cleared so fresh "teh " autocorrects again.
+    log.events.clear();
+    typeWord(eng, klass, "teh ");
+    pumpMainContext();
+    assert(log.events.size() == 2);
+    assert(log.events[0].kind == "DeleteSurroundingText");
+    assert(log.events[0].offset == -3 && log.events[0].nchars == 3);
+    assert(log.events[1].kind == "CommitText");
+    assert(log.events[1].text == "the ");
+
+    klass->disable(eng);
+    g_object_unref(eng);
+    g_dbus_connection_signal_unsubscribe(conn, subId);
+    rt.shutdown();
+    g_object_unref(conn);
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmpRoot, ec);
+}
+
+void verifySymlinkedXdgFailsClosedToInMemory(const std::string &assetsDir) {
+    const auto tmpRoot = makeTempDir("symlink-xdg");
+    const auto victimCfg = tmpRoot / "victim-cfg";
+    const auto victimState = tmpRoot / "victim-state";
+    const auto cfgBase = tmpRoot / "cfg-base";
+    const auto stateBase = tmpRoot / "state-base";
+    const auto dataDir = tmpRoot / "data";
+    const auto dictDir = tmpRoot / "dicts";
+    const auto workDir = tmpRoot / "cwd";
+    std::filesystem::create_directories(victimCfg);
+    std::filesystem::create_directories(victimState);
+    std::filesystem::create_directories(cfgBase);
+    std::filesystem::create_directories(stateBase);
+    std::filesystem::create_directories(dataDir);
+    std::filesystem::create_directories(dictDir);
+    std::filesystem::create_directories(workDir);
+    std::filesystem::create_directory_symlink(victimCfg, cfgBase / "smartkey");
+    std::filesystem::create_directory_symlink(victimState,
+                                             stateBase / "smartkey");
+    std::filesystem::copy_file(assetsDir + "/en_lexicon.skdict",
+                               dictDir / "en.skdict");
+
+    const auto prevCwd = std::filesystem::current_path();
+    std::filesystem::current_path(workDir);
+
+    g_setenv("XDG_CONFIG_HOME", cfgBase.c_str(), TRUE);
+    g_setenv("XDG_STATE_HOME", stateBase.c_str(), TRUE);
+    g_setenv("XDG_DATA_HOME", dataDir.c_str(), TRUE);
+    g_setenv("SMARTKEY_DICT_DIR", dictDir.c_str(), TRUE);
+
+    ibus_init();
+    GError *err = nullptr;
+    GDBusConnection *conn =
+        g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+    assert(conn != nullptr && err == nullptr);
+
+    auto &rt = SmartKeyIBusRuntime::instance();
+    assert(rt.init(false, conn));
+    assert(rt.engine != nullptr);
+
+    const char *objPath = "/org/freedesktop/IBus/Engine/SmokeSymlinkXdg";
+    SignalLog log{};
+    const guint subId = g_dbus_connection_signal_subscribe(
+        conn, nullptr, "org.freedesktop.IBus.Engine", nullptr, objPath, nullptr,
+        G_DBUS_SIGNAL_FLAGS_NONE, onEngineDbusSignal, &log, nullptr);
+    assert(subId != 0);
+    g_dbus_connection_flush_sync(conn, nullptr, &err);
+    assert(err == nullptr);
+
+    IBusEngine *eng = IBUS_ENGINE(g_object_new(
+        smartkey_ibus_engine_get_type(), "engine-name", "smartkey:en",
+        "object-path", objPath, "connection", conn, "has-focus-id", TRUE,
+        nullptr));
+    assert(eng != nullptr);
+    IBusEngineClass *klass = IBUS_ENGINE_GET_CLASS(eng);
+    klass->enable(eng);
+    klass->focus_in_id(eng, "/org/freedesktop/IBus/InputContext_S1",
+                       "gtk4-im:org.gnome.TextEditor");
+    klass->set_capabilities(eng, IBUS_CAP_SURROUNDING_TEXT);
+
+    log.events.clear();
+    typeWord(eng, klass, "teh ");
+    pumpMainContext();
+    assert(log.events.size() == 2);
+    assert(log.events[0].kind == "DeleteSurroundingText");
+    assert(log.events[1].kind == "CommitText");
+    assert(log.events[1].text == "the ");
+
+    klass->disable(eng);
+    g_object_unref(eng);
+    g_dbus_connection_signal_unsubscribe(conn, subId);
+    rt.shutdown();
+    g_object_unref(conn);
+
+    // Neither symlink targets nor daemon CWD may contain any written files.
+    assert(std::filesystem::is_empty(victimCfg));
+    assert(std::filesystem::is_empty(victimState));
+    assert(std::filesystem::is_empty(workDir));
+
+    std::filesystem::current_path(prevCwd);
+    std::error_code ec;
+    std::filesystem::remove_all(tmpRoot, ec);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -692,6 +894,8 @@ int main(int argc, char **argv) {
     verifyXmlSubprocessReadOnly(engineBin, assetsDir);
     verifyEndToEndDbusTypingUndoAndBypass(assetsDir);
     verifyProductionDbusLifecycle(assetsDir);
+    verifyReloadResetsSessionAndDeleteTracker(assetsDir);
+    verifySymlinkedXdgFailsClosedToInMemory(assetsDir);
 
     std::cout << "engine_smoke: all checks passed\n";
     return 0;

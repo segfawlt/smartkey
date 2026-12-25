@@ -10,10 +10,9 @@
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
-#include <pwd.h>
+#include <limits>
 #include <string>
 #include <string_view>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -48,26 +47,6 @@ uint64_t epochNowMs() {
     return static_cast<uint64_t>(
         duration_cast<milliseconds>(system_clock::now().time_since_epoch())
             .count());
-}
-
-std::string encodeUtf8(uint32_t cp) {
-    std::string out;
-    if (cp <= 0x7F) {
-        out.push_back(static_cast<char>(cp));
-    } else if (cp <= 0x7FF) {
-        out.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else if (cp <= 0xFFFF) {
-        out.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else if (cp <= 0x10FFFF) {
-        out.push_back(static_cast<char>(0xF0 | ((cp >> 18) & 0x07)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    }
-    return out;
 }
 
 std::string snapshotSessionCompact(SmartKeySessionHandle *session) {
@@ -191,49 +170,14 @@ void emitTraceRecord(TraceLogger &trace, InputContext *ic, SmartKeyState *state,
     trace.commitLine(tsMs);
 }
 
-std::filesystem::path resolveHomeDir() {
-    if (const char *home = std::getenv("HOME");
-        home != nullptr && home[0] != '\0') {
-        return std::filesystem::path(home);
-    }
-    const uid_t uid = ::getuid();
-    long bufSize = ::sysconf(_SC_GETPW_R_SIZE_MAX);
-    if (bufSize <= 0) {
-        bufSize = 4096;
-    }
-    std::vector<char> buf(static_cast<std::size_t>(bufSize));
-    struct passwd pwd{};
-    struct passwd *result = nullptr;
-    if (::getpwuid_r(uid, &pwd, buf.data(), buf.size(), &result) == 0 &&
-        result != nullptr && pwd.pw_dir != nullptr && pwd.pw_dir[0] != '\0') {
-        return std::filesystem::path(pwd.pw_dir);
-    }
-    auto fallback = std::filesystem::temp_directory_path() /
-                    ("smartkey-uid-" + std::to_string(uid));
-    if (!ensureOwnerDir0700(fallback)) {
-        return std::filesystem::path{};
-    }
-    return fallback;
-}
-
 std::filesystem::path resolveConfigDir() {
     if (char *resolved = smartkey_resolve_xdg_dir(SMARTKEY_XDG_CONFIG, true);
         resolved != nullptr) {
         std::filesystem::path out(resolved);
         smartkey_string_free(resolved);
-        if (!out.empty()) {
-            return out;
-        }
+        return out;
     }
-    if (const char *xdg = std::getenv("XDG_CONFIG_HOME");
-        xdg != nullptr && xdg[0] != '\0') {
-        return std::filesystem::path(xdg) / "smartkey";
-    }
-    const auto home = resolveHomeDir();
-    if (home.empty()) {
-        return std::filesystem::path{};
-    }
-    return home / ".config" / "smartkey";
+    return std::filesystem::path{};
 }
 
 std::filesystem::path resolveStateLogDir() {
@@ -245,15 +189,7 @@ std::filesystem::path resolveStateLogDir() {
             return out / "logs";
         }
     }
-    if (const char *xdg = std::getenv("XDG_STATE_HOME");
-        xdg != nullptr && xdg[0] != '\0') {
-        return std::filesystem::path(xdg) / "smartkey" / "logs";
-    }
-    const auto home = resolveHomeDir();
-    if (home.empty()) {
-        return std::filesystem::path{};
-    }
-    return home / ".local" / "state" / "smartkey" / "logs";
+    return std::filesystem::path{};
 }
 
 struct ScopedSelfCommit {
@@ -547,11 +483,26 @@ void showNotificationTip(Instance *instance, const std::string &tag,
 
 } // namespace
 
+SmartKeyState::SmartKeyState() : session_(smartkey_session_new()) {
+    static std::atomic<uint32_t> nextIcId{1};
+    icId_ = nextIcId.fetch_add(1, std::memory_order_relaxed);
+}
+
+SmartKeyState::~SmartKeyState() {
+    cancelPendingDelayedCommit();
+    cancelPacedKeys();
+    SmartKeyEngineHandle *eng =
+        engineCell_ ? engineCell_->load(std::memory_order_acquire) : nullptr;
+    smartkey_session_free_with_engine(session_, eng);
+    session_ = nullptr;
+}
+
 SmartKeyAddon::SmartKeyAddon(Instance *instance)
     : instance_(instance),
+      engineCell_(std::make_shared<std::atomic<SmartKeyEngineHandle *>>(nullptr)),
       factory_([this](InputContext &) {
           auto *state = new SmartKeyState();
-          state->setEngineRef(engine_);
+          state->setEngineCell(engineCell_);
           return state;
       }) {
     {
@@ -578,6 +529,7 @@ SmartKeyAddon::SmartKeyAddon(Instance *instance)
         FCITX_ERROR() << "SmartKey failed to initialize engine at " << rulesPath;
         return;
     }
+    engineCell_->store(engine_, std::memory_order_release);
     smartkey_engine_set_flush_policy(engine_, SMARTKEY_FLUSH_DEFERRED);
     if (!logDirPath.empty()) {
         const auto logDir = logDirPath.string();
@@ -663,6 +615,12 @@ SmartKeyAddon::~SmartKeyAddon() {
         factory_.unregister();
     }
     if (engine_ != nullptr) {
+        smartkey_engine_flush_now(engine_);
+    }
+    if (engineCell_) {
+        engineCell_->store(nullptr, std::memory_order_release);
+    }
+    if (engine_ != nullptr) {
         smartkey_engine_free(engine_);
         engine_ = nullptr;
     }
@@ -735,6 +693,7 @@ void SmartKeyAddon::reloadConfig() {
         syncConfigFromEngine();
         return;
     }
+    smartkey_engine_flush_now(engine_);
     if (!smartkey_engine_reload_dicts(engine_)) {
         FCITX_WARN() << "SmartKey failed to reload dictionaries";
     }
@@ -821,6 +780,7 @@ void SmartKeyAddon::focusOutContext(InputContext *ic) {
                                          SMARTKEY_KEY_FOCUS_LOST, 0,
                                          nowMs, &unused);
         }
+        smartkey_engine_flush_now(engine_);
         if (shouldTrace) {
             TraceEventFields f{};
             f.ev = "focus_out";
@@ -1351,8 +1311,10 @@ void SmartKeyAddon::applyDeleteAndCommit(InputContext *ic, SmartKeyState *state,
             state->markClientMutated();
             state->armSurroundingDeleteCheck(preTextCopy, preCursor,
                                              act.delete_chars, insertStr);
-            ic->deleteSurroundingText(-static_cast<int>(act.delete_chars),
-                                      act.delete_chars);
+            const uint32_t safeDel = std::min<uint32_t>(
+                act.delete_chars,
+                static_cast<uint32_t>(std::numeric_limits<int>::max()));
+            ic->deleteSurroundingText(-static_cast<int>(safeDel), safeDel);
             if (!insertStr.empty()) {
                 ScopedSelfCommit guard(state);
                 ic->commitString(insertStr);

@@ -5,8 +5,18 @@
  * `PackTier::Data` languages (`en`, `es`, `fr`, ...) on GNOME / Wayland / X11.
  */
 
-#include "ibus-smartkey.h"
 #include "smartkey.h"
+#include "ibus-smartkey.h"
+
+static_assert(ibus::smartkey::kFieldHintNone == SMARTKEY_FIELD_HINT_NONE);
+static_assert(ibus::smartkey::kFieldHintPassword == SMARTKEY_FIELD_HINT_PASSWORD);
+static_assert(ibus::smartkey::kFieldHintPin == SMARTKEY_FIELD_HINT_PIN);
+static_assert(ibus::smartkey::kFieldHintEmail == SMARTKEY_FIELD_HINT_EMAIL);
+static_assert(ibus::smartkey::kFieldHintUrl == SMARTKEY_FIELD_HINT_URL);
+static_assert(ibus::smartkey::kFieldHintTerminal == SMARTKEY_FIELD_HINT_TERMINAL);
+static_assert(ibus::smartkey::kFieldHintNoSpellcheck == SMARTKEY_FIELD_HINT_NO_SPELLCHECK);
+static_assert(ibus::smartkey::kFieldHintPersonalName == SMARTKEY_FIELD_HINT_PERSONAL_NAME);
+static_assert(ibus::smartkey::kFieldHintNumber == SMARTKEY_FIELD_HINT_NUMBER);
 
 #include <chrono>
 #include <cstdlib>
@@ -15,8 +25,8 @@
 #include <gio/gio.h>
 #include <ibus.h>
 #include <iostream>
+#include <limits>
 #include <memory>
-#include <pwd.h>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -34,49 +44,24 @@ uint64_t monotonicNowMs() {
             .count());
 }
 
-std::filesystem::path resolveHomeDir() {
-    if (const char *home = std::getenv("HOME");
-        home != nullptr && home[0] != '\0') {
-        return std::filesystem::path(home);
-    }
-    const uid_t uid = ::getuid();
-    long bufSize = ::sysconf(_SC_GETPW_R_SIZE_MAX);
-    if (bufSize <= 0) {
-        bufSize = 4096;
-    }
-    std::vector<char> buf(static_cast<std::size_t>(bufSize));
-    struct passwd pwd {};
-    struct passwd *result = nullptr;
-    if (::getpwuid_r(uid, &pwd, buf.data(), buf.size(), &result) == 0 &&
-        result != nullptr && pwd.pw_dir != nullptr && pwd.pw_dir[0] != '\0') {
-        return std::filesystem::path(pwd.pw_dir);
-    }
-    return std::filesystem::temp_directory_path() /
-           ("smartkey-uid-" + std::to_string(uid));
-}
-
 std::filesystem::path resolveConfigDir() {
     if (char *resolved = smartkey_resolve_xdg_dir(SMARTKEY_XDG_CONFIG, true);
         resolved != nullptr) {
         std::filesystem::path out(resolved);
         smartkey_string_free(resolved);
-        if (!out.empty()) {
-            return out;
-        }
+        return out;
     }
-    if (const char *xdg = std::getenv("XDG_CONFIG_HOME");
-        xdg != nullptr && xdg[0] != '\0') {
-        return std::filesystem::path(xdg) / "smartkey";
-    }
-    return resolveHomeDir() / ".config" / "smartkey";
+    return {};
 }
 
 std::filesystem::path resolveUserDataDir() {
-    if (const char *xdg = std::getenv("XDG_DATA_HOME");
-        xdg != nullptr && xdg[0] != '\0') {
-        return std::filesystem::path(xdg) / "smartkey";
+    if (char *resolved = smartkey_resolve_xdg_dir(SMARTKEY_XDG_DATA, false);
+        resolved != nullptr) {
+        std::filesystem::path out(resolved);
+        smartkey_string_free(resolved);
+        return out;
     }
-    return resolveHomeDir() / ".local" / "share" / "smartkey";
+    return {};
 }
 
 std::filesystem::path resolveStateLogDir() {
@@ -88,11 +73,7 @@ std::filesystem::path resolveStateLogDir() {
             return out / "logs";
         }
     }
-    if (const char *xdg = std::getenv("XDG_STATE_HOME");
-        xdg != nullptr && xdg[0] != '\0') {
-        return std::filesystem::path(xdg) / "smartkey" / "logs";
-    }
-    return resolveHomeDir() / ".local" / "state" / "smartkey" / "logs";
+    return {};
 }
 
 std::vector<std::filesystem::path> buildDictSearchDirList() {
@@ -109,7 +90,9 @@ std::vector<std::filesystem::path> buildDictSearchDirList() {
         pushUnique(std::filesystem::path(overrideDir));
     }
 
-    pushUnique(resolveUserDataDir() / "dicts");
+    if (const auto userDataDir = resolveUserDataDir(); !userDataDir.empty()) {
+        pushUnique(userDataDir / "dicts");
+    }
 
     if (const char *xdgDirs = std::getenv("XDG_DATA_DIRS");
         xdgDirs != nullptr && xdgDirs[0] != '\0') {
@@ -143,7 +126,11 @@ ibus::smartkey::ToggleShortcut loadToggleShortcut() {
         envSpec != nullptr && envSpec[0] != '\0') {
         return ibus::smartkey::ToggleShortcut::parse(envSpec);
     }
-    const std::filesystem::path confPath = resolveConfigDir() / "ibus.conf";
+    const auto cfgDir = resolveConfigDir();
+    if (cfgDir.empty()) {
+        return {};
+    }
+    const std::filesystem::path confPath = cfgDir / "ibus.conf";
     std::ifstream in(confPath);
     if (!in.is_open()) {
         return {};
@@ -461,6 +448,9 @@ void smartkey_ibus_engine_disable(IBusEngine *engine) {
         self->cpp->cursorPos = 0;
         self->cpp->anchorPos = 0;
     }
+    if (rt.engine != nullptr) {
+        smartkey_engine_flush_now(rt.engine);
+    }
     auto *parentClass =
         IBUS_ENGINE_CLASS(smartkey_ibus_engine_parent_class);
     if (parentClass->disable != nullptr) {
@@ -512,6 +502,9 @@ void handleFocusOut(IBusEngine *engine) {
         self->cpp->inputHints = IBUS_INPUT_HINT_NONE;
         self->cpp->selfReplaceGuardUntilMs = 0;
         recomputeEffectiveProfile(self);
+    }
+    if (rt.engine != nullptr) {
+        smartkey_engine_flush_now(rt.engine);
     }
 }
 
@@ -636,7 +629,8 @@ void smartkey_ibus_engine_set_surrounding_text(IBusEngine *engine,
 
     const auto verdict = self->cpp->deleteTracker.onSurroundingUpdate(
         textStr, cursor_pos, anchor_pos);
-    if (verdict == ibus::smartkey::DeleteCheckVerdict::DroppedDeletion) {
+    switch (verdict) {
+    case ibus::smartkey::DeleteCheckVerdict::DroppedDeletion:
         if (self->cpp->session != nullptr && rt.engine != nullptr) {
             SmartKeySessionSnapshot snap{};
             if (smartkey_session_debug_snapshot(self->cpp->session, &snap) &&
@@ -650,6 +644,11 @@ void smartkey_ibus_engine_set_surrounding_text(IBusEngine *engine,
         }
         recomputeEffectiveProfile(self);
         return;
+    case ibus::smartkey::DeleteCheckVerdict::NoCheck:
+    case ibus::smartkey::DeleteCheckVerdict::StalePreCommit:
+    case ibus::smartkey::DeleteCheckVerdict::Confirmed:
+    case ibus::smartkey::DeleteCheckVerdict::Inconclusive:
+        break;
     }
 
     if (!self->cpp->selfCommitting && cursor_pos == anchor_pos &&
@@ -744,9 +743,13 @@ gboolean smartkey_ibus_engine_process_key_event(IBusEngine *engine,
     // text so an unsupported client never ends up with `orig + replacement`.
     const bool hasCap =
         (st->clientCapabilities & IBUS_CAP_SURROUNDING_TEXT) != 0;
-    const bool canDelete = hasCap && st->deleteTracker.canIssueDelete();
+    const bool deleteFitsInt =
+        action.delete_chars <=
+        static_cast<uint32_t>(std::numeric_limits<gint>::max());
+    const bool canDelete =
+        hasCap && deleteFitsInt && st->deleteTracker.canIssueDelete();
     const bool midwordPrefix =
-        action.delete_chars > 0 && st->hasFreshSurrounding &&
+        action.delete_chars > 0 && deleteFitsInt && st->hasFreshSurrounding &&
         ibus::smartkey::hasPrecedingWordChar(st->surroundingUtf8, st->cursorPos,
                                              action.delete_chars);
     if ((action.delete_chars > 0 && !canDelete) || midwordPrefix) {
@@ -968,23 +971,34 @@ bool SmartKeyIBusRuntime::init(bool registerDbusReload,
     }
     std::error_code ec;
     const auto cfgDir = resolveConfigDir();
-    std::filesystem::create_directories(cfgDir, ec);
+    if (!cfgDir.empty()) {
+        std::filesystem::create_directories(cfgDir, ec);
+    }
     const auto logDir = resolveStateLogDir();
-    std::filesystem::create_directories(logDir, ec);
+    if (!logDir.empty()) {
+        std::filesystem::create_directories(logDir, ec);
+    }
 
     const auto dictDirList = buildDictSearchDirList();
     const std::string dictDirs = joinPaths(dictDirList);
-    const std::string rulesPath = (cfgDir / "rules.toml").string();
-    const std::string statePath = (cfgDir / "learner_state.json").string();
+    const std::string rulesPath =
+        cfgDir.empty() ? std::string{} : (cfgDir / "rules.toml").string();
+    const std::string statePath =
+        cfgDir.empty() ? std::string{}
+                       : (cfgDir / "learner_state.json").string();
 
     engine = smartkey_engine_new_with_dict_dirs(
-        dictDirs.c_str(), rulesPath.c_str(), statePath.c_str(),
+        dictDirs.c_str(),
+        rulesPath.empty() ? nullptr : rulesPath.c_str(),
+        statePath.empty() ? nullptr : statePath.c_str(),
         SMARTKEY_PRESET_BALANCED);
     if (engine == nullptr) {
         return false;
     }
     smartkey_engine_set_flush_policy(engine, SMARTKEY_FLUSH_DEFERRED);
-    smartkey_engine_set_log_dir(engine, logDir.c_str());
+    if (!logDir.empty()) {
+        smartkey_engine_set_log_dir(engine, logDir.c_str());
+    }
     toggleShortcut = loadToggleShortcut();
 
     for (const auto &dir : dictDirList) {
@@ -1049,6 +1063,7 @@ void SmartKeyIBusRuntime::shutdown() {
         introspectionData = nullptr;
     }
     if (engine != nullptr) {
+        smartkey_engine_flush_now(engine);
         smartkey_engine_free(engine);
         engine = nullptr;
     }
@@ -1072,12 +1087,19 @@ void SmartKeyIBusRuntime::reloadAll() {
     if (engine == nullptr) {
         return;
     }
+    smartkey_engine_flush_now(engine);
     smartkey_engine_reload_dicts(engine);
     SmartKeySettings dummy{};
     smartkey_engine_get_settings(engine, &dummy);
     toggleShortcut = loadToggleShortcut();
     for (SmartKeyIBusEngine *eng : activeEngines) {
-        if (eng != nullptr) {
+        if (eng != nullptr && eng->cpp != nullptr) {
+            if (eng->cpp->session != nullptr) {
+                smartkey_session_reset(eng->cpp->session, engine);
+            }
+            eng->cpp->deleteTracker.resetTrust();
+            eng->cpp->hasFreshSurrounding = false;
+            recomputeEffectiveProfile(eng);
             syncToggleProperty(eng, false);
         }
     }
