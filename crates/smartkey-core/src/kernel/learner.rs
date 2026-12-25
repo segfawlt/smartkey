@@ -218,10 +218,11 @@ fn reject_pair_permanently(
     typed_lower: &str,
     rejected_lower: &str,
 ) -> bool {
-    reject_pair_permanently_with_min(store, lexicon, lang, typed_lower, rejected_lower, 1)
+    reject_pair_permanently_with_min(0, store, lexicon, lang, typed_lower, rejected_lower, 1)
 }
 
 fn reject_pair_permanently_with_min(
+    session_id: u64,
     store: &mut RuleStore,
     lexicon: Option<&PackLexicon>,
     lang: &LangId,
@@ -277,7 +278,7 @@ fn reject_pair_permanently_with_min(
         }
         let _ = store.flush_state();
     }
-    store.add_permanent_block(typed_lower, rejected_lower);
+    store.add_permanent_block_for_session(session_id, lang.as_str(), typed_lower, rejected_lower);
     true
 }
 
@@ -320,6 +321,7 @@ fn clear_pair_rejection(
 /// Demotes/removes a machine-learned `[corrections]` or `[context_corrections]` rule when its
 /// recorded `undos` strictly exceed its recorded `hits`.
 fn maybe_demote_misfiring_machine_rule(
+    session_id: u64,
     store: &mut RuleStore,
     lang: &LangId,
     prev_word: Option<&str>,
@@ -357,7 +359,7 @@ fn maybe_demote_misfiring_machine_rule(
         });
     if fix_misfiring || ctx_misfiring {
         let _ = store.remove_misfiring_machine_rule(lang, prev_word, typed_lower, rejected_lower);
-        store.add_permanent_block(typed_lower, rejected_lower);
+        store.add_permanent_block_for_session(session_id, lang.as_str(), typed_lower, rejected_lower);
         return true;
     }
     false
@@ -392,6 +394,20 @@ pub fn record_undo_keep_verbatim_in_profile(
     rejected: &str,
     profile: AppProfile,
 ) -> LearnEvent {
+    record_undo_keep_verbatim_in_profile_for_session(
+        0, store, lexicon, lang, typed_raw, rejected, profile,
+    )
+}
+
+pub fn record_undo_keep_verbatim_in_profile_for_session(
+    session_id: u64,
+    store: &mut RuleStore,
+    lexicon: Option<&PackLexicon>,
+    lang: &LangId,
+    typed_raw: &str,
+    rejected: &str,
+    profile: AppProfile,
+) -> LearnEvent {
     let trimmed_raw = typed_raw.trim();
     let typed_lower = trimmed_raw.to_lowercase();
     let rejected_lower = rejected.to_lowercase();
@@ -405,8 +421,8 @@ pub fn record_undo_keep_verbatim_in_profile(
             // Pinned words never learn against their curated capitalization, accident or not.
             return LearnEvent::None;
         }
-        store.add_session_word_shield(lang.as_str(), &typed_lower);
-        store.add_session_pair_block(&typed_lower, &rejected_lower);
+        store.add_session_word_shield_for_session(session_id, lang.as_str(), &typed_lower);
+        store.add_session_pair_block_for_session(session_id, lang.as_str(), &typed_lower, &rejected_lower);
         let learn_cfg = store.learning_config().clone();
         if !learn_cfg.allows_fix_learning() {
             return LearnEvent::ShieldedWordSession { word: typed_lower };
@@ -415,7 +431,7 @@ pub fn record_undo_keep_verbatim_in_profile(
             return LearnEvent::ShieldedWordSession { word: typed_lower };
         }
         store.sync_state_before_write();
-        if maybe_demote_misfiring_machine_rule(store, lang, None, &typed_lower, &rejected_lower) {
+        if maybe_demote_misfiring_machine_rule(session_id, store, lang, None, &typed_lower, &rejected_lower) {
             let _ = store.flush_state();
             return LearnEvent::BlockedPairPermanent {
                 typed: typed_lower,
@@ -446,6 +462,7 @@ pub fn record_undo_keep_verbatim_in_profile(
             is_staged_rejection_pair_for(lexicon, lang.as_str(), &typed_lower, &rejected_lower);
         if profile == AppProfile::Chat && !is_curated_pair {
             let promoted = reject_pair_permanently_with_min(
+                session_id,
                 store,
                 lexicon,
                 lang,
@@ -514,7 +531,7 @@ pub fn record_undo_keep_verbatim_in_profile(
                 if typed_lower == rejected_lower && !trimmed_raw.chars().any(char::is_uppercase) {
                     store.downgrade_personal_word_case(&personal_target_lang, &typed_lower);
                 } else if !is_lexicon_offensive_word(lexicon, &typed_lower) {
-                    store.add_personal_word_with_stage(lang, word_to_save, "undo_keep_2x");
+                    store.add_personal_word_with_stage_for_session(session_id, lang, word_to_save, "undo_keep_2x");
                 }
             }
             let _ = store.flush_state();
@@ -619,6 +636,7 @@ pub fn resolve_restored_edit(
     final_committed: &str,
 ) -> Vec<LearnEvent> {
     resolve_restored_edit_inner(
+        0,
         store,
         lexicon,
         None,
@@ -644,10 +662,23 @@ pub fn resolve_restored_edit_in_profile(
     profile: AppProfile,
     edit: RestoredEdit<'_>,
 ) -> Vec<LearnEvent> {
-    resolve_restored_edit_inner(store, lexicon, Some(oracle), lang, profile, edit)
+    resolve_restored_edit_inner(0, store, lexicon, Some(oracle), lang, profile, edit)
+}
+
+pub fn resolve_restored_edit_in_profile_for_session(
+    session_id: u64,
+    store: &mut RuleStore,
+    lexicon: Option<&PackLexicon>,
+    oracle: &dyn crate::traits::VocabularyOracle,
+    lang: &LangId,
+    profile: AppProfile,
+    edit: RestoredEdit<'_>,
+) -> Vec<LearnEvent> {
+    resolve_restored_edit_inner(session_id, store, lexicon, Some(oracle), lang, profile, edit)
 }
 
 fn resolve_restored_edit_inner(
+    session_id: u64,
     store: &mut RuleStore,
     lexicon: Option<&PackLexicon>,
     oracle: Option<&dyn crate::traits::VocabularyOracle>,
@@ -693,7 +724,8 @@ fn resolve_restored_edit_inner(
         // Row 2: Kept verbatim (`"hok " -> "hot " -> BS -> "hok "`)
         if final_is_raw {
             store.resolve_pending_undo_log(raw_typed, rejected, UndoResolution::KeptVerbatim);
-            return vec![record_undo_keep_verbatim_in_profile(
+            return vec![record_undo_keep_verbatim_in_profile_for_session(
+                session_id,
                 store, lexicon, lang, raw_typed, rejected, profile,
             )];
         }
@@ -752,14 +784,14 @@ fn resolve_restored_edit_inner(
         let learn_cfg = store.learning_config().clone();
         if !learn_cfg.allows_fix_learning() {
             if ambiguous_competitor {
-                store.record_pair_cooldown(&raw_lower, &rej_lower);
+                store.record_pair_cooldown_for_session(session_id, lang.as_str(), &raw_lower, &rej_lower);
             } else if !fin_lower.is_empty() {
-                store.add_session_pair_block(&raw_lower, &rej_lower);
+                store.add_session_pair_block_for_session(session_id, lang.as_str(), &raw_lower, &rej_lower);
             }
             return vec![LearnEvent::None];
         }
         if ambiguous_competitor {
-            store.record_pair_cooldown(&raw_lower, &rej_lower);
+            store.record_pair_cooldown_for_session(session_id, lang.as_str(), &raw_lower, &rej_lower);
             return vec![LearnEvent::None];
         }
         let edit_ev = match (lexicon, oracle) {
@@ -771,7 +803,7 @@ fn resolve_restored_edit_inner(
                 raw_typed,
                 final_committed,
             ),
-            _ => record_manual_edit(store, lexicon, lang, prev_word, raw_typed, final_committed),
+            _ => record_manual_edit_for_session(session_id, store, lexicon, lang, prev_word, raw_typed, final_committed),
         };
         if matches!(
             edit_ev,
@@ -787,13 +819,13 @@ fn resolve_restored_edit_inner(
         store.sync_state_before_write();
         store.penalize_motor_edit(&raw_lower, &rej_lower);
         let pair_blocked = if from_machine_learned_rule
-            || maybe_demote_misfiring_machine_rule(store, lang, prev_word, &raw_lower, &rej_lower)
+            || maybe_demote_misfiring_machine_rule(session_id, store, lang, prev_word, &raw_lower, &rej_lower)
         {
-            store.add_permanent_block(&raw_lower, &rej_lower);
+            store.add_permanent_block_for_session(session_id, lang.as_str(), &raw_lower, &rej_lower);
             true
         } else {
-            store.add_session_pair_block(&raw_lower, &rej_lower);
-            reject_pair_permanently_with_min(store, lexicon, lang, &raw_lower, &rej_lower, 2)
+            store.add_session_pair_block_for_session(session_id, lang.as_str(), &raw_lower, &rej_lower);
+            reject_pair_permanently_with_min(session_id, store, lexicon, lang, &raw_lower, &rej_lower, 2)
         };
         let rej_in_lexicon = lexicon.is_some_and(|l| is_lexicon_known_word(l, &rej_lower));
         if !rej_in_lexicon && store.is_explicit_personal_word(lang, &rej_lower) {
@@ -845,8 +877,20 @@ pub fn record_manual_edit(
     orig_raw: &str,
     fixed_raw: &str,
 ) -> LearnEvent {
+    record_manual_edit_for_session(0, store, lexicon, lang, prev_word, orig_raw, fixed_raw)
+}
+
+pub fn record_manual_edit_for_session(
+    session_id: u64,
+    store: &mut RuleStore,
+    lexicon: Option<&PackLexicon>,
+    lang: &LangId,
+    prev_word: Option<&str>,
+    orig_raw: &str,
+    fixed_raw: &str,
+) -> LearnEvent {
     store.with_file_lock(|store| {
-        let ev = record_manual_edit_inner(store, lexicon, lang, prev_word, orig_raw, fixed_raw);
+        let ev = record_manual_edit_inner(session_id, store, lexicon, lang, prev_word, orig_raw, fixed_raw);
         let label = match &ev {
             LearnEvent::StagedCorrection { count, .. } => Some(format!("staged ({count}x)")),
             LearnEvent::GraduatedCorrection { .. } => Some("graduated".to_string()),
@@ -910,6 +954,7 @@ fn is_intentional_cased_token(trimmed: &str) -> bool {
 }
 
 fn record_manual_edit_inner(
+    session_id: u64,
     store: &mut RuleStore,
     lexicon: Option<&PackLexicon>,
     lang: &LangId,
@@ -968,7 +1013,7 @@ fn record_manual_edit_inner(
                     && learn_cfg.mode == LearningMode::Full
                     && learn_cfg.unknown_threshold > 0
                 {
-                    store.add_session_word_shield(lang.as_str(), &fixed_lower);
+                    store.add_session_word_shield_for_session(session_id, lang.as_str(), &fixed_lower);
                     let unk_key = format!("{}:{fixed_lower}", lang.as_str());
                     let preload = learn_cfg.unknown_threshold.saturating_sub(1);
                     if preload > 0 {
@@ -1022,7 +1067,7 @@ fn record_manual_edit_inner(
                             .remove(&format!("corr:{uncase_key}"));
                     }
                     if !is_blocked_proper {
-                        store.add_personal_word_with_stage(
+                        store.add_personal_word_with_stage_for_session(session_id, 
                             lang,
                             fixed_trimmed,
                             "case_fix_2x",
@@ -1089,8 +1134,8 @@ fn record_manual_edit_inner(
 
             if personal_canon_upper.is_some() || curated_proper_active || staged_canon_active {
                 store.reload_if_modified();
-                store.add_session_word_shield(lang.as_str(), &fixed_lower);
-                store.add_session_pair_block(&fixed_lower, &fixed_lower);
+                store.add_session_word_shield_for_session(session_id, lang.as_str(), &fixed_lower);
+                store.add_session_pair_block_for_session(session_id, lang.as_str(), &fixed_lower, &fixed_lower);
                 let canon_key = format!("{}:{fixed_lower}", lang.as_str());
                 let case_key = format!("case:{}:{fixed_lower}", lang.as_str());
                 {
@@ -1105,7 +1150,7 @@ fn record_manual_edit_inner(
                     .is_some_and(|c| !allows_personal_proper_case(active_lex, &fixed_lower, c))
                 {
                     store.remove_personal_word(&personal_target_lang, &fixed_lower);
-                    store.add_permanent_block(&fixed_lower, &fixed_lower);
+                    store.add_permanent_block_for_session(session_id, lang.as_str(), &fixed_lower, &fixed_lower);
                     let _ = store.flush_state();
                     return LearnEvent::BlockedPairPermanent {
                         typed: fixed_lower.clone(),
@@ -1142,7 +1187,7 @@ fn record_manual_edit_inner(
                     } else {
                         store.downgrade_personal_word_case(&personal_target_lang, &fixed_lower);
                     }
-                    store.add_permanent_block(&fixed_lower, &fixed_lower);
+                    store.add_permanent_block_for_session(session_id, lang.as_str(), &fixed_lower, &fixed_lower);
                     let _ = store.flush_state();
                     return LearnEvent::BlockedPairPermanent {
                         typed: fixed_lower.clone(),
@@ -1393,7 +1438,7 @@ fn record_manual_edit_inner(
         };
 
         if target_is_novel_unknown {
-            store.add_session_word_shield(lang.as_str(), &fixed_lower);
+            store.add_session_word_shield_for_session(session_id, lang.as_str(), &fixed_lower);
             if learn_cfg.mode == LearningMode::Full && learn_cfg.unknown_threshold > 0 {
                 let unk_key = format!("{}:{}", lang.as_str(), fixed_lower);
                 if target_to_save.chars().any(char::is_uppercase) {
@@ -1417,7 +1462,7 @@ fn record_manual_edit_inner(
                     .0
                 };
                 if unk_cnt >= learn_cfg.unknown_threshold {
-                    store.add_personal_word_with_stage(
+                    store.add_personal_word_with_stage_for_session(session_id, 
                         lang,
                         &target_to_save,
                         "personal_promoted_2x",
@@ -1459,7 +1504,7 @@ fn record_manual_edit_inner(
             if (target_is_novel_unknown || can_personal_case)
                 && !store.is_personal_word(&fixed_lower)
             {
-                store.add_personal_word_with_stage(
+                store.add_personal_word_with_stage_for_session(session_id, 
                     lang,
                     &target_to_save,
                     "personal_promoted_2x",
@@ -1579,6 +1624,7 @@ pub fn record_untouched_unknown(
     lang: &LangId,
     word_raw: &str,
 ) -> LearnEvent {
+    let session_id = 0u64;
     let word_trimmed = word_raw.trim();
     let lower = word_trimmed.to_lowercase();
     let char_count = lower.chars().count();
@@ -1655,7 +1701,7 @@ pub fn record_untouched_unknown(
                         .state_mut()
                         .staged_timestamps_ms
                         .remove(&format!("unk:{up_key}"));
-                    store.add_personal_word_with_stage(
+                    store.add_personal_word_with_stage_for_session(session_id, 
                         &target_lang,
                         word_trimmed,
                         "case_upgrade_2x",
@@ -1761,7 +1807,7 @@ pub fn record_untouched_unknown(
             } else {
                 "untouched_3x"
             };
-            store.add_personal_word_with_stage(lang, &word_to_save, stage);
+            store.add_personal_word_with_stage_for_session(session_id, lang, &word_to_save, stage);
             store.clear_untouched_unknown(lang, &lower);
             let _ = store.flush_state();
             LearnEvent::GraduatedPersonalWord {
@@ -1779,6 +1825,237 @@ pub fn record_untouched_unknown(
     })
 }
 
+/// Single atomic side effect produced by a pure learner planning step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LearnOp {
+    BumpTelexPassthroughCandidate {
+        lower: String,
+        ttl_days: u32,
+    },
+    BumpTelexRepair {
+        lower: String,
+        ttl_days: u32,
+    },
+    AddTelexPassthrough {
+        raw_ascii: String,
+    },
+    AddPersonalWord {
+        lang: String,
+        word: String,
+    },
+    AddSessionWordShield {
+        lang: String,
+        word: String,
+    },
+    AddSessionPairBlock {
+        lang: String,
+        typed: String,
+        rejected: String,
+    },
+    AddPermanentBlock {
+        lang: String,
+        typed: String,
+        rejected: String,
+    },
+    RecordPairCooldown {
+        lang: String,
+        typed: String,
+        rejected: String,
+    },
+    LogBackspaceUndo {
+        typed: String,
+        rejected: String,
+        resolution: crate::store::UndoResolution,
+    },
+    ResolvePendingUndoLog {
+        typed: String,
+        rejected: String,
+        resolution: crate::store::UndoResolution,
+    },
+}
+
+impl LearnOp {
+    pub fn touches_rules_toml(&self) -> bool {
+        matches!(
+            self,
+            Self::AddTelexPassthrough { .. }
+                | Self::AddPersonalWord { .. }
+                | Self::AddPermanentBlock { .. }
+        )
+    }
+}
+
+/// Output of a pure learner planning function before side effects are applied.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LearnerPlan {
+    pub events: Vec<LearnEvent>,
+    pub ops: Vec<LearnOp>,
+}
+
+impl RuleStore {
+    fn apply_learn_ops_inner(
+        &mut self,
+        session_id: u64,
+        lang: &str,
+        app_id: Option<&str>,
+        ops: Vec<LearnOp>,
+        now_ms: u64,
+    ) {
+        for op in ops {
+            match op {
+                LearnOp::BumpTelexPassthroughCandidate { lower, ttl_days } => {
+                    let st = self.state_mut();
+                    LearnerState::bump_staged_with_ttl(
+                        &mut st.staged_telex_passthrough,
+                        &mut st.staged_timestamps_ms,
+                        &lower,
+                        "pt",
+                        1,
+                        now_ms,
+                        ttl_days,
+                    );
+                }
+                LearnOp::BumpTelexRepair { lower, ttl_days } => {
+                    let st = self.state_mut();
+                    LearnerState::bump_staged_with_ttl(
+                        &mut st.staged_telex_repairs,
+                        &mut st.staged_timestamps_ms,
+                        &lower,
+                        "ptrep",
+                        1,
+                        now_ms,
+                        ttl_days,
+                    );
+                }
+                LearnOp::AddTelexPassthrough { raw_ascii } => {
+                    self.add_telex_passthrough(&raw_ascii);
+                }
+                LearnOp::AddPersonalWord {
+                    lang: word_lang,
+                    word,
+                } => {
+                    let lang_id = LangId(word_lang);
+                    self.add_personal_word_with_stage_for_session(
+                        session_id,
+                        &lang_id,
+                        &word,
+                        "learner",
+                    );
+                }
+                LearnOp::AddSessionWordShield {
+                    lang: shield_lang,
+                    word,
+                } => {
+                    self.add_session_word_shield_for_session(session_id, &shield_lang, &word);
+                }
+                LearnOp::AddSessionPairBlock {
+                    lang: block_lang,
+                    typed,
+                    rejected,
+                } => {
+                    self.add_session_pair_block_for_session(
+                        session_id,
+                        &block_lang,
+                        &typed,
+                        &rejected,
+                    );
+                }
+                LearnOp::AddPermanentBlock {
+                    lang: block_lang,
+                    typed,
+                    rejected,
+                } => {
+                    self.add_permanent_block_for_session(session_id, &block_lang, &typed, &rejected);
+                }
+                LearnOp::RecordPairCooldown {
+                    lang: cd_lang,
+                    typed,
+                    rejected,
+                } => {
+                    self.record_pair_cooldown_for_session(session_id, &cd_lang, &typed, &rejected);
+                }
+                LearnOp::LogBackspaceUndo {
+                    typed,
+                    rejected,
+                    resolution,
+                } => {
+                    self.log_backspace_undo_in(lang, app_id, &typed, &rejected, resolution);
+                }
+                LearnOp::ResolvePendingUndoLog {
+                    typed,
+                    rejected,
+                    resolution,
+                } => {
+                    self.resolve_pending_undo_log(&typed, &rejected, resolution);
+                }
+            }
+        }
+    }
+
+    pub fn apply_learn_ops(
+        &mut self,
+        session_id: u64,
+        lang: &str,
+        app_id: Option<&str>,
+        ops: Vec<LearnOp>,
+        now_ms: u64,
+    ) {
+        if ops.is_empty() {
+            return;
+        }
+        if self.flush_policy() == crate::store::FlushPolicy::Deferred
+            && self.has_background_flush_worker()
+            && self.lock_depth() == 0
+            && !ops.iter().any(LearnOp::touches_rules_toml)
+        {
+            self.mutate_state_passive(|this| {
+                this.apply_learn_ops_inner(session_id, lang, app_id, ops, now_ms);
+            });
+            return;
+        }
+        self.with_file_lock(|this| {
+            this.reload_if_modified();
+            this.sync_state_before_write();
+            this.apply_learn_ops_inner(session_id, lang, app_id, ops, now_ms);
+            let _ = this.flush_state();
+        });
+    }
+
+    pub fn execute_learner_plan(
+        &mut self,
+        session_id: u64,
+        lang: &str,
+        app_id: Option<&str>,
+        now_ms: u64,
+        plan_fn: impl Fn(&RuleStore, u64) -> LearnerPlan,
+    ) -> Vec<LearnEvent> {
+        if self.flush_policy() == crate::store::FlushPolicy::Deferred
+            && self.has_background_flush_worker()
+            && self.lock_depth() == 0
+        {
+            let plan = plan_fn(self, now_ms);
+            if !plan.ops.iter().any(LearnOp::touches_rules_toml) {
+                if !plan.ops.is_empty() {
+                    self.mutate_state_passive(|this| {
+                        this.apply_learn_ops_inner(session_id, lang, app_id, plan.ops, now_ms);
+                    });
+                }
+                return plan.events;
+            }
+        }
+        self.with_file_lock(|this| {
+            this.reload_if_modified();
+            this.sync_state_before_write();
+            let fresh = plan_fn(this, now_ms);
+            if !fresh.ops.is_empty() {
+                this.apply_learn_ops_inner(session_id, lang, app_id, fresh.ops, now_ms);
+                let _ = this.flush_state();
+            }
+            fresh.events
+        })
+    }
+}
+
 /// Stages a candidate ASCII passthrough word for explicit review in `smartkey tui`
 /// without auto-graduating into `rules.toml`.
 pub fn stage_telex_passthrough_candidate(store: &mut RuleStore, raw_ascii: &str) -> LearnEvent {
@@ -1786,32 +2063,24 @@ pub fn stage_telex_passthrough_candidate(store: &mut RuleStore, raw_ascii: &str)
     if lower.len() < 2 || !lower.is_ascii() {
         return LearnEvent::None;
     }
-    store.with_file_lock(|store| {
-        store.reload_if_modified();
-        let learn_cfg = store.learning_config().clone();
-        if !learn_cfg.allows_fix_learning() {
-            return LearnEvent::None;
-        }
-        store.sync_state_before_write();
-        if store.compiled().telex_passthrough.contains(&lower)
-            || store.is_pair_blocked(&lower, &lower)
+    let now_ms = current_epoch_ms();
+    let events = store.execute_learner_plan(0, "vi", None, now_ms, |s, _| {
+        let learn_cfg = s.learning_config();
+        if !learn_cfg.allows_fix_learning()
+            || s.compiled().telex_passthrough.contains(&lower)
+            || s.is_pair_blocked(&lower, &lower)
         {
-            return LearnEvent::None;
+            return LearnerPlan::default();
         }
-        let now_ms = current_epoch_ms();
-        let st = store.state_mut();
-        LearnerState::bump_staged_with_ttl(
-            &mut st.staged_telex_passthrough,
-            &mut st.staged_timestamps_ms,
-            &lower,
-            "pt",
-            1,
-            now_ms,
-            learn_cfg.staged_ttl_days,
-        );
-        let _ = store.flush_state();
-        LearnEvent::None
-    })
+        LearnerPlan {
+            events: Vec::new(),
+            ops: vec![LearnOp::BumpTelexPassthroughCandidate {
+                lower: lower.clone(),
+                ttl_days: learn_cfg.staged_ttl_days,
+            }],
+        }
+    });
+    events.into_iter().next().unwrap_or(LearnEvent::None)
 }
 
 /// Phase 2 (`fcitx5-lotus`): Records when a user repairs a Telex-composed token (`ảu`) back to raw ASCII (`aur`).
@@ -1821,35 +2090,35 @@ pub fn record_telex_passthrough_repair(store: &mut RuleStore, raw_ascii: &str) -
     if lower.len() < 2 || !lower.is_ascii() {
         return LearnEvent::None;
     }
-    store.with_file_lock(|store| {
-        store.reload_if_modified();
-        let learn_cfg = store.learning_config().clone();
+    let now_ms = current_epoch_ms();
+    let events = store.execute_learner_plan(0, "vi", None, now_ms, |s, _| {
+        let learn_cfg = s.learning_config();
         if !learn_cfg.allows_fix_learning() {
-            return LearnEvent::None;
+            return LearnerPlan::default();
         }
-        store.sync_state_before_write();
-        let now_ms = current_epoch_ms();
-        let (count, _) = {
-            let st = store.state_mut();
-            LearnerState::bump_staged_with_ttl(
-                &mut st.staged_telex_repairs,
-                &mut st.staged_timestamps_ms,
-                &lower,
-                "ptrep",
-                1,
-                now_ms,
-                learn_cfg.staged_ttl_days,
-            )
-        };
-        if count >= learn_cfg.fix_threshold.max(1) {
-            store.add_telex_passthrough(&lower);
-            let _ = store.flush_state();
-            LearnEvent::GraduatedTelexPassthrough { raw_ascii: lower }
-        } else {
-            let _ = store.flush_state();
-            LearnEvent::None
+        let next_count = s
+            .state()
+            .staged_telex_repairs
+            .get(&lower)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let mut ops = vec![LearnOp::BumpTelexRepair {
+            lower: lower.clone(),
+            ttl_days: learn_cfg.staged_ttl_days,
+        }];
+        let mut events = Vec::new();
+        if next_count >= learn_cfg.fix_threshold.max(1) {
+            ops.push(LearnOp::AddTelexPassthrough {
+                raw_ascii: lower.clone(),
+            });
+            events.push(LearnEvent::GraduatedTelexPassthrough {
+                raw_ascii: lower.clone(),
+            });
         }
-    })
+        LearnerPlan { events, ops }
+    });
+    events.into_iter().next().unwrap_or(LearnEvent::None)
 }
 
 fn is_valid_prose_word_for_space(
@@ -1883,6 +2152,7 @@ pub fn record_manual_space_split(
     rejected_autocorrect: Option<&str>,
     is_complete_fused: bool,
 ) -> Vec<LearnEvent> {
+    let session_id = 0u64;
     if lang.as_str() == "vi" {
         return Vec::new();
     }
@@ -1922,7 +2192,7 @@ pub fn record_manual_space_split(
 
         if !is_complete_fused {
             if let Some(rejected) = rejected_autocorrect {
-                store.add_session_pair_block(&orig_lower, &rejected.to_lowercase());
+                store.add_session_pair_block_for_session(session_id, lang.as_str(), &orig_lower, &rejected.to_lowercase());
             }
             store.log_manual_backspace_fix(
                 orig_trimmed,

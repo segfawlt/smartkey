@@ -378,7 +378,7 @@ fn six_row_matrix_and_guards_behave_exact_to_spec() {
         let mut buf = String::new();
 
         // In Session 2, `("alot", "a lot")` is ALREADY blocked from the `1x` Undo+Keep in Session 1!
-        assert!(engine.store().is_pair_blocked("alot", "a lot"));
+        assert!(engine.store().view_for_session("en", session.session_id()).is_pair_blocked("alot", "a lot"));
         assert!(!engine.store().compiled().personal_dict.contains("alot"));
 
         // Typing `alot ` a 2nd time stays `alot ` without needing another Backspace, and graduates `alot` to `personal_dict`!
@@ -431,7 +431,10 @@ fn heliboard_mobile_word_hooks_work_portably() {
     session.on_mobile_auto_commit("fomr", "foam");
     let evs1 = session.on_mobile_manual_fix(&mut engine, "fomr", "form");
     assert!(!evs1.iter().any(|e| matches!(e, LearnEvent::BlockedPairPermanent { .. })));
-    assert!(engine.store().is_pair_blocked("fomr", "foam"));
+    assert!(engine
+        .store()
+        .view_for_session("en", session.session_id())
+        .is_pair_blocked("fomr", "foam"));
     session.on_mobile_auto_commit("fomr", "foam");
     let evs2 = session.on_mobile_manual_fix(&mut engine, "fomr", "form");
     assert!(evs2.contains(&LearnEvent::BlockedPairPermanent {
@@ -2915,7 +2918,10 @@ fn focus_loss_and_nav_do_not_permanently_block_unconfirmed_undo_or_partial_split
     // 1. Undo via BackSpace followed by NavOrClick (focus jump / paste shortcut) shields session only,
     //    without permanently blocklisting ("alot", "a lot").
     feed_keys(&mut session, &mut engine, &mut buf, "alot <BS><BS><NAV>");
-    assert!(engine.store().is_pair_blocked("alot", "a lot"));
+    assert!(engine
+        .store()
+        .view_for_session("en", session.session_id())
+        .is_pair_blocked("alot", "a lot"));
     assert!(!engine
         .store()
         .compiled()
@@ -3132,7 +3138,7 @@ fn learning_config_modes_scopes_thresholds_and_ttl() {
     let mut prose_sess = SmartKeySession::new();
     buf.clear();
     feed_keys(&mut prose_sess, &mut engine, &mut buf, "alot <BS><BS> ");
-    assert!(engine.store().is_pair_blocked("alot", "a lot"));
+    assert!(engine.store().view_for_session("en", prose_sess.session_id()).is_pair_blocked("alot", "a lot"));
     assert!(!engine
         .store()
         .compiled()
@@ -3384,22 +3390,36 @@ fn ambiguous_third_word_undo_decaying_cooldown_vs_clearly_worse_and_off_mode() {
         "ambiguous competitor edit must not stage or graduate receny->recency"
     );
 
-    let p1 = engine.store().pair_cooldown_penalty_for("receny", "recent");
+    let p1 = engine.store().pair_cooldown_penalty_for_session(
+        session.session_id(),
+        "en",
+        "receny",
+        "recent",
+    );
     assert!(
         (p1 - (-0.25 * 0.90)).abs() < 1e-5,
         "expected k=1 cooldown -0.225 right after word commit, got {p1}"
     );
-    engine.store_mut().bump_committed_word_seq();
-    let p2 = engine.store().pair_cooldown_penalty_for("receny", "recent");
+    engine
+        .store_mut()
+        .bump_committed_word_seq_for_session(session.session_id());
+    let p2 = engine.store().pair_cooldown_penalty_for_session(
+        session.session_id(),
+        "en",
+        "receny",
+        "recent",
+    );
     assert!(
         (p2 - (-0.25 * 0.90_f32.powi(2))).abs() < 1e-5,
         "expected k=2 cooldown -0.2025, got {p2}"
     );
     for _ in 2..32 {
-        engine.store_mut().bump_committed_word_seq();
+        engine
+            .store_mut()
+            .bump_committed_word_seq_for_session(session.session_id());
     }
     assert_eq!(
-        engine.store().pair_cooldown_penalty_for("receny", "recent"),
+        engine.store().pair_cooldown_penalty_for_session(session.session_id(), "en", "receny", "recent"),
         0.0,
         "cooldown must decay back to 0.0 after 32 words"
     );
@@ -3408,7 +3428,7 @@ fn ambiguous_third_word_undo_decaying_cooldown_vs_clearly_worse_and_off_mode() {
     session.on_mobile_auto_commit("fomr", "foam");
     let ev1 = session.on_mobile_manual_fix(&mut engine, "fomr", "form");
     assert!(ev1.iter().all(|e| !matches!(e, LearnEvent::BlockedPairPermanent { .. })));
-    assert!(engine.store().is_pair_blocked("fomr", "foam"));
+    assert!(engine.store().view_for_session("en", session.session_id()).is_pair_blocked("fomr", "foam"));
     assert!(!engine
         .store()
         .compiled()
@@ -3439,12 +3459,12 @@ fn ambiguous_third_word_undo_decaying_cooldown_vs_clearly_worse_and_off_mode() {
     let mut off_sess = SmartKeySession::new();
     off_sess.on_mobile_auto_commit("receny", "recent");
     let _ = off_sess.on_mobile_manual_fix(&mut off_engine, "receny", "recency");
-    assert!(off_engine.store().pair_cooldown_penalty_for("receny", "recent") < 0.0);
-    assert!(!off_engine.store().is_pair_blocked("receny", "recent"));
+    assert!(off_engine.store().pair_cooldown_penalty_for_session(off_sess.session_id(), "en", "receny", "recent") < 0.0);
+    assert!(!off_engine.store().view_for_session("en", off_sess.session_id()).is_pair_blocked("receny", "recent"));
 
     off_sess.on_mobile_auto_commit("fomr", "foam");
     let _ = off_sess.on_mobile_manual_fix(&mut off_engine, "fomr", "form");
-    assert!(off_engine.store().is_pair_blocked("fomr", "foam"));
+    assert!(off_engine.store().view_for_session("en", off_sess.session_id()).is_pair_blocked("fomr", "foam"));
     assert!(off_engine.store().compiled().blocklist.is_empty());
     assert!(off_engine.store().compiled().corrections.is_empty());
     assert!(off_engine.store().state().staged_corrections.is_empty());

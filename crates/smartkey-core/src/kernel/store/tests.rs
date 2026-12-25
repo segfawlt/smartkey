@@ -391,31 +391,31 @@ fn lookup_correction_scopes_top_level_table_to_en_and_keeps_snippets_global() {
     store.set_snippet(";sig", "Best regards").unwrap();
 
     // Active lang "en" sees top-level [corrections], not [lang.vi.corrections] / [lang.es.corrections]
-    store.set_active_lang(LangId::en());
-    assert_eq!(store.lookup_correction("r"), Some("or"));
-    assert_eq!(store.lookup_correction("dak"), None);
-    assert_eq!(store.lookup_correction("xqtypo"), None);
-    assert_eq!(store.lookup_snippet(";sig"), Some("Best regards"));
+    let en_view = store.view_for("en");
+    assert_eq!(en_view.lookup_correction("r"), Some("or"));
+    assert_eq!(en_view.lookup_correction("dak"), None);
+    assert_eq!(en_view.lookup_correction("xqtypo"), None);
+    assert_eq!(en_view.lookup_snippet(";sig"), Some("Best regards"));
 
     // Empty lang falls back to top-level [corrections]
-    store.set_active_lang(LangId(String::new()));
-    assert_eq!(store.lookup_correction("r"), Some("or"));
-    assert_eq!(store.lookup_correction("dak"), None);
-    assert_eq!(store.lookup_snippet(";sig"), Some("Best regards"));
+    let empty_view = store.view_for("");
+    assert_eq!(empty_view.lookup_correction("r"), Some("or"));
+    assert_eq!(empty_view.lookup_correction("dak"), None);
+    assert_eq!(empty_view.lookup_snippet(";sig"), Some("Best regards"));
 
     // Active lang "vi" sees [lang.vi.corrections] ONLY, never top-level English [corrections]
-    store.set_active_lang(LangId::vi());
-    assert_eq!(store.lookup_correction("r"), None);
-    assert_eq!(store.lookup_correction("dak"), Some("Đắk"));
-    assert_eq!(store.lookup_correction("xqtypo"), None);
-    assert_eq!(store.lookup_snippet(";sig"), Some("Best regards"));
+    let vi_view = store.view_for("vi");
+    assert_eq!(vi_view.lookup_correction("r"), None);
+    assert_eq!(vi_view.lookup_correction("dak"), Some("Đắk"));
+    assert_eq!(vi_view.lookup_correction("xqtypo"), None);
+    assert_eq!(vi_view.lookup_snippet(";sig"), Some("Best regards"));
 
     // Active lang "es" sees [lang.es.corrections] ONLY
-    store.set_active_lang(LangId("es".to_string()));
-    assert_eq!(store.lookup_correction("r"), None);
-    assert_eq!(store.lookup_correction("dak"), None);
-    assert_eq!(store.lookup_correction("xqtypo"), Some("porque"));
-    assert_eq!(store.lookup_snippet(";sig"), Some("Best regards"));
+    let es_view = store.view_for("es");
+    assert_eq!(es_view.lookup_correction("r"), None);
+    assert_eq!(es_view.lookup_correction("dak"), None);
+    assert_eq!(es_view.lookup_correction("xqtypo"), Some("porque"));
+    assert_eq!(es_view.lookup_snippet(";sig"), Some("Best regards"));
 }
 
 #[test]

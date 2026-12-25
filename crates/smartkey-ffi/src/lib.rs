@@ -1246,7 +1246,7 @@ pub unsafe extern "C" fn smartkey_engine_is_pair_blocked(
             return false;
         };
         eng.store()
-            .is_pair_blocked(&t.to_lowercase(), &c.to_lowercase())
+            .is_pair_blocked_any_session(&t.to_lowercase(), &c.to_lowercase())
     })
 }
 

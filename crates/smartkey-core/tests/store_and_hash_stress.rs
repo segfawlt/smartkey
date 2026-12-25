@@ -344,13 +344,11 @@ fn rf2_parse_locked_session_isolation_and_read_lru_survival() {
         RuleStore::load_or_init(rules_path, state_path, Preset::Balanced).unwrap();
     assert!(store.is_parse_locked());
 
-    store.set_active_session_id(10);
-    store.add_permanent_block("teh", "the");
+    store.add_permanent_block_for_session(10, "en", "teh", "the");
     assert!(store.view_for_session("en", 10).is_pair_blocked("teh", "the"));
     assert!(!store.view_for_session("en", 20).is_pair_blocked("teh", "the"));
     assert!(!store.view_for_session("en", 0).is_pair_blocked("teh", "the"));
 
-    store.set_active_session_id(0);
     store.add_session_word_shield_for_session(1, "en", "hotwin");
     assert!(store.view_for_session("en", 1).is_undo_shielded("hotwin"));
 

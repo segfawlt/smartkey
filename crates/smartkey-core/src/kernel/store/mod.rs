@@ -102,12 +102,9 @@ pub struct RuleStore {
     doc: DocumentMut,
     compiled: CompiledRules,
     state: LearnerState,
-    active_lang: LangId,
     event_log: EventLog,
     /// Derived `O(1)` set of `(lang, lower_word)` shielded by `staged_undo_keep` intersected with `scoped_blocklist`.
     undo_shielded_words: BTreeSet<(String, String)>,
-    /// Currently active session slot ID for direct `RuleStore` mutations (`0` = default slot).
-    active_session_id: u64,
     /// Per-window isolated `SessionRuntimeSlot`s keyed by `session_id` (capped at `MAX_TRACKED_SESSIONS`).
     session_slots: BTreeMap<u64, SessionRuntimeSlot>,
     /// Monotonic counter used for LRU eviction when `> MAX_TRACKED_SESSIONS` slots are active.
@@ -157,10 +154,8 @@ impl RuleStore {
             doc,
             compiled,
             state: LearnerState::default(),
-            active_lang: LangId::en(),
             event_log: EventLog::new(),
             undo_shielded_words: BTreeSet::new(),
-            active_session_id: 0,
             session_slots: BTreeMap::new(),
             access_clock: AtomicU64::new(0),
             flush_policy: FlushPolicy::Immediate,
@@ -195,10 +190,8 @@ impl RuleStore {
             doc,
             compiled,
             state: LearnerState::default(),
-            active_lang: LangId::en(),
             event_log: EventLog::new(),
             undo_shielded_words: BTreeSet::new(),
-            active_session_id: 0,
             session_slots: BTreeMap::new(),
             access_clock: AtomicU64::new(0),
             flush_policy: FlushPolicy::Immediate,
@@ -313,10 +306,8 @@ impl RuleStore {
             doc,
             compiled,
             state,
-            active_lang: LangId::en(),
             event_log: EventLog::new(),
             undo_shielded_words: BTreeSet::new(),
-            active_session_id: 0,
             session_slots: BTreeMap::new(),
             access_clock: AtomicU64::new(0),
             flush_policy: FlushPolicy::Immediate,
@@ -440,10 +431,8 @@ impl RuleStore {
             doc,
             compiled,
             state,
-            active_lang: LangId::en(),
             event_log: EventLog::new(),
             undo_shielded_words: BTreeSet::new(),
-            active_session_id: 0,
             session_slots: BTreeMap::new(),
             access_clock: AtomicU64::new(0),
             flush_policy: FlushPolicy::Immediate,
@@ -485,22 +474,23 @@ impl RuleStore {
         self.event_log.dir()
     }
 
-    pub fn set_current_app(&mut self, app: Option<&str>) {
-        self.event_log.set_app(app);
-    }
-
-    pub fn current_app(&self) -> Option<&str> {
-        self.event_log.app()
-    }
-
     pub fn diagnostics(&self) -> &DiagnosticsConfig {
         &self.compiled.diagnostics
     }
 
     pub fn record_event_only(&mut self, ev: &DiagnosticEvent) {
+        self.record_event_only_in("en", None, ev);
+    }
+
+    pub fn record_event_only_in(
+        &mut self,
+        lang: &str,
+        app: Option<&str>,
+        ev: &DiagnosticEvent,
+    ) {
         if self.compiled.diagnostics.event_log {
             self.event_log
-                .record(&self.compiled.diagnostics, self.active_lang.as_str(), ev);
+                .record_with_app(&self.compiled.diagnostics, lang, app, ev);
         }
     }
 
@@ -543,8 +533,11 @@ impl RuleStore {
     }
 
     pub fn bump_committed_word_seq(&mut self) {
-        let sid = self.active_session_id;
-        let slot = self.slot_mut(sid);
+        self.bump_committed_word_seq_for_session(0);
+    }
+
+    pub fn bump_committed_word_seq_for_session(&mut self, session_id: u64) {
+        let slot = self.slot_mut(session_id);
         slot.committed_word_seq = slot.committed_word_seq.saturating_add(1);
         if !slot.pair_cooldowns.is_empty() {
             let cur = slot.committed_word_seq;
@@ -554,23 +547,30 @@ impl RuleStore {
     }
 
     pub fn record_pair_cooldown(&mut self, typed_lower: &str, rejected_lower: &str) {
-        let sid = self.active_session_id;
-        let lang = self.active_lang.as_str().to_string();
-        let slot = self.slot_mut(sid);
+        self.record_pair_cooldown_for_session(0, "en", typed_lower, rejected_lower);
+    }
+
+    pub fn record_pair_cooldown_for_session(
+        &mut self,
+        session_id: u64,
+        lang: &str,
+        typed_lower: &str,
+        rejected_lower: &str,
+    ) {
+        let slot = self.slot_mut(session_id);
         let seq = slot.committed_word_seq;
         slot.pair_cooldowns.insert(
-            (lang, typed_lower.to_string(), rejected_lower.to_string()),
+            (
+                lang.to_string(),
+                typed_lower.to_string(),
+                rejected_lower.to_string(),
+            ),
             seq,
         );
     }
 
     pub fn pair_cooldown_penalty_for(&self, typed_lower: &str, candidate_lower: &str) -> f32 {
-        self.pair_cooldown_penalty_for_session(
-            self.active_session_id,
-            self.active_lang.as_str(),
-            typed_lower,
-            candidate_lower,
-        )
+        self.pair_cooldown_penalty_for_session(0, "en", typed_lower, candidate_lower)
     }
 
     pub fn pair_cooldown_penalty_for_session(
@@ -601,24 +601,12 @@ impl RuleStore {
         0.0
     }
 
-    /// Sets the active session slot ID used by direct `RuleStore` mutation methods (`0` = default slot).
-    pub fn set_active_session_id(&mut self, session_id: u64) {
-        self.active_session_id = session_id;
-    }
-
-    pub fn active_session_id(&self) -> u64 {
-        self.active_session_id
-    }
-
     /// Releases a `SessionRuntimeSlot` when a host window closes.
     pub fn release_session(&mut self, session_id: u64) {
         if session_id == 0 {
             return;
         }
         self.session_slots.remove(&session_id);
-        if self.active_session_id == session_id {
-            self.active_session_id = 0;
-        }
     }
 
     /// Returns the number of currently tracked non-zero `SessionRuntimeSlot`s.
@@ -704,6 +692,10 @@ impl RuleStore {
     /// Returns the active `FlushPolicy` for `learner_state.json`.
     pub fn flush_policy(&self) -> FlushPolicy {
         self.flush_policy
+    }
+
+    pub fn lock_depth(&self) -> usize {
+        self.lock_depth
     }
 
     /// Configures `FlushPolicy` (`Immediate` flushes any pending deferred snapshot synchronously before switching).
@@ -873,14 +865,6 @@ impl RuleStore {
         }
     }
 
-    pub fn set_active_lang(&mut self, lang: LangId) {
-        self.active_lang = lang;
-    }
-
-    pub fn active_lang(&self) -> &LangId {
-        &self.active_lang
-    }
-
     pub fn compiled(&self) -> &CompiledRules {
         &self.compiled
     }
@@ -937,7 +921,7 @@ impl RuleStore {
 
     /// Adds an immediate session-level word shield (e.g. on `1x` Undo + Keep Verbatim).
     pub fn add_session_word_shield(&mut self, lang: &str, lower_word: &str) {
-        self.add_session_word_shield_for_session(self.active_session_id, lang, lower_word);
+        self.add_session_word_shield_for_session(0, lang, lower_word);
     }
 
     /// Adds a session-level word shield isolated to `session_id`.
@@ -954,13 +938,7 @@ impl RuleStore {
 
     /// Adds an immediate session-level pair block.
     pub fn add_session_pair_block(&mut self, typed_lower: &str, rejected_lower: &str) {
-        let lang = self.active_lang.as_str().to_string();
-        self.add_session_pair_block_for_session(
-            self.active_session_id,
-            &lang,
-            typed_lower,
-            rejected_lower,
-        );
+        self.add_session_pair_block_for_session(0, "en", typed_lower, rejected_lower);
     }
 
     /// Adds a session-level pair block isolated to `(session_id, lang)`.
@@ -976,5 +954,20 @@ impl RuleStore {
             typed_lower.to_string(),
             rejected_lower.to_string(),
         ));
+    }
+
+    pub fn is_pair_blocked_any_session(&self, typed_lower: &str, candidate_lower: &str) -> bool {
+        if self
+            .compiled
+            .blocklist
+            .contains(&(typed_lower.to_string(), candidate_lower.to_string()))
+        {
+            return true;
+        }
+        self.session_slots.values().any(|slot| {
+            slot.session_blocked_pairs
+                .iter()
+                .any(|(_, t, c)| t == typed_lower && c == candidate_lower)
+        })
     }
 }

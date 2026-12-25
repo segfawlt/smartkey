@@ -252,9 +252,8 @@ fn multilang_session_routes_es_and_fr_packs_and_guards_learner() {
     // Spanish shorthand expansion + capitalize_standalone_i=false routing:
     assert_eq!(feed_text(&mut session, &mut engine, "xq i "), "porque i ");
 
-    // `explain_token` inspects active_lang ("es"):
-    engine.store_mut().set_active_lang(LangId("es".to_string()));
-    let exp = engine.explain_token("xq", &EvalContext::default());
+    // `explain_token_for_lang` inspects explicit lang ("es"):
+    let exp = engine.explain_token_for_lang("es", "xq", &EvalContext::default());
     assert!(matches!(
         exp.outcome,
         EvalOutcome::Autocorrect {
@@ -867,9 +866,7 @@ fn multi_lang_session_views_isolate_rules_and_bilingual_vi_stages_contractions()
     engine
         .store_mut()
         .add_correction(&LangId("es".into()), "qeu", "que");
-    engine.store_mut().set_active_lang(LangId("es".into()));
-
-    // English session still sees `teh -> the` even though `engine.store.active_lang` is `"es"`:
+    // English session sees `teh -> the` isolated from `"es"` rules:
     let mut en_session = SmartKeySession::new();
     en_session.set_lang(LangId::en());
     let mut cands = Vec::new();
@@ -1382,7 +1379,6 @@ fn f02_tab_in_editing_restored_commits_third_word_and_handles_empty_buf() {
 #[test]
 fn f03_explain_token_fallback_uses_explicit_lang_not_active_lang() {
     let mut engine = SmartKeyEngine::in_memory_default().unwrap();
-    engine.store_mut().set_active_lang(LangId::en());
     engine
         .store_mut()
         .add_correction(&LangId("fr".to_string()), "bonjr", "bonjour");
@@ -1390,7 +1386,7 @@ fn f03_explain_token_fallback_uses_explicit_lang_not_active_lang() {
     let cfg = crate::types::ScorerConfig::default();
 
     // "fr" has no Data scorer, so explain_token_for_lang_with_config hits the fallback path.
-    // active_lang is "en", so passing "fr" must still return the "fr" correction rule.
+    // Passing "fr" must still return the "fr" correction rule.
     let exp = engine.explain_token_for_lang_with_config("fr", "bonjr", &ctx, &cfg);
     assert!(
         matches!(

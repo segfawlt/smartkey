@@ -556,6 +556,7 @@ impl RuleStore {
 
     fn record_rule_hit_from_autocorrect(
         &mut self,
+        lang: &str,
         prev_word: Option<&str>,
         typed: &str,
         applied: &str,
@@ -568,7 +569,6 @@ impl RuleStore {
                 if typed_core.is_empty() {
                     return;
                 }
-                let lang = self.active_lang.as_str();
                 if self
                     .compiled
                     .lang_corrections
@@ -603,7 +603,6 @@ impl RuleStore {
                 if applied_core.is_empty() {
                     return;
                 }
-                let lang = self.active_lang.as_str();
                 if lang != "en"
                     && self
                         .compiled
@@ -790,7 +789,7 @@ impl RuleStore {
     }
 
     pub fn log_autocorrect_applied(&mut self, typed: &str, applied: &str, kind: MatchKind) {
-        self.log_autocorrect_applied_with_context(None, typed, applied, kind);
+        self.log_autocorrect_applied_with_context_in("en", None, None, typed, applied, kind);
     }
 
     pub fn log_autocorrect_applied_with_context(
@@ -800,11 +799,23 @@ impl RuleStore {
         applied: &str,
         kind: MatchKind,
     ) {
+        self.log_autocorrect_applied_with_context_in("en", None, prev_word, typed, applied, kind);
+    }
+
+    pub fn log_autocorrect_applied_with_context_in(
+        &mut self,
+        lang: &str,
+        app: Option<&str>,
+        prev_word: Option<&str>,
+        typed: &str,
+        applied: &str,
+        kind: MatchKind,
+    ) {
         if !self.should_flush_passive_state() {
             return;
         }
         self.mutate_state_passive(|this| {
-            this.record_rule_hit_from_autocorrect(prev_word, typed, applied, kind);
+            this.record_rule_hit_from_autocorrect(lang, prev_word, typed, applied, kind);
             let key = format!("{}->{}", typed.to_lowercase(), applied.to_lowercase());
             let total_count = {
                 let e = this.state.applied_counts.entry(key).or_insert(0);
@@ -817,12 +828,23 @@ impl RuleStore {
                 kind,
                 total_count,
             };
-            this.record_event_only(&ev);
+            this.record_event_only_in(lang, app, &ev);
             this.state.push_event(ev);
         });
     }
 
     pub fn log_backspace_undo(&mut self, typed: &str, rejected: &str, resolution: UndoResolution) {
+        self.log_backspace_undo_in("en", None, typed, rejected, resolution);
+    }
+
+    pub fn log_backspace_undo_in(
+        &mut self,
+        lang: &str,
+        app: Option<&str>,
+        typed: &str,
+        rejected: &str,
+        resolution: UndoResolution,
+    ) {
         if !self.should_flush_passive_state() {
             return;
         }
@@ -841,7 +863,7 @@ impl RuleStore {
                 undo_count,
             };
             if !is_triggered {
-                this.record_event_only(&ev);
+                this.record_event_only_in(lang, app, &ev);
             }
             this.state.push_event(ev);
         });
@@ -949,6 +971,17 @@ impl RuleStore {
     }
 
     pub fn log_manual_backspace_fix(&mut self, orig: &str, fixed: &str, outcome: &str) {
+        self.log_manual_backspace_fix_in("en", None, orig, fixed, outcome);
+    }
+
+    pub fn log_manual_backspace_fix_in(
+        &mut self,
+        lang: &str,
+        app: Option<&str>,
+        orig: &str,
+        fixed: &str,
+        outcome: &str,
+    ) {
         let orig_t = orig.trim();
         let fixed_t = fixed.trim();
         let orig_l = orig_t.to_lowercase();
@@ -976,13 +1009,25 @@ impl RuleStore {
                 outcome: outcome.to_string(),
                 attempt_count,
             };
-            this.record_event_only(&ev);
+            this.record_event_only_in(lang, app, &ev);
             this.state.push_event(ev);
         });
     }
 
     pub fn log_unfixed_unknown(
         &mut self,
+        word: &str,
+        best_candidate: Option<&str>,
+        best_score: f32,
+        threshold: f32,
+    ) {
+        self.log_unfixed_unknown_in("en", None, word, best_candidate, best_score, threshold);
+    }
+
+    pub fn log_unfixed_unknown_in(
+        &mut self,
+        lang: &str,
+        app: Option<&str>,
         word: &str,
         best_candidate: Option<&str>,
         best_score: f32,
@@ -1013,7 +1058,7 @@ impl RuleStore {
                 threshold,
                 total_count,
             };
-            this.record_event_only(&ev);
+            this.record_event_only_in(lang, app, &ev);
             this.state.push_event(ev);
         });
     }
@@ -1079,11 +1124,21 @@ impl RuleStore {
     }
 
     pub fn log_word_unchanged(&mut self, word: &str, reason: MatchKind) {
+        self.log_word_unchanged_in("en", None, word, reason);
+    }
+
+    pub fn log_word_unchanged_in(
+        &mut self,
+        lang: &str,
+        app_id: Option<&str>,
+        word: &str,
+        reason: MatchKind,
+    ) {
         let ev = DiagnosticEvent::WordUnchanged {
             word: word.to_string(),
             reason,
         };
-        self.record_event_only(&ev);
+        self.record_event_only_in(lang, app_id, &ev);
     }
 
     pub fn log_rule_learned(&mut self, rule: &str, stage: &str, previous: Option<String>) {

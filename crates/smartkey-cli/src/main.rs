@@ -3115,7 +3115,6 @@ fn cmd_explain(args: &[String]) -> CliResult {
     if let Some(d) = dialect {
         store.scorer_config_mut().dialect = d;
     }
-    store.set_active_lang(lang);
 
     let engine = SmartKeyEngine::new_auto(store);
     let ctx = EvalContext {
@@ -3124,7 +3123,7 @@ fn cmd_explain(args: &[String]) -> CliResult {
         at_sentence_start: sentence_start,
         ..EvalContext::default()
     };
-    let exp = engine.explain_token(&tok, &ctx);
+    let exp = engine.explain_token_for_lang(lang.as_str(), &tok, &ctx);
 
     if as_json {
         println!("{}", serde_json::to_string_pretty(&exp).unwrap());

@@ -16,17 +16,35 @@ impl RuleStore {
         self.add_permanent_block_with_origin(typed_lower, rejected_lower, RuleOrigin::UndoReject);
     }
 
+    pub fn add_permanent_block_for_session(
+        &mut self,
+        session_id: u64,
+        lang: &str,
+        typed_lower: &str,
+        rejected_lower: &str,
+    ) {
+        let _ = self.try_add_permanent_block_with_origin(
+            session_id,
+            lang,
+            typed_lower,
+            rejected_lower,
+            RuleOrigin::UndoReject,
+        );
+    }
+
     pub fn add_permanent_block_with_origin(
         &mut self,
         typed_lower: &str,
         rejected_lower: &str,
         origin: RuleOrigin,
     ) {
-        let _ = self.try_add_permanent_block_with_origin(typed_lower, rejected_lower, origin);
+        let _ = self.try_add_permanent_block_with_origin(0, "en", typed_lower, rejected_lower, origin);
     }
 
     fn try_add_permanent_block_with_origin(
         &mut self,
+        session_id: u64,
+        lang: &str,
         typed_lower: &str,
         rejected_lower: &str,
         origin: RuleOrigin,
@@ -35,10 +53,8 @@ impl RuleStore {
             this.sync_external_edits_before_write();
             this.sync_external_state_before_write();
             if this.parse_locked {
-                let lang = this.active_lang.as_str().to_string();
-                let sid = this.active_session_id;
-                this.slot_mut(sid).session_blocked_pairs.insert((
-                    lang,
+                this.slot_mut(session_id).session_blocked_pairs.insert((
+                    lang.to_string(),
                     typed_lower.to_string(),
                     rejected_lower.to_string(),
                 ));
@@ -217,8 +233,17 @@ impl RuleStore {
     /// (without falling through to global English `personal_dict`), preventing English homographs
     /// from blocking Vietnamese Telex typo rescue unless explicitly added under `[lang.vi]`.
     pub fn is_lang_only_personal_word(&self, lang: &str, lower_word: &str) -> bool {
-        if let Some(slot) = self.session_slots.get(&self.active_session_id) {
-            self.touch_session_read(self.active_session_id);
+        self.is_lang_only_personal_word_for_session(0, lang, lower_word)
+    }
+
+    pub fn is_lang_only_personal_word_for_session(
+        &self,
+        session_id: u64,
+        lang: &str,
+        lower_word: &str,
+    ) -> bool {
+        if let Some(slot) = self.session_slots.get(&session_id) {
+            self.touch_session_read(session_id);
             if slot
                 .session_shielded_words
                 .contains(&(lang.to_string(), lower_word.to_string()))
@@ -262,11 +287,22 @@ impl RuleStore {
     }
 
     pub fn add_personal_word_with_stage(&mut self, lang: &LangId, word: &str, stage: &str) {
-        let _ = self.try_add_personal_word_with_stage(lang, word, stage);
+        let _ = self.try_add_personal_word_with_stage(0, lang, word, stage);
+    }
+
+    pub fn add_personal_word_with_stage_for_session(
+        &mut self,
+        session_id: u64,
+        lang: &LangId,
+        word: &str,
+        stage: &str,
+    ) {
+        let _ = self.try_add_personal_word_with_stage(session_id, lang, word, stage);
     }
 
     fn try_add_personal_word_with_stage(
         &mut self,
+        session_id: u64,
         lang: &LangId,
         word: &str,
         stage: &str,
@@ -279,15 +315,14 @@ impl RuleStore {
         self.with_file_lock(|this| {
             this.sync_external_edits_before_write();
             this.sync_external_state_before_write();
-            let sid = this.active_session_id;
             if this.parse_locked {
-                this.slot_mut(sid)
+                this.slot_mut(session_id)
                     .session_shielded_words
                     .insert((lang.as_str().to_string(), word_lower));
                 return Ok(());
             }
             if stage != "undo_keep_2x" {
-                if let Some(slot) = this.session_slots.get_mut(&sid) {
+                if let Some(slot) = this.session_slots.get_mut(&session_id) {
                     slot.session_shielded_words
                         .remove(&(lang.as_str().to_string(), word_lower.clone()));
                 }
@@ -580,8 +615,16 @@ impl RuleStore {
     /// Clears any `1x` undo-keep shield and untouched-unknown staging for `word_lower` when the user
     /// manually edits `word_lower` into a different word.
     pub fn clear_undo_shield(&mut self, lang: &LangId, word_lower: &str) {
-        let sid = self.active_session_id;
-        if let Some(slot) = self.session_slots.get_mut(&sid) {
+        self.clear_undo_shield_for_session(0, lang, word_lower);
+    }
+
+    pub fn clear_undo_shield_for_session(
+        &mut self,
+        session_id: u64,
+        lang: &LangId,
+        word_lower: &str,
+    ) {
+        if let Some(slot) = self.session_slots.get_mut(&session_id) {
             slot.session_shielded_words
                 .remove(&(lang.as_str().to_string(), word_lower.to_string()));
         }
@@ -1373,7 +1416,7 @@ impl RuleStore {
             if lang.as_str() != "en" {
                 Self::validate_table_path(&this.doc, &["lang", lang.as_str()])?;
             }
-            this.try_add_personal_word_with_stage(lang, word_trimmed, "manual_cli")?;
+            this.try_add_personal_word_with_stage(0, lang, word_trimmed, "manual_cli")?;
             Ok(true)
         })
     }
@@ -1421,7 +1464,7 @@ impl RuleStore {
                 .compiled
                 .blocklist
                 .contains(&(typed_l.clone(), rejected_l.clone()));
-            this.try_add_permanent_block_with_origin(&typed_l, &rejected_l, RuleOrigin::Manual)?;
+            this.try_add_permanent_block_with_origin(0, "en", &typed_l, &rejected_l, RuleOrigin::Manual)?;
             Ok(!already)
         })
     }

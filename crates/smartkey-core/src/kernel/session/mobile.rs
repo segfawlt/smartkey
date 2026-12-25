@@ -1,6 +1,6 @@
 use crate::learner::{
-    record_manual_edit, record_telex_passthrough_repair, record_undo_keep_verbatim_in_profile,
-    resolve_restored_edit_in_profile, LearnEvent, RestoredEdit,
+    record_manual_edit_for_session, record_telex_passthrough_repair, record_undo_keep_verbatim_in_profile_for_session,
+    resolve_restored_edit_in_profile_for_session, LearnEvent, RestoredEdit,
 };
 use crate::lexicon::PackLexicon;
 use crate::store::{RuleStore, UndoResolution};
@@ -179,8 +179,6 @@ impl SmartKeySession {
             }
         };
 
-        engine.store.set_active_lang(self.lang.clone());
-        engine.store.set_current_app(self.app.as_deref());
         let prev2_before = self.context_ring.prev_pair().0.map(str::to_string);
         let mut ctx_buf = [""; ContextRingBuffer::CAPACITY];
         let ctx_len = self.context_ring.fill_slice(&mut ctx_buf);
@@ -197,19 +195,20 @@ impl SmartKeySession {
         let eff_cfg = self
             .effective_scorer_config(engine.store.scorer_config())
             .into_owned();
-        let auto_outcome = engine.evaluate_token_for_lang_with_config_and_momentum(
-            eval_lang.as_str(),
-            &raw_typed,
-            &ctx,
-            &eff_cfg,
-            self_vi_composing || (pending_punct.is_some() && self_vi_punct),
-            self.clause_log_odds(),
-        );
+        let auto_outcome = engine
+            .view_for_session(self.session_id)
+            .evaluate_token_with_momentum(
+                eval_lang.as_str(),
+                &raw_typed,
+                &ctx,
+                &eff_cfg,
+                self_vi_composing || (pending_punct.is_some() && self_vi_punct),
+                self.clause_log_odds(),
+            );
 
         let mut dummy = Vec::new();
         self.flush_pending_split(engine, None, &mut dummy);
         self.flush_pending_unknown(engine, &mut dummy);
-        engine.store.set_active_session_id(self.session_id);
         if now_ms > 0 {
             self.last_key_ms = now_ms;
         }
@@ -228,7 +227,7 @@ impl SmartKeySession {
                         || selected_word == sim.committed_at_break
                 });
             self.stage_pending_recent_word(engine, selected_word);
-            engine.store.bump_committed_word_seq();
+            engine.store.bump_committed_word_seq_for_session(self.session_id);
             if matches_raw_or_vi {
                 if let EvalOutcome::Autocorrect { replacement, .. } = &auto_outcome {
                     if replacement != selected_word {
@@ -316,7 +315,7 @@ impl SmartKeySession {
                     }
                 }
                 self.stage_pending_recent_word(engine, selected);
-                engine.store.bump_committed_word_seq();
+                engine.store.bump_committed_word_seq_for_session(self.session_id);
                 self.update_context_after_commit(engine, selected, None, append_space);
                 self.mode = if append_space {
                     Mode::AfterWord {
@@ -344,7 +343,7 @@ impl SmartKeySession {
                     let _ = engine.store.flush_dirty_state();
                 }
                 self.stage_pending_recent_word(engine, selected);
-                engine.store.bump_committed_word_seq();
+                engine.store.bump_committed_word_seq_for_session(self.session_id);
                 self.update_context_after_commit(engine, selected, None, append_space);
                 self.mode = if append_space {
                     Mode::AfterWord {
@@ -363,7 +362,7 @@ impl SmartKeySession {
                     raw_typed
                 };
                 self.stage_pending_recent_word(engine, selected);
-                engine.store.bump_committed_word_seq();
+                engine.store.bump_committed_word_seq_for_session(self.session_id);
                 self.update_context_after_commit(engine, selected, None, append_space);
                 self.mode = Mode::JustAutocorrected {
                     raw_typed: undo_raw,
@@ -403,7 +402,7 @@ impl SmartKeySession {
                 let _ = engine.store.flush_dirty_state();
             }
             self.stage_pending_recent_word(engine, selected);
-            engine.store.bump_committed_word_seq();
+            engine.store.bump_committed_word_seq_for_session(self.session_id);
             self.update_context_after_commit(engine, selected, None, append_space);
             self.mode = if append_space {
                 Mode::AfterWord {
@@ -417,7 +416,7 @@ impl SmartKeySession {
             };
         } else {
             self.stage_pending_recent_word(engine, selected);
-            engine.store.bump_committed_word_seq();
+            engine.store.bump_committed_word_seq_for_session(self.session_id);
             self.update_context_after_commit(engine, selected, None, append_space);
             self.mode = Mode::JustAutocorrected {
                 raw_typed,
@@ -550,14 +549,15 @@ impl SmartKeySession {
             self.deferred.mobile_pending_undo = None;
             return LearnEvent::None;
         }
-        engine.store.set_active_session_id(self.session_id);
-        engine.store.set_active_lang(self.lang.clone());
-        engine.store.set_current_app(self.app.as_deref());
         self.deferred.mobile_pending_undo = None;
         self.prev_word = Some(raw_typed.to_string());
-        engine
-            .store
-            .log_backspace_undo(raw_typed, rejected, UndoResolution::KeptVerbatim);
+        engine.store.log_backspace_undo_in(
+            self.lang.as_str(),
+            self.app.as_deref(),
+            raw_typed,
+            rejected,
+            UndoResolution::KeptVerbatim,
+        );
         let lex = if self.lang.as_str() == "vi" && raw_typed.is_ascii() && rejected.is_ascii() {
             engine
                 .registry
@@ -566,7 +566,8 @@ impl SmartKeySession {
         } else {
             engine.registry.lexicon(self.lang.as_str())
         };
-        record_undo_keep_verbatim_in_profile(
+        record_undo_keep_verbatim_in_profile_for_session(
+            self.session_id,
             &mut engine.store,
             lex,
             &self.lang,
@@ -590,9 +591,6 @@ impl SmartKeySession {
             self.deferred.pending_unknown = None;
             return Vec::new();
         }
-        engine.store.set_active_session_id(self.session_id);
-        engine.store.set_active_lang(self.lang.clone());
-        engine.store.set_current_app(self.app.as_deref());
         let mut prior_events = Vec::new();
         if self.deferred.mobile_pending_undo.is_none()
             && self
@@ -609,7 +607,9 @@ impl SmartKeySession {
             self.flush_pending_recent_word(engine);
             self.flush_pending_unknown(engine, &mut prior_events);
         }
-        engine.store.bump_committed_word_seq();
+        engine
+            .store
+            .bump_committed_word_seq_for_session(self.session_id);
         if !self.in_markdown_code {
             engine.store.record_recent_word(&self.lang, fixed);
         }
@@ -627,7 +627,8 @@ impl SmartKeySession {
                 let oracle: &dyn crate::traits::VocabularyOracle = undo_lex
                     .map(|l| l as &dyn crate::traits::VocabularyOracle)
                     .unwrap_or(&crate::traits::UnavailableVocabOracle);
-                prior_events.extend(resolve_restored_edit_in_profile(
+                prior_events.extend(resolve_restored_edit_in_profile_for_session(
+                    self.session_id,
                     &mut engine.store,
                     undo_lex,
                     oracle,
@@ -648,7 +649,8 @@ impl SmartKeySession {
         self.prev_word = Some(fixed.to_string());
         self.context_ring.push(fixed);
         let ev = if let Some(lex) = lex {
-            record_manual_edit(
+            record_manual_edit_for_session(
+                self.session_id,
                 &mut engine.store,
                 Some(lex),
                 &self.lang,
@@ -674,7 +676,8 @@ impl SmartKeySession {
         raw_typed: &str,
         rejected: &str,
     ) {
-        let _ = record_undo_keep_verbatim_in_profile(
+        let _ = record_undo_keep_verbatim_in_profile_for_session(
+            self.session_id,
             store,
             lex,
             &self.lang,
@@ -698,14 +701,13 @@ impl SmartKeySession {
             self.deferred.pending_unknown = None;
             return LearnEvent::None;
         }
-        engine.store.set_active_session_id(self.session_id);
-        engine.store.set_active_lang(self.lang.clone());
-        engine.store.set_current_app(self.app.as_deref());
         let mut events = Vec::new();
         self.flush_pending_recent_word(engine);
         self.flush_pending_unknown(engine, &mut events);
         self.flush_pending_split(engine, None, &mut events);
-        engine.store.bump_committed_word_seq();
+        engine
+            .store
+            .bump_committed_word_seq_for_session(self.session_id);
         self.stage_pending_recent_word(engine, word);
         self.deferred.mobile_pending_undo = None;
         if !self.in_markdown_code
@@ -741,8 +743,6 @@ impl SmartKeySession {
         if !engine.is_known_english_or_personal_for_passthrough(&lower) {
             return LearnEvent::None;
         }
-        engine.store.set_active_lang(self.lang.clone());
-        engine.store.set_current_app(self.app.as_deref());
         record_telex_passthrough_repair(&mut engine.store, &lower)
     }
 }

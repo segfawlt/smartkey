@@ -458,13 +458,7 @@ impl SmartKeyEngine {
         config: &crate::types::ScorerConfig,
         lotus_active_on_word: bool,
     ) -> EvalOutcome {
-        self.evaluate_token_for_lang_with_config(
-            self.store.active_lang().as_str(),
-            token,
-            ctx,
-            config,
-            lotus_active_on_word,
-        )
+        self.evaluate_token_in_session(0, "en", token, ctx, config, lotus_active_on_word)
     }
 
     pub fn evaluate_token_for_lang_with_config(
@@ -475,14 +469,7 @@ impl SmartKeyEngine {
         config: &crate::types::ScorerConfig,
         lotus_active_on_word: bool,
     ) -> EvalOutcome {
-        self.evaluate_token_for_lang_with_config_and_momentum(
-            lang,
-            token,
-            ctx,
-            config,
-            lotus_active_on_word,
-            0.0,
-        )
+        self.evaluate_token_in_session(0, lang, token, ctx, config, lotus_active_on_word)
     }
 
     pub fn evaluate_token_for_lang_with_config_and_momentum(
@@ -494,36 +481,41 @@ impl SmartKeyEngine {
         lotus_active_on_word: bool,
         clause_log_odds: f32,
     ) -> EvalOutcome {
-        if !self.store.compiled().enabled
-            || ctx.profile == AppProfile::Bypass
-            || ctx.in_markdown_code
-        {
-            return EvalOutcome::Unchanged {
-                reason: MatchKind::Bypass,
-                do_not_learn: true,
-            };
-        }
+        self.view_for_session(0).evaluate_token_with_momentum(
+            lang,
+            token,
+            ctx,
+            config,
+            lotus_active_on_word,
+            clause_log_odds,
+        )
+    }
 
-        let rules = self
-            .store
-            .view_for_session(lang, self.store.active_session_id());
-        if lang == "vi" && self.store.compiled().vi_lotus_enabled {
-            return self.evaluate_vi_lotus_token_with_momentum(
-                token,
-                ctx,
-                config,
-                lotus_active_on_word,
-                &rules,
-                clause_log_odds,
-            );
-        }
+    pub fn evaluate_token_in_session(
+        &self,
+        session_id: u64,
+        lang: &str,
+        token: &str,
+        ctx: &EvalContext<'_>,
+        config: &crate::types::ScorerConfig,
+        lotus_active_on_word: bool,
+    ) -> EvalOutcome {
+        self.view_for_session(session_id)
+            .evaluate_token_with_momentum(lang, token, ctx, config, lotus_active_on_word, 0.0)
+    }
 
-        #[cfg(feature = "lang-latin")]
-        if let Some(scorer) = self.scorer_for(lang) {
-            return scorer.evaluate(token, ctx, config, &rules);
+    pub fn view_for_session(&self, session_id: u64) -> EngineView<'_> {
+        EngineView {
+            engine: self,
+            session_id,
         }
+    }
 
-        self.evaluate_user_rules_only(token, ctx, &rules)
+    pub fn as_view(&self) -> EngineView<'_> {
+        EngineView {
+            engine: self,
+            session_id: 0,
+        }
     }
 
     pub(super) fn evaluate_user_rules_only(
@@ -848,7 +840,16 @@ impl SmartKeyEngine {
     }
 
     pub fn explain_token(&self, token: &str, ctx: &EvalContext<'_>) -> Explanation {
-        self.explain_token_with_config(token, ctx, self.store.scorer_config())
+        self.explain_token_for_lang("en", token, ctx)
+    }
+
+    pub fn explain_token_for_lang(
+        &self,
+        lang: &str,
+        token: &str,
+        ctx: &EvalContext<'_>,
+    ) -> Explanation {
+        self.explain_token_for_lang_with_config(lang, token, ctx, self.store.scorer_config())
     }
 
     pub fn explain_token_with_config(
@@ -857,12 +858,7 @@ impl SmartKeyEngine {
         ctx: &EvalContext<'_>,
         config: &crate::types::ScorerConfig,
     ) -> Explanation {
-        self.explain_token_for_lang_with_config(
-            self.store.active_lang().as_str(),
-            token,
-            ctx,
-            config,
-        )
+        self.explain_token_for_lang_with_config("en", token, ctx, config)
     }
 
     pub fn explain_token_for_lang_with_config(
@@ -873,9 +869,7 @@ impl SmartKeyEngine {
         config: &crate::types::ScorerConfig,
     ) -> Explanation {
         #[cfg(feature = "lang-latin")]
-        let rules = self
-            .store
-            .view_for_session(lang, self.store.active_session_id());
+        let rules = self.store.view_for_session(lang, 0);
         if lang == "vi" && self.store.compiled().vi_lotus_enabled {
             let outcome =
                 self.evaluate_token_for_lang_with_config(lang, token, ctx, config, true);
@@ -988,4 +982,69 @@ impl SmartKeyEngine {
         record_untouched_unknown(&mut self.store, Some(lex), lang, word)
     }
 }
+
+/// Read-only view of `SmartKeyEngine` scoped to a specific session ID for pure evaluation.
+pub struct EngineView<'a> {
+    engine: &'a SmartKeyEngine,
+    session_id: u64,
+}
+
+impl<'a> EngineView<'a> {
+    pub fn store(&self) -> &RuleStore {
+        &self.engine.store
+    }
+
+    pub fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    pub fn evaluate_token_with_momentum(
+        &self,
+        lang: &str,
+        token: &str,
+        ctx: &EvalContext<'_>,
+        config: &crate::types::ScorerConfig,
+        lotus_active_on_word: bool,
+        clause_log_odds: f32,
+    ) -> EvalOutcome {
+        if !self.engine.store.compiled().enabled
+            || ctx.profile == AppProfile::Bypass
+            || ctx.in_markdown_code
+        {
+            return EvalOutcome::Unchanged {
+                reason: MatchKind::Bypass,
+                do_not_learn: true,
+            };
+        }
+
+        let rules = self.engine.store.view_for_session(lang, self.session_id);
+        if lang == "vi" && self.engine.store.compiled().vi_lotus_enabled {
+            return self.engine.evaluate_vi_lotus_token_with_momentum(
+                token,
+                ctx,
+                config,
+                lotus_active_on_word,
+                &rules,
+                clause_log_odds,
+            );
+        }
+
+        #[cfg(feature = "lang-latin")]
+        if let Some(scorer) = self.engine.scorer_for(lang) {
+            return scorer.evaluate(token, ctx, config, &rules);
+        }
+
+        self.engine.evaluate_user_rules_only(token, ctx, &rules)
+    }
+
+    pub fn explain_token_for_lang(
+        &self,
+        lang: &str,
+        token: &str,
+        ctx: &EvalContext<'_>,
+    ) -> Explanation {
+        self.engine.explain_token_for_lang(lang, token, ctx)
+    }
+}
+
 

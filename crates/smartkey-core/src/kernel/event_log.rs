@@ -463,6 +463,16 @@ impl EventLog {
         self.record_at(diag, lang, ev, current_epoch_ms());
     }
 
+    pub fn record_with_app(
+        &mut self,
+        diag: &DiagnosticsConfig,
+        lang: &str,
+        app: Option<&str>,
+        ev: &DiagnosticEvent,
+    ) {
+        self.record_at_with_app(diag, lang, app, ev, current_epoch_ms());
+    }
+
     fn open_event_writer(path: &Path, date: &str) -> Option<CachedEventWriter> {
         #[cfg(unix)]
         if let Ok(meta) = fs::symlink_metadata(path) {
@@ -534,6 +544,18 @@ impl EventLog {
         ev: &DiagnosticEvent,
         ts_ms: u64,
     ) {
+        let app = self.app.clone();
+        self.record_at_with_app(diag, lang, app.as_deref(), ev, ts_ms);
+    }
+
+    pub fn record_at_with_app(
+        &mut self,
+        diag: &DiagnosticsConfig,
+        lang: &str,
+        app: Option<&str>,
+        ev: &DiagnosticEvent,
+        ts_ms: u64,
+    ) {
         let Some(dir) = self.dir.as_ref().cloned() else {
             return;
         };
@@ -559,7 +581,7 @@ impl EventLog {
         let Ok(Value::Object(mut obj)) = serde_json::to_value(ev) else {
             return;
         };
-        Self::stamp_envelope(&mut obj, ts_ms, self.app.as_deref(), lang);
+        Self::stamp_envelope(&mut obj, ts_ms, app, lang);
 
         let Ok(mut line) = serde_json::to_string(&Value::Object(obj)) else {
             return;

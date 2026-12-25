@@ -599,6 +599,7 @@ fn synthetic_v2_neural_gbdt() -> MonotonicGbdt {
     }
 }
 
+#[cfg(feature = "dev-tools")]
 #[test]
 fn step5_lazy_neural_gate_skips_fast_paths_skip_heavy_dfa_and_empty_context() {
     let lex = build_synthetic_pack_with_extras(
@@ -711,6 +712,7 @@ fn step5_lazy_neural_gate_skips_fast_paths_skip_heavy_dfa_and_empty_context() {
     assert!((rec_ring[24] - rec_prev[24]).abs() < 1e-6);
 }
 
+#[cfg(feature = "dev-tools")]
 #[test]
 fn step5_pre_softmax_damped_advantage_monotonicity_and_stem_zeroing() {
     // Test motor-excess damping `keep` across increasing `excess` and `stem_dominated = true`.
@@ -1001,6 +1003,7 @@ fn path_b_closed_allowlist_dl2_open_class_rejected_and_or_of_gated() {
     assert!(bg_of >= 0.85 && bg_or < 0.05);
 }
 
+#[cfg(feature = "dev-tools")]
 #[test]
 fn step5_sub_threshold_min_raw_edit_fallback_and_softmax_temp_quarter() {
     // When ALL candidates score `< t_auto (0.14)`, `min_raw_edit` must fall back to the

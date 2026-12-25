@@ -512,17 +512,16 @@ pub fn explain_token_lines(
     prev: Option<&str>,
     token: &str,
 ) -> Vec<String> {
-    let (mut store, _) = match load_rule_store_readonly(config_dir, Preset::Balanced) {
+    let (store, _) = match load_rule_store_readonly(config_dir, Preset::Balanced) {
         Ok(pair) => pair,
         Err(err) => return vec![format!("Could not load settings: {err}")],
     };
-    store.set_active_lang(lang.clone());
     let engine = SmartKeyEngine::new_auto(store);
     let ctx = EvalContext {
         prev_word: prev,
         ..EvalContext::default()
     };
-    let exp = engine.explain_token(token, &ctx);
+    let exp = engine.explain_token_for_lang(lang.as_str(), token, &ctx);
     let aggr = engine.store().scorer_config().aggressiveness;
     let (min_score, min_margin) = aggr.thresholds();
     let vi_lotus_enabled = engine.store().compiled().vi_lotus_enabled;

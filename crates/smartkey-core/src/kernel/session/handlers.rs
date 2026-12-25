@@ -1,4 +1,4 @@
-use crate::learner::{record_manual_edit, record_manual_space_shift, LearnEvent};
+use crate::learner::{record_manual_edit_for_session, record_manual_space_shift, LearnEvent};
 #[cfg(feature = "lang-latin")]
 use crate::lexicon::PackTier;
 use crate::store::UndoResolution;
@@ -113,6 +113,7 @@ impl SmartKeySession {
                             });
                         } else {
                             Self::resolve_restored_non_snippet(
+                                self.session_id,
                                 engine,
                                 &orig_lang,
                                 self.profile,
@@ -143,7 +144,7 @@ impl SmartKeySession {
                         self.at_sentence_start && !self.suppress_sentence_cap;
                     if !buf.is_empty() {
                         self.stage_pending_recent_word(engine, &buf);
-                        engine.store.bump_committed_word_seq();
+                        engine.store.bump_committed_word_seq_for_session(self.session_id);
                     }
                     self.update_context_after_commit(engine, &buf, punct, is_space);
                     if is_pure_space && !buf.is_empty() && !buf.chars().any(char::is_whitespace)
@@ -211,7 +212,8 @@ impl SmartKeySession {
                         } else if !self.in_markdown_code {
                             self.maybe_record_vi_passthrough_repair(engine, &orig_word, &buf);
                             let ev = if let Some(lex) = engine.registry.lexicon(self.lang.as_str()) {
-                                record_manual_edit(
+                                record_manual_edit_for_session(
+                                    self.session_id,
                                     &mut engine.store,
                                     Some(lex),
                                     &self.lang,
@@ -254,14 +256,16 @@ impl SmartKeySession {
                                 if let EvalOutcome::Unchanged {
                                     do_not_learn: false,
                                     ..
-                                } = engine.evaluate_token_for_lang_with_config_and_momentum(
-                                    self.lang.as_str(),
-                                    &buf,
-                                    &ctx,
-                                    &eff_cfg,
-                                    self.lotus_composing,
-                                    self.clause_log_odds(),
-                                ) {
+                                } = engine
+                                    .view_for_session(self.session_id)
+                                    .evaluate_token_with_momentum(
+                                        self.lang.as_str(),
+                                        &buf,
+                                        &ctx,
+                                        &eff_cfg,
+                                        self.lotus_composing,
+                                        self.clause_log_odds(),
+                                    ) {
                                     self.flush_pending_unknown(engine, &mut learn_events);
                                     if engine
                                         .store
@@ -280,7 +284,7 @@ impl SmartKeySession {
                         self.at_sentence_start && !self.suppress_sentence_cap;
                     if !buf.is_empty() {
                         self.stage_pending_recent_word(engine, &buf);
-                        engine.store.bump_committed_word_seq();
+                        engine.store.bump_committed_word_seq_for_session(self.session_id);
                     }
                     self.update_context_after_commit(engine, &buf, punct, is_space);
                     if is_pure_space && !buf.is_empty() && !buf.chars().any(char::is_whitespace)
@@ -356,7 +360,7 @@ impl SmartKeySession {
                             self.at_sentence_start && !self.suppress_sentence_cap;
                         if !buf_w2.is_empty() {
                             self.stage_pending_recent_word(engine, &buf_w2);
-                            engine.store.bump_committed_word_seq();
+                            engine.store.bump_committed_word_seq_for_session(self.session_id);
                         }
                         self.update_context_after_commit(engine, &buf_w2, punct, is_space);
                         if ch == ' ' && !buf_w2.is_empty() {
@@ -419,7 +423,7 @@ impl SmartKeySession {
                             let prev_at_sentence_start =
                                 self.at_sentence_start && !self.suppress_sentence_cap;
                             self.stage_pending_recent_word(engine, &buf_w1);
-                            engine.store.bump_committed_word_seq();
+                            engine.store.bump_committed_word_seq_for_session(self.session_id);
                             self.update_context_after_commit(engine, &buf_w1, None, true);
                             self.last_contiguous = Some(ContiguousPrevWord {
                                 #[cfg(feature = "lang-latin")]
@@ -465,7 +469,7 @@ impl SmartKeySession {
                     }
                     if !buf_w1.is_empty() {
                         self.stage_pending_recent_word(engine, &buf_w1);
-                        engine.store.bump_committed_word_seq();
+                        engine.store.bump_committed_word_seq_for_session(self.session_id);
                     }
                     self.update_context_after_commit(engine, &buf_w1, Some(ch), false);
                     self.last_contiguous = None;
@@ -795,13 +799,10 @@ impl SmartKeySession {
             self.reset_state_only();
             return SessionOutput::passthrough();
         }
-        engine.store.set_active_session_id(self.session_id);
         if now_ms > 0 {
             self.last_key_ms = now_ms;
         }
         self.lotus_composing = true;
-        engine.store.set_active_lang(self.lang.clone());
-        engine.store.set_current_app(self.app.as_deref());
 
         if committed_text.is_empty() || !committed_text.ends_with(boundary_ch) {
             return self.process_key(engine, KeyInput::NavOrClick, now_ms);
@@ -857,7 +858,7 @@ impl SmartKeySession {
                 .strip_suffix(boundary_ch)
                 .unwrap_or(committed_text);
             self.stage_pending_recent_word(engine, macro_body);
-            engine.store.bump_committed_word_seq();
+            engine.store.bump_committed_word_seq_for_session(self.session_id);
             self.update_context_after_commit(
                 engine,
                 macro_body,
@@ -965,7 +966,8 @@ impl SmartKeySession {
                     false
                 } else {
                     let ev = if let Some(lex) = engine.registry.lexicon(self.lang.as_str()) {
-                        record_manual_edit(
+                        record_manual_edit_for_session(
+                                    self.session_id,
                             &mut engine.store,
                             Some(lex),
                             &self.lang,
@@ -1012,14 +1014,16 @@ impl SmartKeySession {
                 if let EvalOutcome::Unchanged {
                     do_not_learn: false,
                     ..
-                } = engine.evaluate_token_for_lang_with_config_and_momentum(
-                    self.lang.as_str(),
-                    &word,
-                    &ctx,
-                    &eff_cfg,
-                    lotus_active,
-                    self.clause_log_odds(),
-                ) {
+                } = engine
+                    .view_for_session(self.session_id)
+                    .evaluate_token_with_momentum(
+                        self.lang.as_str(),
+                        &word,
+                        &ctx,
+                        &eff_cfg,
+                        lotus_active,
+                        self.clause_log_odds(),
+                    ) {
                     if engine
                         .store
                         .learning_config()
@@ -1031,7 +1035,7 @@ impl SmartKeySession {
                 }
             }
             self.stage_pending_recent_word(engine, &final_word);
-            engine.store.bump_committed_word_seq();
+            engine.store.bump_committed_word_seq_for_session(self.session_id);
             self.record_vi_clause_momentum(
                 engine,
                 &final_word,
@@ -1154,7 +1158,7 @@ impl SmartKeySession {
                 let delete_chars =
                     on_screen_word_override.unwrap_or(sim.screen_chars) + extra_buffered_chars;
                 self.stage_pending_recent_word(engine, &sim.committed_at_break);
-                engine.store.bump_committed_word_seq();
+                engine.store.bump_committed_word_seq_for_session(self.session_id);
                 self.record_vi_clause_momentum(engine, &sim.committed_at_break, true);
                 self.update_context_after_commit(
                     engine,
@@ -1193,14 +1197,16 @@ impl SmartKeySession {
             None
         };
 
-        let outcome = engine.evaluate_token_for_lang_with_config_and_momentum(
-            self.lang.as_str(),
-            &word,
-            &ctx,
-            &eff_cfg,
-            lotus_active,
-            self.clause_log_odds(),
-        );
+        let outcome = engine
+            .view_for_session(self.session_id)
+            .evaluate_token_with_momentum(
+                self.lang.as_str(),
+                &word,
+                &ctx,
+                &eff_cfg,
+                lotus_active,
+                self.clause_log_odds(),
+            );
 
         // Layer 1 cross-space resegmentation (`addi n -> add in`, `theo ther -> the other`,
         // `cany ou -> can you`, `th e -> the`) for direct-keyboard Latin/English.
@@ -1272,14 +1278,14 @@ impl SmartKeySession {
                             + extra_buffered_chars
                             + usize::from(boundary_already_committed);
 
-                        engine.store.log_autocorrect_applied_with_context(
+                        engine.store.log_autocorrect_applied_with_context_in(self.lang.as_str(), self.app.as_deref(), 
                             prev_before_pair.as_deref(),
                             &raw_pair,
                             &shift.replacement,
                             MatchKind::SpaceShift,
                         );
                         self.stage_pending_recent_word(engine, &shift.replacement);
-                        engine.store.bump_committed_word_seq();
+                        engine.store.bump_committed_word_seq_for_session(self.session_id);
                         self.context_ring.pop_last();
                         self.update_context_after_commit(
                             engine,
@@ -1338,7 +1344,7 @@ impl SmartKeySession {
                         .unwrap_or(word.as_str());
                     if replacement == on_screen_word {
                         self.stage_pending_recent_word(engine, &replacement);
-                        engine.store.bump_committed_word_seq();
+                        engine.store.bump_committed_word_seq_for_session(self.session_id);
                         self.record_vi_clause_momentum(
                             engine,
                             &replacement,
@@ -1357,7 +1363,7 @@ impl SmartKeySession {
                     }
                 }
 
-                engine.store.log_autocorrect_applied_with_context(
+                engine.store.log_autocorrect_applied_with_context_in(self.lang.as_str(), self.app.as_deref(), 
                     prev_before.as_deref(),
                     &word,
                     &replacement,
@@ -1391,7 +1397,7 @@ impl SmartKeySession {
                 };
 
                 self.stage_pending_recent_word(engine, &replacement);
-                engine.store.bump_committed_word_seq();
+                engine.store.bump_committed_word_seq_for_session(self.session_id);
                 self.record_vi_clause_momentum(
                     engine,
                     &replacement,
@@ -1518,14 +1524,14 @@ impl SmartKeySession {
                                                 None,
                                                 &mut learn_events,
                                             );
-                                            engine.store.log_autocorrect_applied_with_context(
+                                            engine.store.log_autocorrect_applied_with_context_in(self.lang.as_str(), self.app.as_deref(), 
                                                 prev_before_pair.as_deref(),
                                                 &raw_pair,
                                                 &replacement_pair,
                                                 MatchKind::DialectNormalization,
                                             );
                                             self.stage_pending_recent_word(engine, &replacement_pair);
-                                            engine.store.bump_committed_word_seq();
+                                            engine.store.bump_committed_word_seq_for_session(self.session_id);
                                             self.context_ring.pop_last();
                                             self.update_context_after_commit(
                                                 engine,
@@ -1631,7 +1637,7 @@ impl SmartKeySession {
                         #[cfg(not(feature = "lang-latin"))]
                         let (best_candidate, best_score, threshold): (Option<String>, f32, f32) =
                             (None, 0.0, 0.14);
-                        engine.store.log_unfixed_unknown(
+                        engine.store.log_unfixed_unknown_in(self.lang.as_str(), self.app.as_deref(), 
                             &word,
                             best_candidate.as_deref(),
                             best_score,
@@ -1668,7 +1674,7 @@ impl SmartKeySession {
                         && engine.store.diagnostics().log_level
                             == crate::event_log::EventLogLevel::All
                     {
-                        engine.store.log_word_unchanged(&word, reason);
+                        engine.store.log_word_unchanged_in(self.lang.as_str(), self.app.as_deref(), &word, reason);
                     }
                 }
                 let base_chars = on_screen_word_override.unwrap_or_else(|| {
@@ -1687,7 +1693,7 @@ impl SmartKeySession {
                     self.flush_pending_split(engine, None, &mut learn_events);
                 }
                 self.stage_pending_recent_word(engine, &on_screen_final);
-                engine.store.bump_committed_word_seq();
+                engine.store.bump_committed_word_seq_for_session(self.session_id);
                 self.record_vi_clause_momentum(
                     engine,
                     &on_screen_final,

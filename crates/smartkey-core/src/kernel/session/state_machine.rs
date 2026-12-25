@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use crate::casing::is_abbreviation_with_rules;
 use crate::keyboard::damerau_levenshtein_chars;
 use crate::learner::{
-    record_manual_edit, record_manual_space_split, resolve_restored_edit_in_profile, LearnEvent,
+    record_manual_edit_for_session, record_manual_space_split, resolve_restored_edit_in_profile_for_session, LearnEvent,
     RestoredEdit,
 };
 use crate::store::UndoResolution;
@@ -532,9 +532,6 @@ impl SmartKeySession {
     /// after hot-reloading `rules.toml` / `learner_state.json` if modified externally
     /// so external CLI edits (e.g. `smartkey log --clear`, `smartkey toggle`) are never clobbered.
     pub fn reset(&mut self, engine: &mut SmartKeyEngine) -> Vec<LearnEvent> {
-        engine.store.set_active_session_id(self.session_id);
-        engine.store.set_active_lang(self.lang.clone());
-        engine.store.set_current_app(self.app.as_deref());
         engine.store.reload_if_modified();
         if !engine.store.compiled().enabled || self.profile == AppProfile::Bypass {
             self.reset_state_only();
@@ -584,8 +581,6 @@ impl SmartKeySession {
     /// preserves active `Mode::JustAutocorrected` as well as sentence-start / Markdown code state,
     /// and cancels any staged `pending_unknown` token so mid-switch edits never poison learning.
     pub fn reset_for_lang_switch(&mut self, engine: &mut SmartKeyEngine) -> Vec<LearnEvent> {
-        engine.store.set_active_lang(self.lang.clone());
-        engine.store.set_current_app(self.app.as_deref());
         engine.store.reload_if_modified();
         if !engine.store.compiled().enabled || self.profile == AppProfile::Bypass {
             self.reset_state_only();
@@ -798,6 +793,7 @@ impl SmartKeySession {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_restored_non_snippet(
+        session_id: u64,
         engine: &mut SmartKeyEngine,
         lang: &LangId,
         profile: AppProfile,
@@ -819,7 +815,8 @@ impl SmartKeySession {
         let oracle: &dyn crate::traits::VocabularyOracle = lex
             .map(|l| l as &dyn crate::traits::VocabularyOracle)
             .unwrap_or(&crate::traits::UnavailableVocabOracle);
-        let evs = resolve_restored_edit_in_profile(
+        let evs = resolve_restored_edit_in_profile_for_session(
+            session_id,
             &mut engine.store,
             lex,
             oracle,
@@ -875,10 +872,17 @@ impl SmartKeySession {
             if let Some((rejected, _, orig_lang)) = restored_info {
                 let raw_lower = orig.trim().to_lowercase();
                 let rej_lower = rejected.to_lowercase();
-                engine
-                    .store
-                    .add_session_word_shield(orig_lang.as_str(), &raw_lower);
-                engine.store.add_session_pair_block(&raw_lower, &rej_lower);
+                engine.store.add_session_word_shield_for_session(
+                    self.session_id,
+                    orig_lang.as_str(),
+                    &raw_lower,
+                );
+                engine.store.add_session_pair_block_for_session(
+                    self.session_id,
+                    orig_lang.as_str(),
+                    &raw_lower,
+                    &rej_lower,
+                );
                 engine.store.resolve_pending_undo_log(
                     &orig,
                     &rejected,
@@ -942,6 +946,7 @@ impl SmartKeySession {
         // Tier C fallback: normal manual edit / restored edit on `w1`
         if let Some((rejected, was_space_fix, orig_lang)) = restored_info {
             Self::resolve_restored_non_snippet(
+                self.session_id,
                 engine,
                 &orig_lang,
                 self.profile,
@@ -954,7 +959,8 @@ impl SmartKeySession {
             );
         } else {
             let ev = if let Some(lex) = engine.registry.lexicon(self.lang.as_str()) {
-                record_manual_edit(
+                record_manual_edit_for_session(
+                    self.session_id,
                     &mut engine.store,
                     Some(lex),
                     &self.lang,
@@ -993,10 +999,17 @@ impl SmartKeySession {
             .store
             .resolve_pending_undo_log(raw_typed, rejected, UndoResolution::KeptVerbatim);
         if !is_snippet {
-            engine
-                .store
-                .add_session_word_shield(orig_lang.as_str(), &raw_lower);
-            engine.store.add_session_pair_block(&raw_lower, &rej_lower);
+            engine.store.add_session_word_shield_for_session(
+                self.session_id,
+                orig_lang.as_str(),
+                &raw_lower,
+            );
+            engine.store.add_session_pair_block_for_session(
+                self.session_id,
+                orig_lang.as_str(),
+                &raw_lower,
+                &rej_lower,
+            );
             events.push(LearnEvent::ShieldedWordSession { word: raw_lower });
         }
     }
@@ -1147,7 +1160,6 @@ impl SmartKeySession {
             self.reset_state_only();
             return SessionOutput::passthrough();
         }
-        engine.store.set_active_session_id(self.session_id);
         if now_ms > 0 {
             self.last_key_ms = now_ms;
         }
@@ -1155,8 +1167,6 @@ impl SmartKeySession {
             now_ms,
             matches!(key, KeyInput::BackSpace | KeyInput::CtrlBackSpace),
         );
-        engine.store.set_active_lang(self.lang.clone());
-        engine.store.set_current_app(self.app.as_deref());
 
         match key {
             KeyInput::NavOrClick => {

@@ -192,7 +192,7 @@ impl CompiledRules {
     }
 }
 
-/// Read-only `UserRuleView` scoped to an explicit `lang` and `session_id` without mutating `RuleStore.active_lang`.
+/// Read-only `UserRuleView` scoped to an explicit `lang` and `session_id`.
 pub struct LangRuleView<'a> {
     store: &'a RuleStore,
     lang: &'a str,
@@ -201,7 +201,7 @@ pub struct LangRuleView<'a> {
 
 impl RuleStore {
     pub fn view_for<'a>(&'a self, lang: &'a str) -> LangRuleView<'a> {
-        self.view_for_session(lang, self.active_session_id)
+        self.view_for_session(lang, 0)
     }
 
     pub fn view_for_session<'a>(&'a self, lang: &'a str, session_id: u64) -> LangRuleView<'a> {
@@ -268,19 +268,6 @@ impl<'a> LangRuleView<'a> {
             .personal_dict_canonical
             .get(lower_word)
             .map(String::as_str)
-    }
-
-    fn personal_words_ref(&self) -> Option<&'a BTreeSet<String>> {
-        Some(&self.store.compiled.personal_dict)
-    }
-
-    fn lang_personal_words_ref(&self) -> Option<&'a BTreeSet<String>> {
-        let lang = self.lang;
-        if lang != "en" {
-            self.store.compiled.lang_personal_dict.get(lang)
-        } else {
-            None
-        }
     }
 }
 
@@ -403,12 +390,31 @@ impl UserRuleView for LangRuleView<'_> {
             .clamp(175.0, 225.0) as u8
     }
 
-    fn personal_words(&self) -> Option<&BTreeSet<String>> {
-        self.personal_words_ref()
+    fn has_personal_words(&self) -> bool {
+        !self.store.compiled.personal_dict.is_empty()
+            || (self.lang != "en"
+                && self
+                    .store
+                    .compiled
+                    .lang_personal_dict
+                    .get(self.lang)
+                    .is_some_and(|s| !s.is_empty()))
     }
 
-    fn lang_personal_words(&self) -> Option<&BTreeSet<String>> {
-        self.lang_personal_words_ref()
+    fn for_each_personal_word(&self, f: &mut dyn FnMut(&str)) {
+        for w in &self.store.compiled.personal_dict {
+            f(w.as_str());
+        }
+    }
+
+    fn for_each_lang_personal_word(&self, f: &mut dyn FnMut(&str)) {
+        if self.lang != "en" {
+            if let Some(set) = self.store.compiled.lang_personal_dict.get(self.lang) {
+                for w in set {
+                    f(w.as_str());
+                }
+            }
+        }
     }
 
     fn is_recent_word(&self, lower_word: &str) -> bool {
@@ -437,8 +443,10 @@ impl UserRuleView for LangRuleView<'_> {
             .unwrap_or(0)
     }
 
-    fn trouble_words(&self) -> Option<&BTreeMap<String, u32>> {
-        Some(&self.store.state.trouble_words)
+    fn for_each_trouble_word(&self, f: &mut dyn FnMut(&str, u32)) {
+        for (w, &cnt) in &self.store.state.trouble_words {
+            f(w.as_str(), cnt);
+        }
     }
 
     fn motor_edit_boost(&self, typed_lower: &str, cand_lower: &str) -> f32 {
@@ -448,77 +456,72 @@ impl UserRuleView for LangRuleView<'_> {
 
 impl UserRuleView for RuleStore {
     fn lookup_snippet(&self, trigger: &str) -> Option<&str> {
-        self.view_for(self.active_lang.as_str()).snippet_ref(trigger)
+        self.view_for("en").snippet_ref(trigger)
     }
 
     fn lookup_context_rule(&self, prev_lower: &str, typed_lower: &str) -> Option<&str> {
-        self.view_for(self.active_lang.as_str())
-            .context_rule_ref(prev_lower, typed_lower)
+        self.view_for("en").context_rule_ref(prev_lower, typed_lower)
     }
 
     fn lookup_correction(&self, typed_lower: &str) -> Option<&str> {
-        self.view_for(self.active_lang.as_str())
-            .correction_ref(typed_lower)
+        self.view_for("en").correction_ref(typed_lower)
     }
 
     fn is_personal_word(&self, lower_word: &str) -> bool {
-        self.view_for(self.active_lang.as_str())
-            .is_personal_word(lower_word)
+        self.view_for("en").is_personal_word(lower_word)
     }
 
     fn lookup_personal_canonical(&self, lower_word: &str) -> Option<&str> {
-        self.view_for(self.active_lang.as_str())
-            .personal_canonical_ref(lower_word)
+        self.view_for("en").personal_canonical_ref(lower_word)
     }
 
     fn is_undo_shielded(&self, lower_word: &str) -> bool {
-        self.view_for(self.active_lang.as_str())
-            .is_undo_shielded(lower_word)
+        self.view_for("en").is_undo_shielded(lower_word)
     }
 
     fn is_pair_blocked(&self, typed_lower: &str, candidate_lower: &str) -> bool {
-        self.view_for(self.active_lang.as_str())
+        self.view_for("en")
             .is_pair_blocked(typed_lower, candidate_lower)
     }
 
     fn is_pinned(&self, lower_word: &str) -> bool {
-        self.view_for(self.active_lang.as_str()).is_pinned(lower_word)
+        self.view_for("en").is_pinned(lower_word)
     }
 
     fn trouble_word_boost(&self, candidate_lower: &str) -> f32 {
-        self.view_for(self.active_lang.as_str())
-            .trouble_word_boost(candidate_lower)
+        self.view_for("en").trouble_word_boost(candidate_lower)
     }
 
     fn space_habit_boost(&self, habit: SpaceHabitKind) -> f32 {
-        self.view_for(self.active_lang.as_str())
-            .space_habit_boost(habit)
+        self.view_for("en").space_habit_boost(habit)
     }
 
     fn personal_word_freq(&self, lower_word: &str) -> u8 {
-        self.view_for(self.active_lang.as_str())
-            .personal_word_freq(lower_word)
+        self.view_for("en").personal_word_freq(lower_word)
     }
 
-    fn personal_words(&self) -> Option<&BTreeSet<String>> {
-        self.view_for(self.active_lang.as_str()).personal_words_ref()
+    fn has_personal_words(&self) -> bool {
+        self.view_for("en").has_personal_words()
     }
 
-    fn lang_personal_words(&self) -> Option<&BTreeSet<String>> {
-        self.view_for(self.active_lang.as_str())
-            .lang_personal_words_ref()
+    fn for_each_personal_word(&self, f: &mut dyn FnMut(&str)) {
+        self.view_for("en").for_each_personal_word(f)
+    }
+
+    fn for_each_lang_personal_word(&self, f: &mut dyn FnMut(&str)) {
+        self.view_for("en").for_each_lang_personal_word(f)
     }
 
     fn is_recent_word(&self, lower_word: &str) -> bool {
-        self.is_recent_word_for(self.active_lang.as_str(), lower_word)
+        self.is_recent_word_for("en", lower_word)
     }
 
     fn recency_boost(&self, lower_word: &str) -> f32 {
-        self.recency_boost_for(self.active_lang.as_str(), lower_word)
+        self.recency_boost_for("en", lower_word)
     }
 
     fn pair_cooldown_penalty(&self, typed_lower: &str, candidate_lower: &str) -> f32 {
-        self.pair_cooldown_penalty_for(typed_lower, candidate_lower)
+        self.pair_cooldown_penalty_for_session(0, "en", typed_lower, candidate_lower)
     }
 
     fn trouble_word_count(&self, candidate_lower: &str) -> u32 {
@@ -529,8 +532,10 @@ impl UserRuleView for RuleStore {
             .unwrap_or(0)
     }
 
-    fn trouble_words(&self) -> Option<&BTreeMap<String, u32>> {
-        Some(&self.state.trouble_words)
+    fn for_each_trouble_word(&self, f: &mut dyn FnMut(&str, u32)) {
+        for (w, &cnt) in &self.state.trouble_words {
+            f(w.as_str(), cnt);
+        }
     }
 
     fn motor_edit_boost(&self, typed_lower: &str, cand_lower: &str) -> f32 {

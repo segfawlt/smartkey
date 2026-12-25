@@ -2,8 +2,9 @@
 //!
 //! No language identifiers or language-engine imports belong in this module.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::any::Any;
 
+use crate::lexicon::PackLexicon;
 use crate::types::{
     AppProfile, EvalOutcome, Explanation, ScorerConfig, SpaceHabitKind,
 };
@@ -77,12 +78,11 @@ pub trait UserRuleView {
         let _ = lower_word;
         175
     }
-    fn personal_words(&self) -> Option<&BTreeSet<String>> {
-        None
+    fn has_personal_words(&self) -> bool {
+        false
     }
-    fn lang_personal_words(&self) -> Option<&BTreeSet<String>> {
-        None
-    }
+    fn for_each_personal_word(&self, _f: &mut dyn FnMut(&str)) {}
+    fn for_each_lang_personal_word(&self, _f: &mut dyn FnMut(&str)) {}
     fn is_recent_word(&self, lower_word: &str) -> bool {
         let _ = lower_word;
         false
@@ -99,9 +99,7 @@ pub trait UserRuleView {
         let _ = candidate_lower;
         0
     }
-    fn trouble_words(&self) -> Option<&BTreeMap<String, u32>> {
-        None
-    }
+    fn for_each_trouble_word(&self, _f: &mut dyn FnMut(&str, u32)) {}
     fn motor_edit_boost(&self, typed_lower: &str, cand_lower: &str) -> f32 {
         let _ = (typed_lower, cand_lower);
         0.0
@@ -145,9 +143,54 @@ pub trait LanguageScorer {
     ) -> Explanation;
 }
 
-/// Pluggable language engine seam for future Phase 2 multi-engine registration.
-pub trait LanguageEngine: LanguageScorer {
+/// Snapshot of an external preedit engine's simulated word composition.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreeditSimulation {
+    pub preedit_before_break: String,
+    pub committed_at_break: String,
+    pub is_composed: bool,
+    pub needs_restore_on_break: bool,
+}
+
+/// Optional adapter seam for languages driven by an external preedit engine.
+pub trait ExternalPreeditAdapter: Send + Sync {
+    fn simulate_word(&self, raw_ascii: &str) -> PreeditSimulation;
+    fn backspace_keys(&self, raw_ascii: &str) -> usize;
+    fn evaluate_boundary_commit(
+        &self,
+        raw_ascii: &str,
+        committed_text: &str,
+        prev_word: Option<&str>,
+    ) -> Option<EvalOutcome>;
+    fn is_dict_word(&self, lower_word: &str) -> bool;
+    fn is_slang_word(&self, lower_word: &str) -> bool;
+    fn as_any(&self) -> &dyn Any;
+}
+
+/// Open language plugin seam implemented outside the kernel.
+pub trait LanguagePlugin: Send + Sync {
     fn lang_id(&self) -> &str;
+    fn ml_capability_rank(&self) -> u8;
+    fn lexicon(&self) -> Option<&PackLexicon>;
+    fn vocab_oracle(&self) -> &dyn VocabularyOracle;
+    fn evaluate(
+        &self,
+        token: &str,
+        ctx: &EvalContext<'_>,
+        config: &ScorerConfig,
+        rules: &dyn UserRuleView,
+    ) -> EvalOutcome;
+    fn explain(
+        &self,
+        token: &str,
+        ctx: &EvalContext<'_>,
+        config: &ScorerConfig,
+        rules: &dyn UserRuleView,
+    ) -> Explanation;
+    fn preedit_adapter(&self) -> Option<&dyn ExternalPreeditAdapter> {
+        None
+    }
+    fn as_any(&self) -> &dyn Any;
 }
 
 /// Physical keyboard layout geometry seam.
@@ -199,24 +242,4 @@ impl SessionKinematics {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
-}
-
-/// Behavioral signal context passed across kernel boundaries (Phase 2 seam).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct SignalContext {
-    pub kinematics: SessionKinematics,
-    pub layout: KeyboardLayout,
-    pub profile: AppProfile,
-}
-
-/// Bounded online log-odds accumulator seam (Phase 2 seam).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct OnlineLogOdds {
-    pub logit: f32,
-    pub weight: f32,
-}
-
-/// Cross-language code-switch arbitration seam (Phase 2 seam).
-pub trait CodeSwitchArbiter {
-    fn prefer_primary(&self, token: &str, ctx: &EvalContext<'_>) -> bool;
 }

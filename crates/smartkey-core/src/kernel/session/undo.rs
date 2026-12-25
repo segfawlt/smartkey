@@ -1,4 +1,4 @@
-use crate::learner::{record_manual_edit, stage_telex_passthrough_candidate, LearnEvent};
+use crate::learner::{record_manual_edit_for_session, stage_telex_passthrough_candidate, LearnEvent};
 use crate::store::UndoResolution;
 use crate::traits::EvalContext;
 use crate::types::{EvalOutcome, InputOrigin, UndoMode};
@@ -30,6 +30,7 @@ impl SmartKeySession {
             } => {
                 if !is_snippet && !buf.is_empty() {
                     Self::resolve_restored_non_snippet(
+                        self.session_id,
                         engine,
                         &orig_lang,
                         self.profile,
@@ -56,7 +57,7 @@ impl SmartKeySession {
                 }
                 if !buf.is_empty() {
                     self.stage_pending_recent_word(engine, &buf);
-                    engine.store.bump_committed_word_seq();
+                    engine.store.bump_committed_word_seq_for_session(self.session_id);
                 }
             }
             Mode::EditingPrevious {
@@ -68,7 +69,8 @@ impl SmartKeySession {
                 if !buf.is_empty() && !self.in_markdown_code {
                     self.maybe_record_vi_passthrough_repair(engine, &orig_word, &buf);
                     let ev = if let Some(lex) = engine.registry.lexicon(self.lang.as_str()) {
-                        record_manual_edit(
+                        record_manual_edit_for_session(
+                        self.session_id,
                             &mut engine.store,
                             Some(lex),
                             &self.lang,
@@ -110,14 +112,16 @@ impl SmartKeySession {
                         if let EvalOutcome::Unchanged {
                             do_not_learn: false,
                             ..
-                        } = engine.evaluate_token_for_lang_with_config_and_momentum(
-                            self.lang.as_str(),
-                            &buf,
-                            &ctx,
-                            &eff_cfg,
-                            self.lotus_composing,
-                            self.clause_log_odds(),
-                        ) {
+                        } = engine
+                            .view_for_session(self.session_id)
+                            .evaluate_token_with_momentum(
+                                self.lang.as_str(),
+                                &buf,
+                                &ctx,
+                                &eff_cfg,
+                                self.lotus_composing,
+                                self.clause_log_odds(),
+                            ) {
                             self.flush_pending_unknown(engine, events);
                             if engine
                                 .store
@@ -130,7 +134,7 @@ impl SmartKeySession {
                         }
                     }
                     self.stage_pending_recent_word(engine, &buf);
-                    engine.store.bump_committed_word_seq();
+                    engine.store.bump_committed_word_seq_for_session(self.session_id);
                 }
             }
             Mode::PendingPunct {
@@ -154,7 +158,7 @@ impl SmartKeySession {
                     self.flush_pending_recent_word(engine);
                 } else {
                     self.stage_pending_recent_word(engine, &buf);
-                    engine.store.bump_committed_word_seq();
+                    engine.store.bump_committed_word_seq_for_session(self.session_id);
                     self.record_active_buf_without_autocorrect(
                         engine,
                         buf,
@@ -173,7 +177,7 @@ impl SmartKeySession {
                     self.flush_pending_recent_word(engine);
                 } else {
                     self.stage_pending_recent_word(engine, &buf);
-                    engine.store.bump_committed_word_seq();
+                    engine.store.bump_committed_word_seq_for_session(self.session_id);
                     self.record_active_buf_without_autocorrect(
                         engine,
                         buf,
@@ -197,7 +201,8 @@ impl SmartKeySession {
     ) {
         let check_unknown = if let Some(peak) = peak_before_bs {
             let ev = if let Some(lex) = engine.registry.lexicon(self.lang.as_str()) {
-                record_manual_edit(
+                record_manual_edit_for_session(
+                        self.session_id,
                     &mut engine.store,
                     Some(lex),
                     &self.lang,
@@ -243,14 +248,16 @@ impl SmartKeySession {
             if let EvalOutcome::Unchanged {
                 do_not_learn: false,
                 ..
-            } = engine.evaluate_token_for_lang_with_config_and_momentum(
-                self.lang.as_str(),
-                &buf,
-                &ctx,
-                &eff_cfg,
-                lotus_active,
-                self.clause_log_odds(),
-            ) {
+            } = engine
+                .view_for_session(self.session_id)
+                .evaluate_token_with_momentum(
+                    self.lang.as_str(),
+                    &buf,
+                    &ctx,
+                    &eff_cfg,
+                    lotus_active,
+                    self.clause_log_odds(),
+                ) {
                 self.flush_pending_unknown(engine, events);
                 if engine
                     .store
@@ -295,7 +302,7 @@ impl SmartKeySession {
                     UndoMode::Immediate => {
                         if in_window {
                             self.deferred.pending_recent_word = None;
-                            engine.store.log_backspace_undo(
+                            engine.store.log_backspace_undo_in(self.lang.as_str(), self.app.as_deref(), 
                                 &raw_typed,
                                 &applied,
                                 UndoResolution::Triggered,
@@ -359,7 +366,7 @@ impl SmartKeySession {
                             SessionOutput::passthrough()
                         } else {
                             self.deferred.pending_recent_word = None;
-                            engine.store.log_backspace_undo(
+                            engine.store.log_backspace_undo_in(self.lang.as_str(), self.app.as_deref(), 
                                 &raw_typed,
                                 &applied,
                                 UndoResolution::Triggered,
@@ -741,7 +748,7 @@ impl SmartKeySession {
                 } else if self.last_key_ms.saturating_sub(corrected_at_ms) <= undo_window
                     && single_word_space
                 {
-                    engine.store.log_backspace_undo(
+                    engine.store.log_backspace_undo_in(self.lang.as_str(), self.app.as_deref(), 
                         &raw_typed,
                         &applied,
                         UndoResolution::Triggered,

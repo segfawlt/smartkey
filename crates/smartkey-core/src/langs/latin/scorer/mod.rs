@@ -333,6 +333,7 @@ impl LatinScorer {
 
     /// Collects Step 5 candidate `(cand_lower, FeatureVec)` pairs using the exact runtime
     /// feature extractor (with GBDT logits omitted) for offline reranker training.
+    #[cfg(feature = "dev-tools")]
     pub fn collect_reranker_training_candidates(
         &self,
         token: &str,
@@ -341,7 +342,14 @@ impl LatinScorer {
         rules: &dyn UserRuleView,
     ) -> Vec<(String, FeatureVec)> {
         let mut features_out = Vec::new();
-        let _ = self.eval_internal_with_capture(token, ctx, config, rules, false, Some(&mut features_out));
+        let _ = self.eval_internal_with_capture(
+            token,
+            ctx,
+            config,
+            rules,
+            false,
+            Some(&mut features_out),
+        );
         features_out
     }
 
@@ -353,7 +361,15 @@ impl LatinScorer {
         rules: &dyn UserRuleView,
         collect_all: bool,
     ) -> (EvalOutcome, Vec<Candidate>) {
-        self.eval_internal_with_capture(token, ctx, config, rules, collect_all, None)
+        self.eval_internal_with_capture(
+            token,
+            ctx,
+            config,
+            rules,
+            collect_all,
+            #[cfg(feature = "dev-tools")]
+            None,
+        )
     }
 
     fn eval_internal_with_capture(
@@ -363,7 +379,7 @@ impl LatinScorer {
         config: &ScorerConfig,
         rules: &dyn UserRuleView,
         collect_all: bool,
-        capture_features: Option<&mut Vec<(String, FeatureVec)>>,
+        #[cfg(feature = "dev-tools")] capture_features: Option<&mut Vec<(String, FeatureVec)>>,
     ) -> (EvalOutcome, Vec<Candidate>) {
         if ctx.profile == AppProfile::Bypass || ctx.in_markdown_code {
             return (
@@ -1416,15 +1432,10 @@ impl LatinScorer {
 
         // 5f. Personal dictionary words (`personal_dict` and `[lang.<id>].personal_dict` in `rules.toml`)
         if char_len >= 3 {
-            let personal_iter = rules
-                .personal_words()
-                .into_iter()
-                .flatten()
-                .chain(rules.lang_personal_words().into_iter().flatten());
-            for pword in personal_iter {
+            let mut consider_pword = |pword: &str| {
                 let plen = pword.chars().count();
                 if plen < 3 || plen.abs_diff(char_len) > 2 {
-                    continue;
+                    return;
                 }
                 let dl = damerau_levenshtein_chars(&core_lower, pword);
                 let overlap = if core_lower.is_ascii() && pword.is_ascii() {
@@ -1440,17 +1451,17 @@ impl LatinScorer {
                     1
                 };
                 if dl > max_dl {
-                    continue;
+                    return;
                 }
                 let cost = weighted_keyboard_cost(&core_lower, pword);
                 if char_len == 3 && cost > 0.65 {
-                    continue;
+                    return;
                 }
                 if char_len == 4 && cost > 1.05 {
-                    continue;
+                    return;
                 }
                 if cost > 1.45 {
-                    continue;
+                    return;
                 }
                 push_candidate(
                     &mut pool,
@@ -1460,55 +1471,55 @@ impl LatinScorer {
                     MatchKind::PersonalDict,
                     Some(cost),
                 );
-            }
+            };
+            rules.for_each_personal_word(&mut consider_pword);
+            rules.for_each_lang_personal_word(&mut consider_pword);
 
             // `trouble_words >= 3` smash promotion for rare long lexicon words (`antigravity` `f=54 -> 135`)
             if core_lower.is_ascii() {
-                if let Some(trouble_map) = rules.trouble_words() {
-                    for (tw, &cnt) in trouble_map {
-                        if cnt < 3 || !tw.is_ascii() || rules.is_personal_word(tw) {
-                            continue;
-                        }
-                        let tw_len = tw.chars().count();
-                        if tw_len < 7 || tw_len.abs_diff(char_len) > 2 {
-                            continue;
-                        }
-                        let Some(meta) = self.lexicon.lookup_word(tw) else {
-                            continue;
-                        };
-                        if meta.is_offensive() || !self.lexicon.is_valid_meta(meta, config.dialect) {
-                            continue;
-                        }
-                        let dl = damerau_levenshtein_chars(&core_lower, tw);
-                        if dl > 3 {
-                            continue;
-                        }
-                        let overlap = multiset_overlap(&core_lower, tw);
-                        let min_overlap = if char_len >= 10 { 0.78 } else { 0.80 };
-                        if overlap < min_overlap {
-                            continue;
-                        }
-                        let raw_cost = weighted_keyboard_cost(&core_lower, tw);
-                        if raw_cost > 1.75 {
-                            continue;
-                        }
-                        let lex_freq = self.lexicon.effective_freq_meta(meta, config.dialect);
-                        let boosted_freq = lex_freq.max(135);
-                        let damped_cost = if overlap >= 0.85 {
-                            raw_cost.min(1.15)
-                        } else {
-                            raw_cost
-                        };
-                        push_candidate(
-                            &mut pool,
-                            tw,
-                            boosted_freq,
-                            0.30 * overlap,
-                            MatchKind::SmashRescue,
-                            Some(damped_cost),
-                        );
+                rules.for_each_trouble_word(&mut |tw: &str, cnt: u32| {
+                    if cnt < 3 || !tw.is_ascii() || rules.is_personal_word(tw) {
+                        return;
                     }
-                }
+                    let tw_len = tw.chars().count();
+                    if tw_len < 7 || tw_len.abs_diff(char_len) > 2 {
+                        return;
+                    }
+                    let Some(meta) = self.lexicon.lookup_word(tw) else {
+                        return;
+                    };
+                    if meta.is_offensive() || !self.lexicon.is_valid_meta(meta, config.dialect) {
+                        return;
+                    }
+                    let dl = damerau_levenshtein_chars(&core_lower, tw);
+                    if dl > 3 {
+                        return;
+                    }
+                    let overlap = multiset_overlap(&core_lower, tw);
+                    let min_overlap = if char_len >= 10 { 0.78 } else { 0.80 };
+                    if overlap < min_overlap {
+                        return;
+                    }
+                    let raw_cost = weighted_keyboard_cost(&core_lower, tw);
+                    if raw_cost > 1.75 {
+                        return;
+                    }
+                    let lex_freq = self.lexicon.effective_freq_meta(meta, config.dialect);
+                    let boosted_freq = lex_freq.max(135);
+                    let damped_cost = if overlap >= 0.85 {
+                        raw_cost.min(1.15)
+                    } else {
+                        raw_cost
+                    };
+                    push_candidate(
+                        &mut pool,
+                        tw,
+                        boosted_freq,
+                        0.30 * overlap,
+                        MatchKind::SmashRescue,
+                        Some(damped_cost),
+                    );
+                });
             }
         }
 
@@ -1597,10 +1608,14 @@ impl LatinScorer {
         }
 
         // Pass 1.5: Step 5 Lazy Neural Context Scoring & Pre-Softmax Damping (`SKNC` v1).
+        #[cfg(feature = "dev-tools")]
+        let capturing = capture_features.is_some();
+        #[cfg(not(feature = "dev-tools"))]
+        let capturing = false;
         if !skip_heavy_dfa
             && !pool.is_empty()
             && (!ctx.recent_context.is_empty() || ctx.prev_word.is_some())
-            && (capture_features.is_some()
+            && (capturing
                 || self.active_reranker().is_some()
                 || self.active_neural_model().is_some())
         {
@@ -1730,12 +1745,12 @@ impl LatinScorer {
 
         // Pass 2: Extract 25 static + damped neural features & apply calibrated monotonic GBDT residual reranker
         // (skipped cleanly for non-EN packs without `TAG_GBDT_MODEL` or `--no-default-features`).
-        let reranker = if capture_features.is_some() {
+        let reranker = if capturing {
             None
         } else {
             self.active_reranker()
         };
-        if !pool.is_empty() && (reranker.is_some() || capture_features.is_some()) {
+        if !pool.is_empty() && (reranker.is_some() || capturing) {
             let pool_len = pool.len();
             let pool_size_inv = 1.0 / (pool_len.max(1) as f32);
             let mut top1_heur = f32::NEG_INFINITY;
@@ -1767,6 +1782,7 @@ impl LatinScorer {
             let core_first = core_lower.chars().next();
             let core_last = core_lower.chars().next_back();
             let char_len_norm = (char_len as f32 / 16.0).clamp(0.0, 1.0);
+            #[cfg(feature = "dev-tools")]
             let mut captured = capture_features;
 
             for (k, entry) in pool.iter_mut() {
@@ -1855,6 +1871,7 @@ impl LatinScorer {
                 feat[23] = entry.damped_neural_prob;
                 feat[24] = entry.damped_neural_vs_oov;
 
+                #[cfg(feature = "dev-tools")]
                 if let Some(out) = captured.as_deref_mut() {
                     out.push((entry.cand_lower.clone(), feat));
                 }

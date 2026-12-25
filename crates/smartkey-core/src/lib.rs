@@ -39,9 +39,9 @@ pub use store::{
     MAX_TRACKED_SESSIONS, SETTINGS_SCHEMA,
 };
 pub use traits::{
-    CodeSwitchArbiter, EmptyUserRules, EvalContext, KeyboardLayout, LanguageEngine,
-    LanguageScorer, OnlineLogOdds, SessionKinematics, SignalContext, UnavailableVocabOracle,
-    UserRuleView, VocabularyOracle, WordValidity,
+    EmptyUserRules, EvalContext, ExternalPreeditAdapter, KeyboardLayout, LanguagePlugin,
+    LanguageScorer, PreeditSimulation, SessionKinematics, UnavailableVocabOracle, UserRuleView,
+    VocabularyOracle, WordValidity,
 };
 pub use types::{
     Aggressiveness, AppProfile, Candidate, Dialect, EvalOutcome, Explanation, InputOrigin, LangId,

@@ -81,7 +81,7 @@ pub use context::{
     ContextRingBuffer, DeferredLearnQueue, KeyInput, SessionAction, SessionDebugSnapshot,
     SessionOutput,
 };
-pub use engine::SmartKeyEngine;
+pub use engine::{EngineView, SmartKeyEngine};
 pub use registry::LexiconRegistry;
 pub use state_machine::{apply_key_to_buffer, SmartKeySession};
 
