@@ -1,0 +1,91 @@
+name: Linux CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  debian12-abi-and-sim:
+    name: Debian 12 ABI, Workspace Tests & Protocol Sim
+    runs-on: ubuntu-latest
+    container:
+      image: debian:12
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build and IM test dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config git curl ca-certificates \
+            fcitx5 libfcitx5core-dev libfcitx5config-dev libfcitx5utils-dev \
+            libibus-1.0-dev ibus libwayland-dev wayland-protocols libxkbcommon-dev dbus
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify version sync
+        run: ./scripts/check-versions.sh
+
+      - name: Run workspace unit and integration tests
+        run: cargo test --workspace
+
+      - name: Lint smartkey-e2e with clippy
+        run: cargo clippy -p smartkey-e2e --all-targets -- -D warnings
+
+      - name: Run Tier A stateful bilingual soak simulator
+        run: cargo test --release -p smartkey-core --test soak_sim
+
+      - name: Run corpus recall and zero-FP gate
+        run: cargo run --release -p smartkey-cli --bin smartkey-dev -- eval
+
+      - name: Build and test fcitx5-smartkey with ASan/UBSan protocol_sim
+        run: |
+          cmake -S adapters/fcitx5-smartkey -B build/fcitx5 \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DSMARTKEY_PROTOCOL_SIM_SANITIZE=ON
+          cmake --build build/fcitx5 -j"$(nproc)"
+          ctest --test-dir build/fcitx5 --output-on-failure
+
+      - name: Build and test ibus-smartkey under dbus-run-session
+        run: |
+          cmake -S adapters/ibus-smartkey -B build/ibus \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build/ibus -j"$(nproc)"
+          dbus-run-session -- ctest --test-dir build/ibus --output-on-failure
+
+  arch-niri-e2e:
+    name: Arch Linux Nested Niri E2E (smartkey-e2e)
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Arch Wayland, Niri, Cage, and Fcitx5 packages
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel cmake pkgconf git rust \
+            fcitx5 wayland wayland-protocols libxkbcommon \
+            xorg-xwayland cage niri dbus mesa
+
+      - name: Build fcitx5-smartkey and smartkey-e2e
+        run: |
+          cmake -S adapters/fcitx5-smartkey -B build/fcitx5 \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/fcitx5 -j"$(nproc)"
+          ctest --test-dir build/fcitx5 --output-on-failure
+          cargo build --release -p smartkey-e2e --bin smartkey-e2e
+
+      - name: Run headless cage + niri E2E typing suite
+        run: |
+          LIBSMARTKEY="$(find "$PWD/build/fcitx5" -name libsmartkey.so | head -n1)"
+          LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
+            ./target/release/smartkey-e2e \
+              --addon-lib "${LIBSMARTKEY}" \
+              --dict-dir crates/smartkey-core/assets
