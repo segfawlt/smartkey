@@ -1521,7 +1521,6 @@ dependencies = [
  "serde_json",
  "smartkey-adapter-kit",
  "smartkey-core",
- "smartkey-ffi",
  "windows",
  "windows-core",
 ]

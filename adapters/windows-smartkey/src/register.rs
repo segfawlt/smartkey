@@ -253,63 +253,71 @@ pub fn register_server(dll_path: &Path, per_user_clsid: bool) -> Result<(), Stri
     };
     write_clsid_registry(root, dll_path)?;
 
-    let _com = ComApartmentGuard::enter();
+    let res = (|| -> Result<(), String> {
+        let _com = ComApartmentGuard::enter();
 
-    let profiles: ITfInputProcessorProfiles =
-        unsafe { CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|e| format!("CoCreateInstance(ITfInputProcessorProfiles) failed: {e}"))?;
+        let profiles: ITfInputProcessorProfiles = unsafe {
+            CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)
+        }
+        .map_err(|e| format!("CoCreateInstance(ITfInputProcessorProfiles) failed: {e}"))?;
 
-    unsafe { profiles.Register(&CLSID_SMARTKEY_TEXT_SERVICE) }
-        .map_err(|e| format!("ITfInputProcessorProfiles::Register failed: {e}"))?;
+        unsafe { profiles.Register(&CLSID_SMARTKEY_TEXT_SERVICE) }
+            .map_err(|e| format!("ITfInputProcessorProfiles::Register failed: {e}"))?;
 
-    let profile_mgr: ITfInputProcessorProfileMgr = profiles
-        .cast()
-        .map_err(|e| format!("QI ITfInputProcessorProfileMgr failed: {e}"))?;
+        let profile_mgr: ITfInputProcessorProfileMgr = profiles
+            .cast()
+            .map_err(|e| format!("QI ITfInputProcessorProfileMgr failed: {e}"))?;
 
-    let desc_w = to_wide_nul(SMARTKEY_DISPLAY_NAME);
-    let icon_w = to_wide_nul(&dll_path.to_string_lossy());
-    unsafe {
-        profile_mgr.RegisterProfile(
-            &CLSID_SMARTKEY_TEXT_SERVICE,
-            LANGID_EN_US,
-            &GUID_SMARTKEY_PROFILE_EN_US,
-            &desc_w[..desc_w.len() - 1],
-            &icon_w[..icon_w.len() - 1],
-            0,
-            HKL::default(),
-            0,
-            true,
-            0,
-        )
-    }
-    .map_err(|e| format!("RegisterProfile failed: {e}"))?;
-
-    let _ = unsafe {
-        profile_mgr.ActivateProfile(
-            TF_PROFILETYPE_INPUTPROCESSOR,
-            LANGID_EN_US,
-            &CLSID_SMARTKEY_TEXT_SERVICE,
-            &GUID_SMARTKEY_PROFILE_EN_US,
-            HKL::default(),
-            TF_IPPMF_ENABLEPROFILE | TF_IPPMF_FORSESSION,
-        )
-    };
-
-    let cat_mgr: ITfCategoryMgr =
-        unsafe { CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|e| format!("CoCreateInstance(ITfCategoryMgr) failed: {e}"))?;
-    for cat in CATEGORIES {
+        let desc_w = to_wide_nul(SMARTKEY_DISPLAY_NAME);
+        let icon_w = to_wide_nul(&dll_path.to_string_lossy());
         unsafe {
-            cat_mgr.RegisterCategory(
+            profile_mgr.RegisterProfile(
                 &CLSID_SMARTKEY_TEXT_SERVICE,
-                cat,
-                &CLSID_SMARTKEY_TEXT_SERVICE,
+                LANGID_EN_US,
+                &GUID_SMARTKEY_PROFILE_EN_US,
+                &desc_w[..desc_w.len() - 1],
+                &icon_w[..icon_w.len() - 1],
+                0,
+                HKL::default(),
+                0,
+                true,
+                0,
             )
         }
-        .map_err(|e| format!("RegisterCategory failed: {e}"))?;
-    }
+        .map_err(|e| format!("RegisterProfile failed: {e}"))?;
 
-    Ok(())
+        let _ = unsafe {
+            profile_mgr.ActivateProfile(
+                TF_PROFILETYPE_INPUTPROCESSOR,
+                LANGID_EN_US,
+                &CLSID_SMARTKEY_TEXT_SERVICE,
+                &GUID_SMARTKEY_PROFILE_EN_US,
+                HKL::default(),
+                TF_IPPMF_ENABLEPROFILE | TF_IPPMF_FORSESSION,
+            )
+        };
+
+        let cat_mgr: ITfCategoryMgr =
+            unsafe { CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|e| format!("CoCreateInstance(ITfCategoryMgr) failed: {e}"))?;
+        for cat in CATEGORIES {
+            unsafe {
+                cat_mgr.RegisterCategory(
+                    &CLSID_SMARTKEY_TEXT_SERVICE,
+                    cat,
+                    &CLSID_SMARTKEY_TEXT_SERVICE,
+                )
+            }
+            .map_err(|e| format!("RegisterCategory failed: {e}"))?;
+        }
+
+        Ok(())
+    })();
+
+    if res.is_err() {
+        delete_clsid_registry(root);
+    }
+    res
 }
 
 /// Unregisters SmartKey's TSF categories, `en-US` profile, and COM CLSID.

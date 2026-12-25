@@ -1,12 +1,9 @@
-use smartkey_adapter_kit::{verify_pre_cursor_utf16_len, FieldHintFlags};
-use smartkey_ffi::{
-    smartkey_engine_classify_app, smartkey_engine_is_english_word, smartkey_engine_is_vi_dict_word,
-    smartkey_session_debug_snapshot, smartkey_session_process_key, SmartKeyAction,
-    SmartKeyEngineHandle, SmartKeySessionHandle, SmartKeySessionSnapshot, SMARTKEY_ACTION_REPLACE,
-    SMARTKEY_KEY_BACKSPACE, SMARTKEY_KEY_CHAR, SMARTKEY_KEY_CTRL_BACKSPACE, SMARTKEY_KEY_ENTER,
-    SMARTKEY_KEY_NAV_OR_CLICK, SMARTKEY_KEY_TAB, SMARTKEY_PROFILE_BYPASS,
+use smartkey_adapter_kit::{
+    classify_field_and_app_with_reason, verify_pre_cursor_utf16_len, FieldHintFlags,
 };
-use std::ffi::{CStr, CString};
+use smartkey_core::{
+    AppProfile, KeyInput, SessionAction, SmartKeyEngine, SmartKeySession, UserRuleView,
+};
 
 // Win32 virtual key constants (mirroring Win32_UI_Input_KeyboardAndMouse so tests run on Linux).
 pub const VK_BACK: u16 = 0x08;
@@ -104,7 +101,7 @@ pub enum DecodedKey {
     IgnoreModifier,
     InjectedOrNonAscii,
     ShortcutReset,
-    EngineKey { key_kind: u8, codepoint: u32 },
+    EngineKey(KeyInput),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,98 +124,99 @@ pub struct SnapshotInfo {
 
 pub trait SessionBridge {
     fn snapshot(&self) -> SnapshotInfo;
-    fn process_key(&mut self, key_kind: u8, codepoint: u32, now_ms: u64) -> EngineAction;
+    fn process_key(&mut self, key: KeyInput, now_ms: u64) -> EngineAction;
     fn is_english_word(&self, word: &str) -> bool;
     fn is_vi_dict_word(&self, word: &str) -> bool;
 }
 
-pub struct FfiSessionBridge {
-    pub session: *mut SmartKeySessionHandle,
-    pub engine: *mut SmartKeyEngineHandle,
+pub struct CoreSessionBridge<'a> {
+    pub session: &'a mut SmartKeySession,
+    pub engine: &'a mut SmartKeyEngine,
 }
 
-impl SessionBridge for FfiSessionBridge {
+impl SessionBridge for CoreSessionBridge<'_> {
     fn snapshot(&self) -> SnapshotInfo {
-        let mut snap = SmartKeySessionSnapshot::default();
-        if self.session.is_null()
-            || !unsafe { smartkey_session_debug_snapshot(self.session, &mut snap) }
-        {
-            return SnapshotInfo::default();
-        }
-        let slice_str = |ptr: *const std::ffi::c_char, len: u32| -> String {
-            if ptr.is_null() || len == 0 {
-                return String::new();
-            }
-            let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
-            String::from_utf8_lossy(bytes).into_owned()
-        };
-        let mode = if snap.mode_utf8.is_null() {
-            "Idle".to_string()
-        } else {
-            unsafe { CStr::from_ptr(snap.mode_utf8) }
-                .to_string_lossy()
-                .into_owned()
-        };
+        let snap = self.session.debug_snapshot();
         SnapshotInfo {
-            mode,
-            buf: slice_str(snap.buf_utf8, snap.buf_byte_len),
-            aux: slice_str(snap.aux_utf8, snap.aux_byte_len),
-            prev: slice_str(snap.prev_utf8, snap.prev_byte_len),
-            trailing_count: snap.trailing_count,
+            mode: snap.mode.to_string(),
+            buf: snap.active_buf.to_string(),
+            aux: snap.aux_text.to_string(),
+            prev: snap.prev_word.to_string(),
+            trailing_count: snap.trailing_count.min(u32::MAX as usize) as u32,
         }
     }
 
-    fn process_key(&mut self, key_kind: u8, codepoint: u32, now_ms: u64) -> EngineAction {
-        if self.session.is_null() || self.engine.is_null() {
-            return EngineAction::PassThrough;
-        }
-        let mut act = SmartKeyAction::default();
-        let ok = unsafe {
-            smartkey_session_process_key(
-                self.session,
-                self.engine,
-                key_kind,
-                codepoint,
-                now_ms,
-                &mut act,
-            )
-        };
-        if !ok || act.kind != SMARTKEY_ACTION_REPLACE {
-            return EngineAction::PassThrough;
-        }
-        let insert = if !act.insert_utf8.is_null() && act.insert_byte_len > 0 {
-            let bytes = unsafe {
-                std::slice::from_raw_parts(act.insert_utf8 as *const u8, act.insert_byte_len as usize)
-            };
-            String::from_utf8_lossy(bytes).into_owned()
-        } else {
-            String::new()
-        };
-        EngineAction::Replace {
-            delete_chars: act.delete_chars,
-            insert,
+    fn process_key(&mut self, key: KeyInput, now_ms: u64) -> EngineAction {
+        let out = self.session.process_key(self.engine, key, now_ms);
+        match out.action {
+            SessionAction::PassThrough => EngineAction::PassThrough,
+            SessionAction::Replace {
+                delete_chars,
+                insert,
+            } => EngineAction::Replace {
+                delete_chars: delete_chars.min(u32::MAX as usize) as u32,
+                insert,
+            },
         }
     }
 
     fn is_english_word(&self, word: &str) -> bool {
-        if self.engine.is_null() || word.is_empty() {
+        if word.is_empty() {
             return false;
         }
-        let Ok(c_word) = CString::new(word) else {
-            return false;
-        };
-        unsafe { smartkey_engine_is_english_word(self.engine, c_word.as_ptr(), std::ptr::null_mut()) }
+        let lower = word.to_lowercase();
+        if self.engine.store().is_personal_word(&lower) {
+            return true;
+        }
+        if let Some(lex) = self.engine.lexicon() {
+            let dialect = self.engine.store().scorer_config().dialect;
+            if let Some(meta) = lex.lookup_word(&lower) {
+                return meta.is_valid_for_dialect(dialect);
+            }
+        }
+        false
     }
 
     fn is_vi_dict_word(&self, word: &str) -> bool {
-        if self.engine.is_null() || word.is_empty() {
+        if word.is_empty() {
             return false;
         }
-        let Ok(c_word) = CString::new(word) else {
-            return false;
-        };
-        unsafe { smartkey_engine_is_vi_dict_word(self.engine, c_word.as_ptr()) }
+        let lower = word.to_lowercase();
+        self.engine.is_vi_dict_word(&lower) || self.engine.is_vi_slang_word(&lower)
     }
+}
+
+pub fn handle_focus_loss_and_flush(
+    tracker: &mut TsfKeyTracker,
+    session: &mut SmartKeySession,
+    engine: &mut SmartKeyEngine,
+    lang_switch_active: bool,
+    now_ms: u64,
+) {
+    tracker.reset();
+    if lang_switch_active {
+        let _ = session.reset_for_lang_switch(engine);
+    } else {
+        let _ = session.process_key(engine, KeyInput::FocusLost, now_ms);
+    }
+    let _ = engine.flush_now();
+}
+
+pub fn deactivate_and_release_session(
+    tracker: &mut TsfKeyTracker,
+    session_opt: &mut Option<SmartKeySession>,
+    engine_opt: &mut Option<SmartKeyEngine>,
+) {
+    tracker.reset();
+    if let (Some(sess), Some(eng)) = (session_opt.as_mut(), engine_opt.as_mut()) {
+        let _ = sess.reset_for_lang_switch(eng);
+        eng.release_session(sess.session_id());
+        let _ = eng.flush_now();
+    } else if let Some(eng) = engine_opt.as_mut() {
+        let _ = eng.flush_now();
+    }
+    *session_opt = None;
+    *engine_opt = None;
 }
 
 pub fn is_modifier_vkey(vkey: u16) -> bool {
@@ -334,12 +332,12 @@ pub fn classify_tsf_context<F>(
     secure_mode: bool,
     input_scopes: &[i32],
     classify_app: F,
-) -> (u8, &'static str)
+) -> (AppProfile, &'static str)
 where
-    F: FnOnce() -> (u8, &'static str),
+    F: FnOnce() -> (AppProfile, &'static str),
 {
     if secure_mode {
-        return (SMARTKEY_PROFILE_BYPASS, "capability:secure_mode");
+        return (AppProfile::Bypass, "capability:secure_mode");
     }
     let hints = input_scopes_to_field_hints(false, input_scopes);
     if hints.forces_bypass() {
@@ -362,41 +360,24 @@ where
         } else {
             "capability:bypass_hint"
         };
-        return (SMARTKEY_PROFILE_BYPASS, reason);
+        return (AppProfile::Bypass, reason);
     }
     classify_app()
 }
 
-/// # Safety
-///
-/// `engine` must be either null or a valid, live pointer created by `smartkey_engine_new*`.
-pub unsafe fn classify_app_via_ffi(
-    engine: *const SmartKeyEngineHandle,
+pub fn classify_app_direct(
+    engine: Option<&SmartKeyEngine>,
     app_utf8: &str,
-) -> (u8, &'static str) {
-    if engine.is_null() {
-        return (SMARTKEY_PROFILE_BYPASS, "bypass");
-    }
-    let Ok(c_app) = CString::new(app_utf8) else {
-        return (SMARTKEY_PROFILE_BYPASS, "bypass");
+) -> (AppProfile, &'static str) {
+    let Some(eng) = engine else {
+        return (AppProfile::Bypass, "bypass");
     };
-    let mut reason_ptr: *const std::ffi::c_char = std::ptr::null();
-    let prof = smartkey_engine_classify_app(engine, c_app.as_ptr(), &mut reason_ptr);
-    let reason = if reason_ptr.is_null() {
-        "bypass"
-    } else {
-        CStr::from_ptr(reason_ptr).to_str().unwrap_or("bypass")
-    };
-    let static_reason = match reason {
-        "user-app-override" => "user-app-override",
-        "unknown-app-policy" => "unknown-app-policy",
-        "program-list" => "program-list",
-        "browser" => "browser",
-        "chat" => "chat",
-        "bypass" => "bypass",
-        _ => "prose",
-    };
-    (prof, static_reason)
+    classify_field_and_app_with_reason(
+        FieldHintFlags::NONE,
+        Some(app_utf8),
+        None,
+        Some(eng.store()),
+    )
 }
 
 pub fn decode_key_input(ev: &KeyEventInput) -> DecodedKey {
@@ -414,10 +395,7 @@ pub fn decode_key_input(ev: &KeyEventInput) -> DecodedKey {
     }
 
     if ev.vkey == VK_BACK && ev.ctrl && !ev.alt && !ev.win {
-        return DecodedKey::EngineKey {
-            key_kind: SMARTKEY_KEY_CTRL_BACKSPACE,
-            codepoint: 0,
-        };
+        return DecodedKey::EngineKey(KeyInput::CtrlBackSpace);
     }
 
     if ev.ctrl || ev.alt || ev.win {
@@ -425,31 +403,16 @@ pub fn decode_key_input(ev: &KeyEventInput) -> DecodedKey {
     }
 
     match ev.vkey {
-        VK_BACK => DecodedKey::EngineKey {
-            key_kind: SMARTKEY_KEY_BACKSPACE,
-            codepoint: 0,
-        },
-        VK_RETURN => DecodedKey::EngineKey {
-            key_kind: SMARTKEY_KEY_ENTER,
-            codepoint: 0,
-        },
-        VK_TAB => DecodedKey::EngineKey {
-            key_kind: SMARTKEY_KEY_TAB,
-            codepoint: 0,
-        },
+        VK_BACK => DecodedKey::EngineKey(KeyInput::BackSpace),
+        VK_RETURN => DecodedKey::EngineKey(KeyInput::Enter),
+        VK_TAB => DecodedKey::EngineKey(KeyInput::Tab),
         VK_ESCAPE | VK_PRIOR | VK_NEXT | VK_END | VK_HOME | VK_LEFT | VK_UP | VK_RIGHT
-        | VK_DOWN | VK_INSERT | VK_DELETE => DecodedKey::EngineKey {
-            key_kind: SMARTKEY_KEY_NAV_OR_CLICK,
-            codepoint: 0,
-        },
+        | VK_DOWN | VK_INSERT | VK_DELETE => DecodedKey::EngineKey(KeyInput::NavOrClick),
         _ => {
             if let Some(ch) = ev.unicode_char {
                 let cp = ch as u32;
                 if cp >= 0x20 && cp != 0x7F {
-                    return DecodedKey::EngineKey {
-                        key_kind: SMARTKEY_KEY_CHAR,
-                        codepoint: cp,
-                    };
+                    return DecodedKey::EngineKey(KeyInput::Char(ch));
                 }
             }
             DecodedKey::IgnoreModifier
@@ -550,7 +513,7 @@ impl TsfKeyTracker {
         let tainted = self.word_tainted;
         self.word_tainted = false;
         if tainted {
-            let _ = bridge.process_key(SMARTKEY_KEY_NAV_OR_CLICK, 0, now_ms);
+            let _ = bridge.process_key(KeyInput::NavOrClick, now_ms);
             return false;
         }
         if word.is_empty() {
@@ -559,7 +522,7 @@ impl TsfKeyTracker {
         let is_vi = bridge.is_vi_dict_word(&word);
         if self.vi_mode_likely && is_vi {
             self.en_only_word_streak = 0;
-            let _ = bridge.process_key(SMARTKEY_KEY_NAV_OR_CLICK, 0, now_ms);
+            let _ = bridge.process_key(KeyInput::NavOrClick, now_ms);
             return false;
         }
         if self.vi_mode_likely
@@ -602,7 +565,7 @@ impl TsfKeyTracker {
             self.clear_vi_mode();
             self.word_tainted = false;
             self.current_word.clear();
-            let _ = bridge.process_key(SMARTKEY_KEY_NAV_OR_CLICK, 0, ev.now_ms);
+            let _ = bridge.process_key(KeyInput::NavOrClick, ev.now_ms);
             return None;
         }
 
@@ -614,20 +577,17 @@ impl TsfKeyTracker {
                 self.current_word.clear();
                 self.word_tainted = !(ev.vkey == VK_PACKET
                     && ev.unicode_char.is_some_and(is_boundary_char));
-                let _ = bridge.process_key(SMARTKEY_KEY_NAV_OR_CLICK, 0, ev.now_ms);
+                let _ = bridge.process_key(KeyInput::NavOrClick, ev.now_ms);
                 None
             }
             DecodedKey::ShortcutReset => {
                 self.word_tainted = false;
                 self.current_word.clear();
-                let _ = bridge.process_key(SMARTKEY_KEY_NAV_OR_CLICK, 0, ev.now_ms);
+                let _ = bridge.process_key(KeyInput::NavOrClick, ev.now_ms);
                 None
             }
-            DecodedKey::EngineKey {
-                key_kind,
-                codepoint,
-            } => {
-                if key_kind == SMARTKEY_KEY_BACKSPACE {
+            DecodedKey::EngineKey(key) => {
+                if matches!(key, KeyInput::BackSpace) {
                     if let Some(prev_bs) = self.last_backspace_ms {
                         if ev.now_ms.saturating_sub(prev_bs) < 12 && !self.current_word.is_empty() {
                             // Synthetic rapid backspace burst from SendInput without dwExtraInfo.
@@ -636,7 +596,7 @@ impl TsfKeyTracker {
                             self.word_tainted = true;
                             self.current_word.clear();
                             self.last_backspace_ms = Some(ev.now_ms);
-                            let _ = bridge.process_key(SMARTKEY_KEY_NAV_OR_CLICK, 0, ev.now_ms);
+                            let _ = bridge.process_key(KeyInput::NavOrClick, ev.now_ms);
                             return None;
                         }
                     }
@@ -645,8 +605,8 @@ impl TsfKeyTracker {
                     self.last_backspace_ms = None;
                 }
 
-                if key_kind == SMARTKEY_KEY_CHAR {
-                    if let Some(ch) = char::from_u32(codepoint) {
+                match key {
+                    KeyInput::Char(ch) => {
                         if is_boundary_char(ch) {
                             if !self.note_word_boundary(bridge, ev.now_ms) {
                                 return None;
@@ -657,44 +617,39 @@ impl TsfKeyTracker {
                             self.current_word.push(ch);
                         }
                     }
-                } else if key_kind == SMARTKEY_KEY_BACKSPACE {
-                    if self.word_tainted {
+                    KeyInput::BackSpace => {
+                        if self.word_tainted {
+                            self.current_word.pop();
+                            return None;
+                        }
                         self.current_word.pop();
-                        return None;
                     }
-                    self.current_word.pop();
-                } else if matches!(
-                    key_kind,
-                    SMARTKEY_KEY_ENTER | SMARTKEY_KEY_TAB | SMARTKEY_KEY_NAV_OR_CLICK
-                ) {
-                    if matches!(key_kind, SMARTKEY_KEY_ENTER | SMARTKEY_KEY_TAB) {
+                    KeyInput::Enter | KeyInput::Tab => {
                         if !self.note_word_boundary(bridge, ev.now_ms) {
                             return None;
                         }
-                    } else {
+                    }
+                    KeyInput::NavOrClick | KeyInput::CtrlBackSpace | KeyInput::FocusLost => {
                         self.word_tainted = false;
                         self.current_word.clear();
                     }
-                } else if key_kind == SMARTKEY_KEY_CTRL_BACKSPACE {
-                    self.word_tainted = false;
-                    self.current_word.clear();
                 }
 
                 let snap_before = bridge.snapshot();
-                match bridge.process_key(key_kind, codepoint, ev.now_ms) {
+                match bridge.process_key(key, ev.now_ms) {
                     EngineAction::PassThrough => None,
                     EngineAction::Replace {
                         delete_chars,
                         insert,
                     } => {
                         let buf_chars = snap_before.buf.chars().count();
-                        let expected_suffix = if (key_kind == SMARTKEY_KEY_CHAR
+                        let expected_suffix = if (matches!(key, KeyInput::Char(_))
                             && matches!(
                                 snap_before.mode.as_str(),
                                 "Composing" | "EditingRestored" | "EditingPrevious"
                             )
                             && delete_chars as usize == buf_chars)
-                            || (key_kind == SMARTKEY_KEY_BACKSPACE
+                            || (matches!(key, KeyInput::BackSpace)
                                 && snap_before.mode == "JustAutocorrected"
                                 && snap_before.trailing_count == 0
                                 && delete_chars as usize == buf_chars)
@@ -721,10 +676,7 @@ impl TsfKeyTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use smartkey_ffi::{
-        smartkey_engine_free, smartkey_engine_new, smartkey_session_free, smartkey_session_new,
-        SMARTKEY_PRESET_BALANCED, SMARTKEY_PROFILE_BROWSER, SMARTKEY_PROFILE_PROSE,
-    };
+    use smartkey_core::{FlushPolicy, LangId, Preset, RuleStore};
 
     fn ev_char(ch: char, now_ms: u64) -> KeyEventInput {
         KeyEventInput {
@@ -754,27 +706,21 @@ mod tests {
         }
     }
 
-    fn with_ffi_bridge(f: impl FnOnce(&mut FfiSessionBridge)) {
-        let eng = unsafe {
-            smartkey_engine_new(std::ptr::null(), std::ptr::null(), SMARTKEY_PRESET_BALANCED)
-        };
-        assert!(!eng.is_null());
-        let sess = smartkey_session_new();
-        assert!(!sess.is_null());
-        let mut bridge = FfiSessionBridge {
-            session: sess,
-            engine: eng,
+    fn with_core_bridge(f: impl FnOnce(&mut CoreSessionBridge<'_>)) {
+        let mut engine = SmartKeyEngine::in_memory_default().expect("in-memory engine");
+        let mut session = SmartKeySession::new();
+        session.set_lang(LangId::en());
+        session.set_profile(AppProfile::Prose);
+        let mut bridge = CoreSessionBridge {
+            session: &mut session,
+            engine: &mut engine,
         };
         f(&mut bridge);
-        unsafe {
-            smartkey_session_free(sess);
-            smartkey_engine_free(eng);
-        }
     }
 
     #[test]
     fn test_key_down_stashes_action_and_falls_back_when_test_skipped() {
-        with_ffi_bridge(|bridge| {
+        with_core_bridge(|bridge| {
             let mut tracker = TsfKeyTracker::new();
             for (idx, ch) in ['t', 'e', 'h'].into_iter().enumerate() {
                 let e = ev_char(ch, 100 + idx as u64 * 20);
@@ -792,7 +738,6 @@ mod tests {
             assert_eq!(act.insert, "the ");
             assert_eq!(act.expected_suffix.as_deref(), Some("teh"));
 
-            // Stepwise undo: 1st BS deletes space (PassThrough), 2nd BS restores "teh" via legacy OnKeyDown directly.
             let bs1 = ev_key(VK_BACK, 240);
             assert!(!tracker.on_test_key_down(bridge, bs1));
             let bs2 = ev_key(VK_BACK, 300);
@@ -807,10 +752,9 @@ mod tests {
 
     #[test]
     fn vi_mode_likely_shields_unaccented_vietnamese_and_recovers() {
-        with_ffi_bridge(|bridge| {
+        with_core_bridge(|bridge| {
             let mut tracker = TsfKeyTracker::new();
 
-            // Simulate UniKey injecting a Vietnamese accented word via VK_PACKET.
             let packet = KeyEventInput {
                 vkey: VK_PACKET,
                 scan_code: 'ệ' as u16,
@@ -828,7 +772,6 @@ mod tests {
             assert!(!tracker.on_test_key_down(bridge, ev_char(' ', 120)));
             assert!(!tracker.word_tainted());
 
-            // Type unaccented Vietnamese "anh " while vi_mode_likely is true -> MUST NOT turn into "an ".
             for (idx, ch) in ['a', 'n', 'h'].into_iter().enumerate() {
                 assert!(!tracker.on_test_key_down(bridge, ev_char(ch, 200 + idx as u64 * 20)));
             }
@@ -837,7 +780,6 @@ mod tests {
                 "valid Vietnamese syllable 'anh' must stay untouched in vi_mode_likely"
             );
 
-            // Real English typos ("teh ") still fix even while vi_mode_likely is active!
             for (idx, ch) in ['t', 'e', 'h'].into_iter().enumerate() {
                 assert!(!tracker.on_test_key_down(bridge, ev_char(ch, 400 + idx as u64 * 20)));
             }
@@ -845,7 +787,6 @@ mod tests {
             let fixed = tracker.on_key_down(bridge, ev_char(' ', 480)).unwrap();
             assert_eq!(fixed.insert, "the ");
 
-            // Typing 2 valid English-only words clears vi_mode_likely.
             for word in ["world", "system"] {
                 for ch in word.chars() {
                     assert!(!tracker.on_test_key_down(bridge, ev_char(ch, 600)));
@@ -854,7 +795,6 @@ mod tests {
             }
             assert!(!tracker.vi_mode_likely());
 
-            // Re-arm vi_mode_likely, then clear immediately via Ctrl+Shift chord release.
             assert!(!tracker.on_test_key_down(bridge, packet));
             assert!(tracker.vi_mode_likely());
             assert!(!tracker.on_test_key_down(
@@ -900,57 +840,55 @@ mod tests {
         let newline_before: Vec<u16> = "a\nb".encode_utf16().collect();
         assert_eq!(verify_pre_cursor_utf16(&newline_before, 2, None), None);
 
-        // Astral emoji before cursor counts as 1 Unicode scalar but 2 UTF-16 code units.
         let astral: Vec<u16> = "a😀b".encode_utf16().collect();
         assert_eq!(verify_pre_cursor_utf16(&astral, 2, Some("😀b")), Some(3));
 
-        // Lone high surrogate must be rejected cleanly.
         assert_eq!(verify_pre_cursor_utf16(&[0xD83D, b'a' as u16], 1, None), None);
     }
 
     #[test]
     fn input_scope_and_secure_mode_precedence() {
         assert_eq!(
-            classify_tsf_context(true, &[], || (SMARTKEY_PROFILE_BROWSER, "browser")),
-            (SMARTKEY_PROFILE_BYPASS, "capability:secure_mode")
+            classify_tsf_context(true, &[], || (AppProfile::Browser, "browser")),
+            (AppProfile::Bypass, "capability:secure_mode")
         );
         assert_eq!(
-            classify_tsf_context(false, &[IS_PRIVATE], || (SMARTKEY_PROFILE_PROSE, "prose")),
-            (SMARTKEY_PROFILE_BYPASS, "capability:password")
+            classify_tsf_context(false, &[IS_PRIVATE], || (AppProfile::Prose, "prose")),
+            (AppProfile::Bypass, "capability:password")
         );
         assert_eq!(
-            classify_tsf_context(false, &[IS_NUMERIC_PIN], || (SMARTKEY_PROFILE_PROSE, "prose")),
-            (SMARTKEY_PROFILE_BYPASS, "capability:password")
+            classify_tsf_context(false, &[IS_NUMERIC_PIN], || (AppProfile::Prose, "prose")),
+            (AppProfile::Bypass, "capability:password")
         );
         assert_eq!(
-            classify_tsf_context(false, &[IS_URL], || (SMARTKEY_PROFILE_PROSE, "prose")),
-            (SMARTKEY_PROFILE_BYPASS, "capability:url")
+            classify_tsf_context(false, &[IS_URL], || (AppProfile::Prose, "prose")),
+            (AppProfile::Bypass, "capability:url")
         );
         assert_eq!(
-            classify_tsf_context(false, &[IS_EMAIL_USERNAME], || (SMARTKEY_PROFILE_PROSE, "prose")),
-            (SMARTKEY_PROFILE_BYPASS, "capability:email")
+            classify_tsf_context(false, &[IS_EMAIL_USERNAME], || (AppProfile::Prose, "prose")),
+            (AppProfile::Bypass, "capability:email")
         );
         assert_eq!(
-            classify_tsf_context(false, &[IS_DIGITS], || (SMARTKEY_PROFILE_PROSE, "prose")),
-            (SMARTKEY_PROFILE_BYPASS, "capability:numeric_or_disabled")
+            classify_tsf_context(false, &[IS_DIGITS], || (AppProfile::Prose, "prose")),
+            (AppProfile::Bypass, "capability:numeric_or_disabled")
         );
         assert_eq!(
-            classify_tsf_context(false, &[], || (SMARTKEY_PROFILE_BROWSER, "browser")),
-            (SMARTKEY_PROFILE_BROWSER, "browser")
+            classify_tsf_context(false, &[], || (AppProfile::Browser, "browser")),
+            (AppProfile::Browser, "browser")
         );
     }
 
     #[test]
     fn rf5_now_ms_forwarding_and_field_hint_bypass() {
         struct RecordingBridge {
-            calls: Vec<(u8, u32, u64)>,
+            calls: Vec<(KeyInput, u64)>,
         }
         impl SessionBridge for RecordingBridge {
             fn snapshot(&self) -> SnapshotInfo {
                 SnapshotInfo::default()
             }
-            fn process_key(&mut self, key_kind: u8, codepoint: u32, now_ms: u64) -> EngineAction {
-                self.calls.push((key_kind, codepoint, now_ms));
+            fn process_key(&mut self, key: KeyInput, now_ms: u64) -> EngineAction {
+                self.calls.push((key, now_ms));
                 EngineAction::PassThrough
             }
             fn is_english_word(&self, _word: &str) -> bool {
@@ -978,26 +916,131 @@ mod tests {
         bridge.calls.clear();
 
         let _ = tracker.on_test_key_down(&mut bridge, ev_char(' ', 1234));
-        assert_eq!(bridge.calls, vec![(SMARTKEY_KEY_NAV_OR_CLICK, 0, 1234)]);
+        assert_eq!(bridge.calls, vec![(KeyInput::NavOrClick, 1234)]);
 
         for (i, ch) in ['a', 'n', 'h'].into_iter().enumerate() {
             let _ = tracker.on_test_key_down(&mut bridge, ev_char(ch, 2000 + i as u64 * 10));
         }
         bridge.calls.clear();
         let _ = tracker.on_test_key_down(&mut bridge, ev_char(' ', 2500));
-        assert_eq!(bridge.calls, vec![(SMARTKEY_KEY_NAV_OR_CLICK, 0, 2500)]);
+        assert_eq!(bridge.calls, vec![(KeyInput::NavOrClick, 2500)]);
 
-        let (prof, reason) = unsafe { classify_app_via_ffi(std::ptr::null(), "notepad") };
-        assert_eq!(prof, SMARTKEY_PROFILE_BYPASS);
+        let (prof, reason) = classify_app_direct(None, "notepad");
+        assert_eq!(prof, AppProfile::Bypass);
         assert_eq!(reason, "bypass");
 
-        for scope in [IS_PERSONALFULLNAME, IS_NAMEORPHONENUMBER, IS_DATE_MONTH, IS_TIME, IS_ALPHANUMERIC_HALFWIDTH] {
-            let (p, _) = classify_tsf_context(false, &[scope], || (SMARTKEY_PROFILE_PROSE, "prose"));
-            assert_eq!(p, SMARTKEY_PROFILE_BYPASS, "scope {scope} must bypass");
+        for scope in [
+            IS_PERSONALFULLNAME,
+            IS_NAMEORPHONENUMBER,
+            IS_DATE_MONTH,
+            IS_TIME,
+            IS_ALPHANUMERIC_HALFWIDTH,
+        ] {
+            let (p, _) = classify_tsf_context(false, &[scope], || (AppProfile::Prose, "prose"));
+            assert_eq!(p, AppProfile::Bypass, "scope {scope} must bypass");
         }
         assert!(FieldHintFlags::TERMINAL.forces_bypass());
         assert!(FieldHintFlags::PERSONAL_NAME.forces_bypass());
         assert!(FieldHintFlags::DATE_OR_TIME.forces_bypass());
         assert!(FieldHintFlags::from_bits_preserve(1 << 31).forces_bypass());
+    }
+
+    #[test]
+    fn rf4_pure_rust_windows_autocorrect_undo_deferred_flush_and_session_release() {
+        let dir = std::env::temp_dir().join(format!(
+            "smartkey_tsf_rf4_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rules_path = dir.join("rules.toml");
+        let state_path = dir.join("learner_state.json");
+
+        let mut store = RuleStore::load_or_init(rules_path, state_path.clone(), Preset::Balanced)
+            .expect("load_or_init temp store");
+        store.set_flush_policy(FlushPolicy::Deferred);
+
+        let mut engine = Some(SmartKeyEngine::new_auto(store));
+        let mut session = Some(SmartKeySession::new());
+        let mut tracker = TsfKeyTracker::new();
+
+        let sid = session.as_ref().unwrap().session_id();
+        {
+            let sess = session.as_mut().unwrap();
+            let eng = engine.as_mut().unwrap();
+            sess.set_lang(LangId::en());
+            sess.set_profile(AppProfile::Prose);
+            let mut bridge = CoreSessionBridge {
+                session: sess,
+                engine: eng,
+            };
+
+            for (idx, ch) in ['t', 'e', 'h'].into_iter().enumerate() {
+                assert!(!tracker.on_test_key_down(&mut bridge, ev_char(ch, 100 + idx as u64 * 10)));
+            }
+            let space = ev_char(' ', 150);
+            assert!(tracker.on_test_key_down(&mut bridge, space));
+            let fix = tracker.on_key_down(&mut bridge, space).unwrap();
+            assert_eq!(fix.delete_chars, 3);
+            assert_eq!(fix.insert.to_lowercase(), "the ");
+
+            assert!(!tracker.on_test_key_down(&mut bridge, ev_key(VK_BACK, 200)));
+            let undo = tracker
+                .on_key_down(&mut bridge, ev_key(VK_BACK, 250))
+                .expect("2nd backspace restores raw word");
+            assert_eq!(undo.insert.to_lowercase(), "teh");
+
+            handle_focus_loss_and_flush(
+                &mut tracker,
+                bridge.session,
+                bridge.engine,
+                false,
+                300,
+            );
+
+            let view = bridge.engine.store().view_for_session("en", sid);
+            assert!(
+                view.is_pair_blocked("teh", "the"),
+                "undone pair must be session-blocked after focus loss"
+            );
+            assert!(
+                state_path.exists(),
+                "deferred learner_state.json must flush to disk on focus loss"
+            );
+        }
+
+        assert!(engine.as_ref().unwrap().store().active_session_slot_count() > 0);
+        deactivate_and_release_session(&mut tracker, &mut session, &mut engine);
+        assert!(session.is_none());
+        assert!(engine.is_none());
+
+        let mut reloaded_store =
+            RuleStore::load_or_init(dir.join("rules.toml"), state_path.clone(), Preset::Balanced)
+                .unwrap();
+        reloaded_store.set_flush_policy(FlushPolicy::Deferred);
+        let mut eng2 = Some(SmartKeyEngine::new_auto(reloaded_store));
+        let mut sess2 = Some(SmartKeySession::new());
+        {
+            let sess = sess2.as_mut().unwrap();
+            let eng = eng2.as_mut().unwrap();
+            sess.set_lang(LangId::en());
+            sess.set_profile(AppProfile::Prose);
+            let _ = sess.process_key(eng, KeyInput::Char('t'), 10);
+            let _ = sess.process_key(eng, KeyInput::Char('e'), 20);
+            let _ = sess.process_key(eng, KeyInput::Char('h'), 30);
+            let _ = sess.process_key(eng, KeyInput::Char(' '), 40);
+            let _ = sess.process_key(eng, KeyInput::BackSpace, 60);
+            let _ = sess.process_key(eng, KeyInput::BackSpace, 80);
+            let _ = sess.process_key(eng, KeyInput::FocusLost, 100);
+        }
+        assert_eq!(eng2.as_ref().unwrap().store().active_session_slot_count(), 1);
+        let sid2 = sess2.as_ref().unwrap().session_id();
+        eng2.as_mut().unwrap().release_session(sid2);
+        assert_eq!(eng2.as_ref().unwrap().store().active_session_slot_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
