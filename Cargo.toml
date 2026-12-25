@@ -5,6 +5,7 @@ members = [
     "crates/smartkey-ui",
     "crates/smartkey-cli",
     "crates/smartkey-ffi",
+    "crates/smartkey-e2e",
     "adapters/windows-smartkey",
 ]
 exclude = ["crates/smartkey-gui"]
