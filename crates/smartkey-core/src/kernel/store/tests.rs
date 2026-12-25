@@ -772,6 +772,37 @@ fn set_settings_batch_updates_atomically_and_preserves_comments() {
 }
 
 #[test]
+fn set_setting_preserves_header_and_inline_comments() {
+    let dir = temp_store_dir("setting_preserves_inline_comment");
+    let rules_path = dir.join("rules.toml");
+    let state_path = dir.join("learner_state.json");
+    fs::write(
+        &rules_path,
+        "# header\n[settings]\naggressiveness = \"balanced\" # inline note\n",
+    )
+    .unwrap();
+
+    let mut store =
+        RuleStore::load_or_init(rules_path.clone(), state_path, Preset::Balanced).unwrap();
+    store
+        .set_setting("settings.aggressiveness", "aggressive")
+        .unwrap();
+
+    let raw = fs::read_to_string(&rules_path).unwrap();
+    assert!(raw.contains("# header"), "raw TOML lost header: {raw}");
+    assert!(
+        raw.contains("# inline note"),
+        "raw TOML lost inline comment: {raw}"
+    );
+    assert!(
+        raw.contains("aggressiveness = \"aggressive\" # inline note"),
+        "raw TOML did not preserve inline comment on updated line: {raw}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn set_settings_batch_rejects_invalid_without_partial_writes() {
     let dir = temp_store_dir("settings_batch_invalid");
     let rules_path = dir.join("rules.toml");
@@ -1262,13 +1293,13 @@ fn d1_deferred_coalesced_flush_drain_never_deadlocks_or_reverts() {
     {
         let worker = FlushWorker::spawn(state_path.clone(), Some(lock_path.clone())).unwrap();
         let flock = RuleStore::acquire_lock_file_at(&lock_path).unwrap();
-        let base_state = LearnerState::default();
+        let base_state = Arc::new(LearnerState::default());
         let mut s1 = LearnerState::default();
         s1.trouble_words.insert("alpha".to_string(), 1);
         let mut s2 = s1.clone();
         s2.trouble_words.insert("beta".to_string(), 2);
-        let _ = worker.enqueue(base_state.clone(), s1);
-        let _ = worker.enqueue(base_state, s2);
+        let _ = worker.enqueue(Arc::clone(&base_state), Arc::new(s1));
+        let _ = worker.enqueue(base_state, Arc::new(s2));
         let drained = worker.drain_pending_unlocked(&state_path).unwrap();
         assert!(drained.is_some());
         drop(flock);
@@ -1338,7 +1369,10 @@ fn d1_err_drain_failure_with_in_flight_gen_never_hangs_or_clears_error() {
         let mut guard = lock.lock().unwrap();
         guard.dirty_gen = 2;
         guard.in_flight_gen = Some(1);
-        guard.pending_snapshot = Some((LearnerState::default(), LearnerState::default()));
+        guard.pending_snapshot = Some((
+            Arc::new(LearnerState::default()),
+            Arc::new(LearnerState::default()),
+        ));
     }
 
     // Draining g=2 fails because `not_a_dir` is a regular file.

@@ -107,117 +107,686 @@ pub struct SettingDescriptor {
     pub aliases: &'static [&'static str],
 }
 
-/// Single source of truth for canonical setting keys and aliases across CLI, UI, and core.
-pub const SETTINGS_SCHEMA: &[SettingDescriptor] = &[
-    SettingDescriptor {
-        canonical: "settings.enabled",
-        aliases: &["enabled"],
+macro_rules! define_settings_schema {
+    (
+        $(
+            {
+                canon: $canon:literal,
+                section: $sec:literal,
+                key: $key:literal,
+                aliases: [ $( $alias:literal ),* $(,)? ],
+                get: |$c_get:ident| $get_expr:expr,
+                parse: |$raw:ident| $parse_expr:expr,
+                extract: |$doc:ident, $out:ident| $extract_expr:expr $(,)?
+            }
+        ),* $(,)?
+    ) => {
+        /// Single source of truth for canonical setting keys and aliases across CLI, UI, and core.
+        pub const SETTINGS_SCHEMA: &[SettingDescriptor] = &[
+            $(
+                SettingDescriptor {
+                    canonical: $canon,
+                    aliases: &[ $( $alias ),* ],
+                },
+            )*
+        ];
+
+        impl RuleStore {
+            /// Reads the effective value of `key` as a canonical string.
+            pub fn get_setting(&self, key: &str) -> Option<String> {
+                let canon = Self::normalize_setting_key(key)?;
+                let val = match canon {
+                    $(
+                        $canon => {
+                            let $c_get = &self.compiled;
+                            $get_expr
+                        }
+                    )*
+                    _ => return None,
+                };
+                Some(val)
+            }
+
+            fn parse_setting_patch(canon: &'static str, raw_value: &str) -> io::Result<TomlPatch> {
+                Ok(match canon {
+                    $(
+                        $canon => {
+                            let $raw = raw_value;
+                            $parse_expr
+                        }
+                    )*
+                    _ => unreachable!(),
+                })
+            }
+
+            pub(super) fn extract_schema_settings(doc: &DocumentMut, out: &mut CompiledRules) {
+                $(
+                    {
+                        let $doc = doc;
+                        let $out = &mut *out;
+                        $extract_expr
+                    }
+                )*
+            }
+        }
+    };
+}
+
+fn parse_setting_bool(canon: &'static str, raw: &str) -> io::Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "on" | "yes" => Ok(true),
+        "false" | "0" | "off" | "no" => Ok(false),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid boolean {raw:?} for {canon} (expected true or false)"),
+        )),
+    }
+}
+
+fn parse_setting_int_range(
+    raw: &str,
+    min: i64,
+    max: i64,
+    parse_err: &str,
+    range_label: &str,
+) -> io::Result<i64> {
+    let n: i64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, parse_err.to_string()))?;
+    if !(min..=max).contains(&n) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{range_label} {n} out of range (expected {min}..={max})"),
+        ));
+    }
+    Ok(n)
+}
+
+define_settings_schema! {
+    {
+        canon: "settings.enabled",
+        section: "settings",
+        key: "enabled",
+        aliases: ["enabled"],
+        get: |c| c.enabled.to_string(),
+        parse: |raw| TomlPatch::Bool("settings", "enabled", parse_setting_bool("settings.enabled", raw)?),
+        extract: |doc, out| {
+            if let Some(b) = doc.get("settings").and_then(Item::as_table).and_then(|t| t.get("enabled")).and_then(Item::as_bool) {
+                out.enabled = b;
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "settings.dialect",
-        aliases: &["dialect"],
+    {
+        canon: "settings.dialect",
+        section: "settings",
+        key: "dialect",
+        aliases: ["dialect"],
+        get: |c| match c.scorer_config.dialect {
+            Dialect::Mixed => "mixed".to_string(),
+            Dialect::EnUs => "en_US".to_string(),
+            Dialect::EnGb => "en_GB".to_string(),
+        },
+        parse: |raw| {
+            let s = match raw.trim() {
+                "mixed" | "Mixed" | "auto" => "mixed",
+                "en_US" | "en_us" | "us" | "US" => "en_US",
+                "en_GB" | "en_gb" | "gb" | "GB" | "uk" | "UK" => "en_GB",
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid dialect {raw:?} (expected mixed, en_US, or en_GB)"),
+                    ));
+                }
+            };
+            TomlPatch::Str("settings", "dialect", s)
+        },
+        extract: |doc, out| {
+            if let Some(d) = doc.get("settings").and_then(Item::as_table).and_then(|t| t.get("dialect")).and_then(Item::as_str) {
+                out.scorer_config.dialect = match d {
+                    "en_US" | "us" | "en_us" => Dialect::EnUs,
+                    "en_GB" | "gb" | "uk" | "en_gb" => Dialect::EnGb,
+                    _ => Dialect::Mixed,
+                };
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "settings.aggressiveness",
-        aliases: &["aggressiveness"],
+    {
+        canon: "settings.aggressiveness",
+        section: "settings",
+        key: "aggressiveness",
+        aliases: ["aggressiveness"],
+        get: |c| match c.scorer_config.aggressiveness {
+            Aggressiveness::Conservative => "conservative".to_string(),
+            Aggressiveness::Balanced => "balanced".to_string(),
+            Aggressiveness::Aggressive => "aggressive".to_string(),
+        },
+        parse: |raw| {
+            let s = match raw.trim().to_ascii_lowercase().as_str() {
+                "conservative" => "conservative",
+                "balanced" => "balanced",
+                "aggressive" => "aggressive",
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "invalid aggressiveness {raw:?} (expected conservative, balanced, or aggressive)"
+                        ),
+                    ));
+                }
+            };
+            TomlPatch::Str("settings", "aggressiveness", s)
+        },
+        extract: |doc, out| {
+            if let Some(a) = doc.get("settings").and_then(Item::as_table).and_then(|t| t.get("aggressiveness")).and_then(Item::as_str) {
+                out.scorer_config.aggressiveness = match a {
+                    "conservative" => Aggressiveness::Conservative,
+                    "aggressive" => Aggressiveness::Aggressive,
+                    _ => Aggressiveness::Balanced,
+                };
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "settings.undo_window_ms",
-        aliases: &["undo_window_ms"],
+    {
+        canon: "settings.undo_window_ms",
+        section: "settings",
+        key: "undo_window_ms",
+        aliases: ["undo_window_ms"],
+        get: |c| c.undo_window_ms.to_string(),
+        parse: |raw| {
+            let ms = parse_setting_int_range(
+                raw,
+                100,
+                60_000,
+                &format!("invalid undo_window_ms {raw:?} (expected integer 100..=60000)"),
+                "undo_window_ms",
+            )?;
+            TomlPatch::Int("settings", "undo_window_ms", ms)
+        },
+        extract: |doc, out| {
+            if let Some(ms) = doc.get("settings").and_then(Item::as_table).and_then(|t| t.get("undo_window_ms")).and_then(Item::as_integer) {
+                if ms > 0 {
+                    out.undo_window_ms = ms as u64;
+                }
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "settings.undo_mode",
-        aliases: &["undo_mode"],
+    {
+        canon: "settings.undo_mode",
+        section: "settings",
+        key: "undo_mode",
+        aliases: ["undo_mode"],
+        get: |c| match c.undo_mode {
+            UndoMode::Step => "step".to_string(),
+            UndoMode::Immediate => "immediate".to_string(),
+            UndoMode::Off => "off".to_string(),
+        },
+        parse: |raw| {
+            let s = match raw.trim().to_ascii_lowercase().as_str() {
+                "step" | "stepwise" => "step",
+                "immediate" | "instant" => "immediate",
+                "off" | "none" | "disable" | "disabled" | "false" => "off",
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid undo_mode {raw:?} (expected step, immediate, or off)"),
+                    ));
+                }
+            };
+            TomlPatch::Str("settings", "undo_mode", s)
+        },
+        extract: |doc, out| {
+            if let Some(settings) = doc.get("settings").and_then(Item::as_table) {
+                if let Some(um) = settings.get("undo_mode").and_then(Item::as_str) {
+                    out.undo_mode = match um.trim().to_ascii_lowercase().as_str() {
+                        "immediate" | "instant" => UndoMode::Immediate,
+                        "off" | "none" | "disable" | "disabled" | "false" => UndoMode::Off,
+                        _ => UndoMode::Step,
+                    };
+                } else if let Some(false) = settings.get("undo_mode").and_then(Item::as_bool) {
+                    out.undo_mode = UndoMode::Off;
+                }
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "settings.auto_capitalize_i",
-        aliases: &["auto_capitalize_i"],
+    {
+        canon: "settings.auto_capitalize_i",
+        section: "settings",
+        key: "auto_capitalize_i",
+        aliases: ["auto_capitalize_i"],
+        get: |c| c.scorer_config.auto_capitalize_i.to_string(),
+        parse: |raw| TomlPatch::Bool("settings", "auto_capitalize_i", parse_setting_bool("settings.auto_capitalize_i", raw)?),
+        extract: |doc, out| {
+            if let Some(b) = doc.get("settings").and_then(Item::as_table).and_then(|t| t.get("auto_capitalize_i")).and_then(Item::as_bool) {
+                out.scorer_config.auto_capitalize_i = b;
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "settings.auto_capitalize_sentence",
-        aliases: &["auto_capitalize_sentence"],
+    {
+        canon: "settings.auto_capitalize_sentence",
+        section: "settings",
+        key: "auto_capitalize_sentence",
+        aliases: ["auto_capitalize_sentence"],
+        get: |c| c.scorer_config.auto_capitalize_sentence.to_string(),
+        parse: |raw| TomlPatch::Bool("settings", "auto_capitalize_sentence", parse_setting_bool("settings.auto_capitalize_sentence", raw)?),
+        extract: |doc, out| {
+            if let Some(b) = doc.get("settings").and_then(Item::as_table).and_then(|t| t.get("auto_capitalize_sentence")).and_then(Item::as_bool) {
+                out.scorer_config.auto_capitalize_sentence = b;
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "settings.fix_shift_slips",
-        aliases: &[
-            "fix_shift_slips",
-            "fix_double_cap",
-            "settings.fix_double_cap",
-        ],
+    {
+        canon: "settings.fix_shift_slips",
+        section: "settings",
+        key: "fix_shift_slips",
+        aliases: ["fix_shift_slips", "fix_double_cap", "settings.fix_double_cap"],
+        get: |c| c.scorer_config.fix_shift_slips.to_string(),
+        parse: |raw| TomlPatch::Bool("settings", "fix_shift_slips", parse_setting_bool("settings.fix_shift_slips", raw)?),
+        extract: |doc, out| {
+            if let Some(b) = doc
+                .get("settings")
+                .and_then(Item::as_table)
+                .and_then(|t| t.get("fix_shift_slips").or_else(|| t.get("fix_double_cap")))
+                .and_then(Item::as_bool)
+            {
+                out.scorer_config.fix_shift_slips = b;
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "settings.fix_proper_nouns",
-        aliases: &["fix_proper_nouns"],
+    {
+        canon: "settings.fix_proper_nouns",
+        section: "settings",
+        key: "fix_proper_nouns",
+        aliases: ["fix_proper_nouns"],
+        get: |c| c.scorer_config.fix_proper_nouns.to_string(),
+        parse: |raw| TomlPatch::Bool("settings", "fix_proper_nouns", parse_setting_bool("settings.fix_proper_nouns", raw)?),
+        extract: |doc, out| {
+            if let Some(b) = doc.get("settings").and_then(Item::as_table).and_then(|t| t.get("fix_proper_nouns")).and_then(Item::as_bool) {
+                out.scorer_config.fix_proper_nouns = b;
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "settings.enable_contractions",
-        aliases: &["enable_contractions"],
+    {
+        canon: "settings.enable_contractions",
+        section: "settings",
+        key: "enable_contractions",
+        aliases: ["enable_contractions"],
+        get: |c| c.scorer_config.enable_contractions.to_string(),
+        parse: |raw| TomlPatch::Bool("settings", "enable_contractions", parse_setting_bool("settings.enable_contractions", raw)?),
+        extract: |doc, out| {
+            if let Some(b) = doc.get("settings").and_then(Item::as_table).and_then(|t| t.get("enable_contractions")).and_then(Item::as_bool) {
+                out.scorer_config.enable_contractions = b;
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "settings.enable_missed_space_split",
-        aliases: &["enable_missed_space_split"],
+    {
+        canon: "settings.enable_missed_space_split",
+        section: "settings",
+        key: "enable_missed_space_split",
+        aliases: ["enable_missed_space_split"],
+        get: |c| c.scorer_config.enable_missed_space_split.to_string(),
+        parse: |raw| TomlPatch::Bool("settings", "enable_missed_space_split", parse_setting_bool("settings.enable_missed_space_split", raw)?),
+        extract: |doc, out| {
+            if let Some(b) = doc.get("settings").and_then(Item::as_table).and_then(|t| t.get("enable_missed_space_split")).and_then(Item::as_bool) {
+                out.scorer_config.enable_missed_space_split = b;
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "settings.expand_shorthand",
-        aliases: &["expand_shorthand"],
+    {
+        canon: "settings.expand_shorthand",
+        section: "settings",
+        key: "expand_shorthand",
+        aliases: ["expand_shorthand"],
+        get: |c| c.scorer_config.expand_shorthand.to_string(),
+        parse: |raw| TomlPatch::Bool("settings", "expand_shorthand", parse_setting_bool("settings.expand_shorthand", raw)?),
+        extract: |doc, out| {
+            if let Some(b) = doc.get("settings").and_then(Item::as_table).and_then(|t| t.get("expand_shorthand")).and_then(Item::as_bool) {
+                out.scorer_config.expand_shorthand = b;
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "plugins.vi_lotus",
-        aliases: &["vi_lotus", "vi-lotus", "plugins.vi-lotus"],
+    {
+        canon: "plugins.vi_lotus",
+        section: "plugins",
+        key: "vi_lotus",
+        aliases: ["vi_lotus", "vi-lotus", "plugins.vi-lotus"],
+        get: |c| c.vi_lotus_enabled.to_string(),
+        parse: |raw| TomlPatch::Bool("plugins", "vi_lotus", parse_setting_bool("plugins.vi_lotus", raw)?),
+        extract: |doc, out| {
+            if let Some(b) = doc
+                .get("plugins")
+                .and_then(Item::as_table)
+                .and_then(|t| t.get("vi_lotus").or_else(|| t.get("vi-lotus")))
+                .and_then(Item::as_bool)
+            {
+                out.vi_lotus_enabled = b;
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "diagnostics.event_log",
-        aliases: &["event_log"],
+    {
+        canon: "diagnostics.event_log",
+        section: "diagnostics",
+        key: "event_log",
+        aliases: ["event_log"],
+        get: |c| c.diagnostics.event_log.to_string(),
+        parse: |raw| TomlPatch::Bool("diagnostics", "event_log", parse_setting_bool("diagnostics.event_log", raw)?),
+        extract: |doc, out| {
+            if let Some(b) = doc.get("diagnostics").and_then(Item::as_table).and_then(|t| t.get("event_log")).and_then(Item::as_bool) {
+                out.diagnostics.event_log = b;
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "diagnostics.trace_log",
-        aliases: &["trace_log"],
+    {
+        canon: "diagnostics.trace_log",
+        section: "diagnostics",
+        key: "trace_log",
+        aliases: ["trace_log"],
+        get: |c| c.diagnostics.trace_log.to_string(),
+        parse: |raw| TomlPatch::Bool("diagnostics", "trace_log", parse_setting_bool("diagnostics.trace_log", raw)?),
+        extract: |doc, out| {
+            if let Some(b) = doc.get("diagnostics").and_then(Item::as_table).and_then(|t| t.get("trace_log")).and_then(Item::as_bool) {
+                out.diagnostics.trace_log = b;
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "diagnostics.log_level",
-        aliases: &["log_level"],
+    {
+        canon: "diagnostics.log_level",
+        section: "diagnostics",
+        key: "log_level",
+        aliases: ["log_level"],
+        get: |c| match c.diagnostics.log_level {
+            EventLogLevel::Interesting => "interesting".to_string(),
+            EventLogLevel::All => "all".to_string(),
+        },
+        parse: |raw| {
+            let s = match raw.trim().to_ascii_lowercase().as_str() {
+                "interesting" => "interesting",
+                "all" | "verbose" | "debug" => "all",
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid diagnostics.log_level {raw:?} (expected interesting or all)"),
+                    ));
+                }
+            };
+            TomlPatch::Str("diagnostics", "log_level", s)
+        },
+        extract: |doc, out| {
+            if let Some(lvl) = doc.get("diagnostics").and_then(Item::as_table).and_then(|t| t.get("log_level")).and_then(Item::as_str) {
+                out.diagnostics.log_level = EventLogLevel::parse(lvl);
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "diagnostics.keep_days",
-        aliases: &["keep_days"],
+    {
+        canon: "diagnostics.keep_days",
+        section: "diagnostics",
+        key: "keep_days",
+        aliases: ["keep_days"],
+        get: |c| c.diagnostics.keep_days.to_string(),
+        parse: |raw| {
+            let days = parse_setting_int_range(
+                raw,
+                0,
+                3650,
+                &format!("invalid diagnostics.keep_days {raw:?} (expected integer >= 0)"),
+                "diagnostics.keep_days",
+            )?;
+            TomlPatch::Int("diagnostics", "keep_days", days)
+        },
+        extract: |doc, out| {
+            if let Some(days) = doc.get("diagnostics").and_then(Item::as_table).and_then(|t| t.get("keep_days")).and_then(Item::as_integer) {
+                if days >= 0 {
+                    out.diagnostics.keep_days = days as u32;
+                }
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "diagnostics.near_miss_band",
-        aliases: &["near_miss_band"],
+    {
+        canon: "diagnostics.near_miss_band",
+        section: "diagnostics",
+        key: "near_miss_band",
+        aliases: ["near_miss_band"],
+        get: |c| format!("{:.2}", c.diagnostics.near_miss_band),
+        parse: |raw| {
+            let band: f64 = raw.trim().parse().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "invalid diagnostics.near_miss_band {raw:?} (expected float 0.0..=1.0)"
+                    ),
+                )
+            })?;
+            if !(0.0..=1.0).contains(&band) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("diagnostics.near_miss_band {band} out of range (expected 0.0..=1.0)"),
+                ));
+            }
+            TomlPatch::Float("diagnostics", "near_miss_band", band)
+        },
+        extract: |doc, out| {
+            if let Some(band) = doc
+                .get("diagnostics")
+                .and_then(Item::as_table)
+                .and_then(|t| t.get("near_miss_band"))
+                .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+            {
+                out.diagnostics.near_miss_band = (band as f32).clamp(0.0, 1.0);
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "diagnostics.annotate_rules",
-        aliases: &["annotate_rules"],
+    {
+        canon: "diagnostics.annotate_rules",
+        section: "diagnostics",
+        key: "annotate_rules",
+        aliases: ["annotate_rules"],
+        get: |c| c.diagnostics.annotate_rules.to_string(),
+        parse: |raw| TomlPatch::Bool("diagnostics", "annotate_rules", parse_setting_bool("diagnostics.annotate_rules", raw)?),
+        extract: |doc, out| {
+            if let Some(b) = doc.get("diagnostics").and_then(Item::as_table).and_then(|t| t.get("annotate_rules")).and_then(Item::as_bool) {
+                out.diagnostics.annotate_rules = b;
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "app_profiles.unknown_app_policy",
-        aliases: &["unknown_app_policy"],
+    {
+        canon: "app_profiles.unknown_app_policy",
+        section: "app_profiles",
+        key: "unknown_app_policy",
+        aliases: ["unknown_app_policy"],
+        get: |c| match c.app_profiles.unknown_app_policy {
+            None => "default".to_string(),
+            Some(AppProfile::Bypass) => "bypass".to_string(),
+            Some(AppProfile::Browser) => "browser".to_string(),
+            Some(AppProfile::Chat) => "chat".to_string(),
+            Some(AppProfile::Prose) => "prose".to_string(),
+        },
+        parse: |raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "default" | "none" | "prose_default" => TomlPatch::RemoveKey("app_profiles", "unknown_app_policy"),
+            "bypass" | "off" | "disable" => TomlPatch::Str("app_profiles", "unknown_app_policy", "bypass"),
+            "browser" => TomlPatch::Str("app_profiles", "unknown_app_policy", "browser"),
+            "chat" => TomlPatch::Str("app_profiles", "unknown_app_policy", "chat"),
+            "prose" => TomlPatch::Str("app_profiles", "unknown_app_policy", "prose"),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "invalid unknown_app_policy {raw:?} (expected default, bypass, browser, chat, or prose)"
+                    ),
+                ));
+            }
+        },
+        extract: |doc, out| {
+            if let Some(pol) = doc.get("app_profiles").and_then(Item::as_table).and_then(|t| t.get("unknown_app_policy")).and_then(Item::as_str) {
+                out.app_profiles.unknown_app_policy = match pol.trim().to_ascii_lowercase().as_str() {
+                    "bypass" | "off" | "disable" => Some(AppProfile::Bypass),
+                    "browser" => Some(AppProfile::Browser),
+                    "chat" => Some(AppProfile::Chat),
+                    "prose" => Some(AppProfile::Prose),
+                    "default" | "none" | "prose_default" => None,
+                    _ => None,
+                };
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "learning.mode",
-        aliases: &["learning_mode"],
+    {
+        canon: "learning.mode",
+        section: "learning",
+        key: "mode",
+        aliases: ["learning_mode"],
+        get: |c| match c.learning.mode {
+            LearningMode::Full => "full".to_string(),
+            LearningMode::FixesOnly => "fixes_only".to_string(),
+            LearningMode::Off => "off".to_string(),
+        },
+        parse: |raw| {
+            let s = match raw.trim().to_ascii_lowercase().as_str() {
+                "full" => "full",
+                "fixes_only" | "fixes-only" | "fixesonly" => "fixes_only",
+                "off" | "none" | "disable" | "disabled" | "false" => "off",
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid learning.mode {raw:?} (expected full, fixes_only, or off)"),
+                    ));
+                }
+            };
+            TomlPatch::Str("learning", "mode", s)
+        },
+        extract: |doc, out| {
+            if let Some(m) = doc.get("learning").and_then(Item::as_table).and_then(|t| t.get("mode")).and_then(Item::as_str) {
+                out.learning.mode = match m.trim().to_ascii_lowercase().as_str() {
+                    "fixes_only" | "fixes-only" | "fixesonly" => LearningMode::FixesOnly,
+                    "off" | "none" | "disable" | "disabled" | "false" => LearningMode::Off,
+                    _ => LearningMode::Full,
+                };
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "learning.unknown_words_scope",
-        aliases: &["unknown_words_scope"],
+    {
+        canon: "learning.unknown_words_scope",
+        section: "learning",
+        key: "unknown_words_scope",
+        aliases: ["unknown_words_scope"],
+        get: |c| match c.learning.unknown_words_scope {
+            PassiveLearningScope::Everywhere => "everywhere".to_string(),
+            PassiveLearningScope::SkipBrowsers => "skip_browsers".to_string(),
+            PassiveLearningScope::ProseOnly => "prose_only".to_string(),
+        },
+        parse: |raw| {
+            let s = match raw.trim().to_ascii_lowercase().as_str() {
+                "everywhere" | "all" => "everywhere",
+                "skip_browsers" | "skip-browsers" => "skip_browsers",
+                "prose_only" | "prose-only" | "prose" => "prose_only",
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "invalid learning.unknown_words_scope {raw:?} (expected everywhere, skip_browsers, or prose_only)"
+                        ),
+                    ));
+                }
+            };
+            TomlPatch::Str("learning", "unknown_words_scope", s)
+        },
+        extract: |doc, out| {
+            if let Some(s) = doc.get("learning").and_then(Item::as_table).and_then(|t| t.get("unknown_words_scope")).and_then(Item::as_str) {
+                out.learning.unknown_words_scope = match s.trim().to_ascii_lowercase().as_str() {
+                    "everywhere" | "all" => PassiveLearningScope::Everywhere,
+                    "prose_only" | "prose-only" | "prose" => PassiveLearningScope::ProseOnly,
+                    _ => PassiveLearningScope::SkipBrowsers,
+                };
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "learning.fix_threshold",
-        aliases: &["fix_threshold"],
+    {
+        canon: "learning.fix_threshold",
+        section: "learning",
+        key: "fix_threshold",
+        aliases: ["fix_threshold"],
+        get: |c| c.learning.fix_threshold.to_string(),
+        parse: |raw| {
+            let n = parse_setting_int_range(
+                raw,
+                1,
+                5,
+                &format!("invalid learning.fix_threshold {raw:?} (expected 1..=5)"),
+                "learning.fix_threshold",
+            )?;
+            TomlPatch::Int("learning", "fix_threshold", n)
+        },
+        extract: |doc, out| {
+            if let Some(n) = doc.get("learning").and_then(Item::as_table).and_then(|t| t.get("fix_threshold")).and_then(Item::as_integer) {
+                out.learning.fix_threshold = n.clamp(1, 5) as u32;
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "learning.unknown_threshold",
-        aliases: &["unknown_threshold"],
+    {
+        canon: "learning.unknown_threshold",
+        section: "learning",
+        key: "unknown_threshold",
+        aliases: ["unknown_threshold"],
+        get: |c| c.learning.unknown_threshold.to_string(),
+        parse: |raw| {
+            let n = parse_setting_int_range(
+                raw,
+                0,
+                10,
+                &format!("invalid learning.unknown_threshold {raw:?} (expected 0..=10)"),
+                "learning.unknown_threshold",
+            )?;
+            TomlPatch::Int("learning", "unknown_threshold", n)
+        },
+        extract: |doc, out| {
+            if let Some(n) = doc.get("learning").and_then(Item::as_table).and_then(|t| t.get("unknown_threshold")).and_then(Item::as_integer) {
+                out.learning.unknown_threshold = n.clamp(0, 10) as u32;
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "learning.block_threshold",
-        aliases: &["block_threshold"],
+    {
+        canon: "learning.block_threshold",
+        section: "learning",
+        key: "block_threshold",
+        aliases: ["block_threshold"],
+        get: |c| c.learning.block_threshold.to_string(),
+        parse: |raw| {
+            let n = parse_setting_int_range(
+                raw,
+                1,
+                5,
+                &format!("invalid learning.block_threshold {raw:?} (expected 1..=5)"),
+                "learning.block_threshold",
+            )?;
+            TomlPatch::Int("learning", "block_threshold", n)
+        },
+        extract: |doc, out| {
+            if let Some(n) = doc.get("learning").and_then(Item::as_table).and_then(|t| t.get("block_threshold")).and_then(Item::as_integer) {
+                out.learning.block_threshold = n.clamp(1, 5) as u32;
+            }
+        },
     },
-    SettingDescriptor {
-        canonical: "learning.staged_ttl_days",
-        aliases: &["staged_ttl_days"],
+    {
+        canon: "learning.staged_ttl_days",
+        section: "learning",
+        key: "staged_ttl_days",
+        aliases: ["staged_ttl_days"],
+        get: |c| c.learning.staged_ttl_days.to_string(),
+        parse: |raw| {
+            let n = parse_setting_int_range(
+                raw,
+                0,
+                365,
+                &format!("invalid learning.staged_ttl_days {raw:?} (expected 0..=365)"),
+                "learning.staged_ttl_days",
+            )?;
+            TomlPatch::Int("learning", "staged_ttl_days", n)
+        },
+        extract: |doc, out| {
+            if let Some(n) = doc.get("learning").and_then(Item::as_table).and_then(|t| t.get("staged_ttl_days")).and_then(Item::as_integer) {
+                out.learning.staged_ttl_days = n.clamp(0, 365) as u32;
+            }
+        },
     },
-];
+}
 
 enum TomlPatch {
     Bool(&'static str, &'static str, bool),
@@ -246,72 +815,6 @@ impl RuleStore {
             .iter()
             .filter_map(|desc| self.get_setting(desc.canonical).map(|v| (desc.canonical, v)))
             .collect()
-    }
-
-    /// Reads the effective value of `key` as a canonical string.
-    pub fn get_setting(&self, key: &str) -> Option<String> {
-        let canon = Self::normalize_setting_key(key)?;
-        let c = &self.compiled;
-        let sc = &c.scorer_config;
-        let val = match canon {
-            "settings.enabled" => c.enabled.to_string(),
-            "settings.dialect" => match sc.dialect {
-                Dialect::Mixed => "mixed".to_string(),
-                Dialect::EnUs => "en_US".to_string(),
-                Dialect::EnGb => "en_GB".to_string(),
-            },
-            "settings.aggressiveness" => match sc.aggressiveness {
-                Aggressiveness::Conservative => "conservative".to_string(),
-                Aggressiveness::Balanced => "balanced".to_string(),
-                Aggressiveness::Aggressive => "aggressive".to_string(),
-            },
-            "settings.undo_window_ms" => c.undo_window_ms.to_string(),
-            "settings.undo_mode" => match c.undo_mode {
-                UndoMode::Step => "step".to_string(),
-                UndoMode::Immediate => "immediate".to_string(),
-                UndoMode::Off => "off".to_string(),
-            },
-            "settings.auto_capitalize_i" => sc.auto_capitalize_i.to_string(),
-            "settings.auto_capitalize_sentence" => sc.auto_capitalize_sentence.to_string(),
-            "settings.fix_shift_slips" => sc.fix_shift_slips.to_string(),
-            "settings.fix_proper_nouns" => sc.fix_proper_nouns.to_string(),
-            "settings.enable_contractions" => sc.enable_contractions.to_string(),
-            "settings.enable_missed_space_split" => sc.enable_missed_space_split.to_string(),
-            "settings.expand_shorthand" => sc.expand_shorthand.to_string(),
-            "plugins.vi_lotus" => c.vi_lotus_enabled.to_string(),
-            "diagnostics.event_log" => c.diagnostics.event_log.to_string(),
-            "diagnostics.trace_log" => c.diagnostics.trace_log.to_string(),
-            "diagnostics.log_level" => match c.diagnostics.log_level {
-                EventLogLevel::Interesting => "interesting".to_string(),
-                EventLogLevel::All => "all".to_string(),
-            },
-            "diagnostics.keep_days" => c.diagnostics.keep_days.to_string(),
-            "diagnostics.near_miss_band" => format!("{:.2}", c.diagnostics.near_miss_band),
-            "diagnostics.annotate_rules" => c.diagnostics.annotate_rules.to_string(),
-            "app_profiles.unknown_app_policy" => match c.app_profiles.unknown_app_policy {
-                None => "default".to_string(),
-                Some(AppProfile::Bypass) => "bypass".to_string(),
-                Some(AppProfile::Browser) => "browser".to_string(),
-                Some(AppProfile::Chat) => "chat".to_string(),
-                Some(AppProfile::Prose) => "prose".to_string(),
-            },
-            "learning.mode" => match c.learning.mode {
-                LearningMode::Full => "full".to_string(),
-                LearningMode::FixesOnly => "fixes_only".to_string(),
-                LearningMode::Off => "off".to_string(),
-            },
-            "learning.unknown_words_scope" => match c.learning.unknown_words_scope {
-                PassiveLearningScope::Everywhere => "everywhere".to_string(),
-                PassiveLearningScope::SkipBrowsers => "skip_browsers".to_string(),
-                PassiveLearningScope::ProseOnly => "prose_only".to_string(),
-            },
-            "learning.fix_threshold" => c.learning.fix_threshold.to_string(),
-            "learning.unknown_threshold" => c.learning.unknown_threshold.to_string(),
-            "learning.block_threshold" => c.learning.block_threshold.to_string(),
-            "learning.staged_ttl_days" => c.learning.staged_ttl_days.to_string(),
-            _ => return None,
-        };
-        Some(val)
     }
 
     /// Updates `key` in `rules.toml` (preserving comments), recompiles settings, and returns `(canonical_key, canonical_value)`.
@@ -389,288 +892,13 @@ impl RuleStore {
         })
     }
 
-    fn parse_setting_patch(canon: &'static str, raw_value: &str) -> io::Result<TomlPatch> {
-        let parse_bool = |raw: &str| -> io::Result<bool> {
-            match raw.trim().to_ascii_lowercase().as_str() {
-                "true" | "1" | "on" | "yes" => Ok(true),
-                "false" | "0" | "off" | "no" => Ok(false),
-                _ => Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("invalid boolean {raw:?} for {canon} (expected true or false)"),
-                )),
-            }
-        };
-
-        Ok(match canon {
-            "settings.enabled" => TomlPatch::Bool("settings", "enabled", parse_bool(raw_value)?),
-            "settings.dialect" => {
-                let s = match raw_value.trim() {
-                    "mixed" | "Mixed" | "auto" => "mixed",
-                    "en_US" | "en_us" | "us" | "US" => "en_US",
-                    "en_GB" | "en_gb" | "gb" | "GB" | "uk" | "UK" => "en_GB",
-                    _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!(
-                                "invalid dialect {raw_value:?} (expected mixed, en_US, or en_GB)"
-                            ),
-                        ));
-                    }
-                };
-                TomlPatch::Str("settings", "dialect", s)
-            }
-            "settings.aggressiveness" => {
-                let s = match raw_value.trim().to_ascii_lowercase().as_str() {
-                    "conservative" => "conservative",
-                    "balanced" => "balanced",
-                    "aggressive" => "aggressive",
-                    _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!(
-                                "invalid aggressiveness {raw_value:?} (expected conservative, balanced, or aggressive)"
-                            ),
-                        ));
-                    }
-                };
-                TomlPatch::Str("settings", "aggressiveness", s)
-            }
-            "settings.undo_window_ms" => {
-                let ms: i64 = raw_value.trim().parse().map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "invalid undo_window_ms {raw_value:?} (expected integer 100..=60000)"
-                        ),
-                    )
-                })?;
-                if !(100..=60_000).contains(&ms) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("undo_window_ms {ms} out of range (expected 100..=60000)"),
-                    ));
-                }
-                TomlPatch::Int("settings", "undo_window_ms", ms)
-            }
-            "settings.undo_mode" => {
-                let s = match raw_value.trim().to_ascii_lowercase().as_str() {
-                    "step" | "stepwise" => "step",
-                    "immediate" | "instant" => "immediate",
-                    "off" | "none" | "disable" | "disabled" | "false" => "off",
-                    _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!(
-                                "invalid undo_mode {raw_value:?} (expected step, immediate, or off)"
-                            ),
-                        ));
-                    }
-                };
-                TomlPatch::Str("settings", "undo_mode", s)
-            }
-            "settings.auto_capitalize_i" => {
-                TomlPatch::Bool("settings", "auto_capitalize_i", parse_bool(raw_value)?)
-            }
-            "settings.auto_capitalize_sentence" => TomlPatch::Bool(
-                "settings",
-                "auto_capitalize_sentence",
-                parse_bool(raw_value)?,
-            ),
-            "settings.fix_shift_slips" => {
-                TomlPatch::Bool("settings", "fix_shift_slips", parse_bool(raw_value)?)
-            }
-            "settings.fix_proper_nouns" => {
-                TomlPatch::Bool("settings", "fix_proper_nouns", parse_bool(raw_value)?)
-            }
-            "settings.enable_contractions" => {
-                TomlPatch::Bool("settings", "enable_contractions", parse_bool(raw_value)?)
-            }
-            "settings.enable_missed_space_split" => TomlPatch::Bool(
-                "settings",
-                "enable_missed_space_split",
-                parse_bool(raw_value)?,
-            ),
-            "settings.expand_shorthand" => {
-                TomlPatch::Bool("settings", "expand_shorthand", parse_bool(raw_value)?)
-            }
-            "plugins.vi_lotus" => TomlPatch::Bool("plugins", "vi_lotus", parse_bool(raw_value)?),
-            "diagnostics.event_log" => {
-                TomlPatch::Bool("diagnostics", "event_log", parse_bool(raw_value)?)
-            }
-            "diagnostics.trace_log" => {
-                TomlPatch::Bool("diagnostics", "trace_log", parse_bool(raw_value)?)
-            }
-            "diagnostics.log_level" => {
-                let s = match raw_value.trim().to_ascii_lowercase().as_str() {
-                    "interesting" => "interesting",
-                    "all" | "verbose" | "debug" => "all",
-                    _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!(
-                                "invalid diagnostics.log_level {raw_value:?} (expected interesting or all)"
-                            ),
-                        ));
-                    }
-                };
-                TomlPatch::Str("diagnostics", "log_level", s)
-            }
-            "diagnostics.keep_days" => {
-                let days: i64 = raw_value.trim().parse().map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "invalid diagnostics.keep_days {raw_value:?} (expected integer >= 0)"
-                        ),
-                    )
-                })?;
-                if !(0..=3650).contains(&days) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("diagnostics.keep_days {days} out of range (expected 0..=3650)"),
-                    ));
-                }
-                TomlPatch::Int("diagnostics", "keep_days", days)
-            }
-            "diagnostics.near_miss_band" => {
-                let band: f64 = raw_value.trim().parse().map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "invalid diagnostics.near_miss_band {raw_value:?} (expected float 0.0..=1.0)"
-                        ),
-                    )
-                })?;
-                if !(0.0..=1.0).contains(&band) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "diagnostics.near_miss_band {band} out of range (expected 0.0..=1.0)"
-                        ),
-                    ));
-                }
-                TomlPatch::Float("diagnostics", "near_miss_band", band)
-            }
-            "diagnostics.annotate_rules" => {
-                TomlPatch::Bool("diagnostics", "annotate_rules", parse_bool(raw_value)?)
-            }
-            "app_profiles.unknown_app_policy" => {
-                match raw_value.trim().to_ascii_lowercase().as_str() {
-                    "default" | "none" | "prose_default" => {
-                        TomlPatch::RemoveKey("app_profiles", "unknown_app_policy")
-                    }
-                    "bypass" | "off" | "disable" => {
-                        TomlPatch::Str("app_profiles", "unknown_app_policy", "bypass")
-                    }
-                    "browser" => TomlPatch::Str("app_profiles", "unknown_app_policy", "browser"),
-                    "chat" => TomlPatch::Str("app_profiles", "unknown_app_policy", "chat"),
-                    "prose" => TomlPatch::Str("app_profiles", "unknown_app_policy", "prose"),
-                    _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!(
-                                "invalid unknown_app_policy {raw_value:?} (expected default, bypass, browser, chat, or prose)"
-                            ),
-                        ));
-                    }
-                }
-            }
-            "learning.mode" => {
-                let s = match raw_value.trim().to_ascii_lowercase().as_str() {
-                    "full" => "full",
-                    "fixes_only" | "fixes-only" | "fixesonly" => "fixes_only",
-                    "off" | "none" | "disable" | "disabled" | "false" => "off",
-                    _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!(
-                                "invalid learning.mode {raw_value:?} (expected full, fixes_only, or off)"
-                            ),
-                        ));
-                    }
-                };
-                TomlPatch::Str("learning", "mode", s)
-            }
-            "learning.unknown_words_scope" => {
-                let s = match raw_value.trim().to_ascii_lowercase().as_str() {
-                    "everywhere" | "all" => "everywhere",
-                    "skip_browsers" | "skip-browsers" => "skip_browsers",
-                    "prose_only" | "prose-only" | "prose" => "prose_only",
-                    _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!(
-                                "invalid learning.unknown_words_scope {raw_value:?} (expected everywhere, skip_browsers, or prose_only)"
-                            ),
-                        ));
-                    }
-                };
-                TomlPatch::Str("learning", "unknown_words_scope", s)
-            }
-            "learning.fix_threshold" => {
-                let n: i64 = raw_value.trim().parse().map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid learning.fix_threshold {raw_value:?} (expected 1..=5)"),
-                    )
-                })?;
-                if !(1..=5).contains(&n) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("learning.fix_threshold {n} out of range (expected 1..=5)"),
-                    ));
-                }
-                TomlPatch::Int("learning", "fix_threshold", n)
-            }
-            "learning.unknown_threshold" => {
-                let n: i64 = raw_value.trim().parse().map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "invalid learning.unknown_threshold {raw_value:?} (expected 0..=10)"
-                        ),
-                    )
-                })?;
-                if !(0..=10).contains(&n) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("learning.unknown_threshold {n} out of range (expected 0..=10)"),
-                    ));
-                }
-                TomlPatch::Int("learning", "unknown_threshold", n)
-            }
-            "learning.block_threshold" => {
-                let n: i64 = raw_value.trim().parse().map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid learning.block_threshold {raw_value:?} (expected 1..=5)"),
-                    )
-                })?;
-                if !(1..=5).contains(&n) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("learning.block_threshold {n} out of range (expected 1..=5)"),
-                    ));
-                }
-                TomlPatch::Int("learning", "block_threshold", n)
-            }
-            "learning.staged_ttl_days" => {
-                let n: i64 = raw_value.trim().parse().map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid learning.staged_ttl_days {raw_value:?} (expected 0..=365)"),
-                    )
-                })?;
-                if !(0..=365).contains(&n) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("learning.staged_ttl_days {n} out of range (expected 0..=365)"),
-                    ));
-                }
-                TomlPatch::Int("learning", "staged_ttl_days", n)
-            }
-            _ => unreachable!(),
-        })
+    fn set_table_scalar(tbl: &mut Table, key: &str, mut next_val: toml_edit::Value) {
+        if let Some(existing) = tbl.get_mut(key).and_then(Item::as_value_mut) {
+            *next_val.decor_mut() = existing.decor().clone();
+            *existing = next_val;
+        } else {
+            tbl[key] = Item::Value(next_val);
+        }
     }
 
     fn apply_toml_patch(doc: &mut DocumentMut, patch: TomlPatch) -> io::Result<()> {
@@ -686,28 +914,28 @@ impl RuleStore {
                 if sec == "plugins" && k == "vi_lotus" {
                     tbl.remove("vi-lotus");
                 }
-                tbl[k] = toml_edit::value(b);
+                Self::set_table_scalar(tbl, k, toml_edit::Value::from(b));
             }
             TomlPatch::Int(sec, k, n) => {
                 let tbl = Self::ensure_table_mut(
                     doc.entry(sec).or_insert(Item::Table(Table::new())),
                     sec,
                 )?;
-                tbl[k] = toml_edit::value(n);
+                Self::set_table_scalar(tbl, k, toml_edit::Value::from(n));
             }
             TomlPatch::Float(sec, k, f) => {
                 let tbl = Self::ensure_table_mut(
                     doc.entry(sec).or_insert(Item::Table(Table::new())),
                     sec,
                 )?;
-                tbl[k] = toml_edit::value(f);
+                Self::set_table_scalar(tbl, k, toml_edit::Value::from(f));
             }
             TomlPatch::Str(sec, k, s) => {
                 let tbl = Self::ensure_table_mut(
                     doc.entry(sec).or_insert(Item::Table(Table::new())),
                     sec,
                 )?;
-                tbl[k] = toml_edit::value(s);
+                Self::set_table_scalar(tbl, k, toml_edit::Value::from(s));
             }
             TomlPatch::RemoveKey(sec, k) => {
                 if let Some(tbl) = doc.get_mut(sec).and_then(Item::as_table_mut) {
@@ -729,119 +957,9 @@ impl RuleStore {
             ..CompiledRules::default()
         };
 
-        if let Some(plugins) = doc.get("plugins").and_then(Item::as_table) {
-            if let Some(b) = plugins
-                .get("vi_lotus")
-                .or_else(|| plugins.get("vi-lotus"))
-                .and_then(Item::as_bool)
-            {
-                out.vi_lotus_enabled = b;
-            }
-        }
-
-        if let Some(settings) = doc.get("settings").and_then(Item::as_table) {
-            if let Some(b) = settings.get("enabled").and_then(Item::as_bool) {
-                out.enabled = b;
-            }
-            if let Some(ms) = settings.get("undo_window_ms").and_then(Item::as_integer) {
-                if ms > 0 {
-                    out.undo_window_ms = ms as u64;
-                }
-            }
-            if let Some(um) = settings.get("undo_mode").and_then(Item::as_str) {
-                out.undo_mode = match um.trim().to_ascii_lowercase().as_str() {
-                    "immediate" | "instant" => UndoMode::Immediate,
-                    "off" | "none" | "disable" | "disabled" | "false" => UndoMode::Off,
-                    _ => UndoMode::Step,
-                };
-            } else if let Some(false) = settings.get("undo_mode").and_then(Item::as_bool) {
-                out.undo_mode = UndoMode::Off;
-            }
-            if let Some(d) = settings.get("dialect").and_then(Item::as_str) {
-                out.scorer_config.dialect = match d {
-                    "en_US" | "us" | "en_us" => Dialect::EnUs,
-                    "en_GB" | "gb" | "uk" | "en_gb" => Dialect::EnGb,
-                    _ => Dialect::Mixed,
-                };
-            }
-            if let Some(a) = settings.get("aggressiveness").and_then(Item::as_str) {
-                out.scorer_config.aggressiveness = match a {
-                    "conservative" => Aggressiveness::Conservative,
-                    "aggressive" => Aggressiveness::Aggressive,
-                    _ => Aggressiveness::Balanced,
-                };
-            }
-            if let Some(b) = settings.get("auto_capitalize_i").and_then(Item::as_bool) {
-                out.scorer_config.auto_capitalize_i = b;
-            }
-            if let Some(b) = settings
-                .get("auto_capitalize_sentence")
-                .and_then(Item::as_bool)
-            {
-                out.scorer_config.auto_capitalize_sentence = b;
-            }
-            if let Some(b) = settings
-                .get("fix_shift_slips")
-                .or_else(|| settings.get("fix_double_cap"))
-                .and_then(Item::as_bool)
-            {
-                out.scorer_config.fix_shift_slips = b;
-            }
-            if let Some(b) = settings.get("fix_proper_nouns").and_then(Item::as_bool) {
-                out.scorer_config.fix_proper_nouns = b;
-            }
-            if let Some(b) = settings.get("enable_contractions").and_then(Item::as_bool) {
-                out.scorer_config.enable_contractions = b;
-            }
-            if let Some(b) = settings
-                .get("enable_missed_space_split")
-                .and_then(Item::as_bool)
-            {
-                out.scorer_config.enable_missed_space_split = b;
-            }
-            if let Some(b) = settings.get("expand_shorthand").and_then(Item::as_bool) {
-                out.scorer_config.expand_shorthand = b;
-            }
-        }
-
-        if let Some(diag) = doc.get("diagnostics").and_then(Item::as_table) {
-            if let Some(b) = diag.get("event_log").and_then(Item::as_bool) {
-                out.diagnostics.event_log = b;
-            }
-            if let Some(b) = diag.get("trace_log").and_then(Item::as_bool) {
-                out.diagnostics.trace_log = b;
-            }
-            if let Some(lvl) = diag.get("log_level").and_then(Item::as_str) {
-                out.diagnostics.log_level = EventLogLevel::parse(lvl);
-            }
-            if let Some(days) = diag.get("keep_days").and_then(Item::as_integer) {
-                if days >= 0 {
-                    out.diagnostics.keep_days = days as u32;
-                }
-            }
-            if let Some(band) = diag
-                .get("near_miss_band")
-                .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
-            {
-                out.diagnostics.near_miss_band = (band as f32).clamp(0.0, 1.0);
-            }
-            if let Some(b) = diag.get("annotate_rules").and_then(Item::as_bool) {
-                out.diagnostics.annotate_rules = b;
-            }
-        }
+        Self::extract_schema_settings(doc, &mut out);
 
         if let Some(apps) = doc.get("app_profiles").and_then(Item::as_table) {
-            if let Some(pol) = apps.get("unknown_app_policy").and_then(Item::as_str) {
-                out.app_profiles.unknown_app_policy = match pol.trim().to_ascii_lowercase().as_str()
-                {
-                    "bypass" | "off" | "disable" => Some(AppProfile::Bypass),
-                    "browser" => Some(AppProfile::Browser),
-                    "chat" => Some(AppProfile::Chat),
-                    "prose" => Some(AppProfile::Prose),
-                    "default" | "none" | "prose_default" => None,
-                    _ => None,
-                };
-            }
             let load_set = |key: &str, dst: &mut BTreeSet<String>| {
                 if let Some(arr) = apps.get(key).and_then(Item::as_array) {
                     for v in arr {
@@ -858,35 +976,6 @@ impl RuleStore {
             load_set("browser", &mut out.app_profiles.browser);
             load_set("chat", &mut out.app_profiles.chat);
             load_set("prose", &mut out.app_profiles.prose);
-        }
-
-        if let Some(learn) = doc.get("learning").and_then(Item::as_table) {
-            if let Some(m) = learn.get("mode").and_then(Item::as_str) {
-                out.learning.mode = match m.trim().to_ascii_lowercase().as_str() {
-                    "fixes_only" | "fixes-only" | "fixesonly" => LearningMode::FixesOnly,
-                    "off" | "none" | "disable" | "disabled" | "false" => LearningMode::Off,
-                    _ => LearningMode::Full,
-                };
-            }
-            if let Some(s) = learn.get("unknown_words_scope").and_then(Item::as_str) {
-                out.learning.unknown_words_scope = match s.trim().to_ascii_lowercase().as_str() {
-                    "everywhere" | "all" => PassiveLearningScope::Everywhere,
-                    "prose_only" | "prose-only" | "prose" => PassiveLearningScope::ProseOnly,
-                    _ => PassiveLearningScope::SkipBrowsers,
-                };
-            }
-            if let Some(n) = learn.get("fix_threshold").and_then(Item::as_integer) {
-                out.learning.fix_threshold = n.clamp(1, 5) as u32;
-            }
-            if let Some(n) = learn.get("unknown_threshold").and_then(Item::as_integer) {
-                out.learning.unknown_threshold = n.clamp(0, 10) as u32;
-            }
-            if let Some(n) = learn.get("block_threshold").and_then(Item::as_integer) {
-                out.learning.block_threshold = n.clamp(1, 5) as u32;
-            }
-            if let Some(n) = learn.get("staged_ttl_days").and_then(Item::as_integer) {
-                out.learning.staged_ttl_days = n.clamp(0, 365) as u32;
-            }
         }
 
         if let Some(arr) = doc.get("personal_dict").and_then(Item::as_array) {
