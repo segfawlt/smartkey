@@ -1,5 +1,5 @@
 pub mod casing;
-pub mod dict_fetch;
+pub mod hash;
 pub mod event_log;
 pub mod keyboard;
 pub mod learner;

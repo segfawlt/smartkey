@@ -2,7 +2,7 @@ mod compose;
 mod dict;
 mod rescue;
 
-pub use crate::kernel::casing::project_shorthand_case;
+pub use crate::casing::project_shorthand_case;
 pub use compose::{
     has_any_vietnamese_rune, is_impossible_standalone_vi_syllable, is_vietnamese_rune,
     simulate_lotus_word, simulate_lotus_word_with_dict, simulate_lotus_word_with_options,

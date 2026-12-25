@@ -5,6 +5,7 @@ mod tests;
 pub use self::space_split::SpaceShiftCandidate;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::casing::{analyze_token_with_rules, project_case, TokenAnalysis};
 use crate::keyboard::{
@@ -12,7 +13,7 @@ use crate::keyboard::{
 };
 use crate::lexicon::{PackLexicon, ReplacementKind};
 use crate::neural_ctx::{NeuralContextModel, MAX_SCORE_CANDIDATES};
-use crate::reranker::{bundled_en_reranker, FeatureVec, MonotonicGbdt, NUM_FEATURES};
+use crate::reranker::{FeatureVec, MonotonicGbdt, NUM_FEATURES};
 use crate::types::{
     Aggressiveness, AppProfile, Candidate, EvalOutcome, Explanation, MatchKind, ScorerConfig,
 };
@@ -23,8 +24,9 @@ pub const RARE_CTX_MARGIN_T: f32 = 0.22;
 
 pub use crate::lexicon::{
     allows_personal_proper_case, is_staged_rejection_pair, is_staged_rejection_pair_for,
-    is_unconditional_contraction_pair, RARE_FUZZY_MIN_FREQ,
+    RARE_FUZZY_MIN_FREQ,
 };
+pub use crate::plugins::is_unconditional_contraction_pair;
 pub use crate::traits::{EmptyUserRules, EvalContext, LanguageScorer, UserRuleView};
 
 /// Closed-set allowlist of English closed-class function-word confusion pairs
@@ -106,8 +108,8 @@ pub(crate) const CONFUSABLE_FUNCTION_PAIRS: &[(&str, &str)] = &[
 /// Layer 1 PC-first scorer backed by `PackLexicon`.
 pub struct LatinScorer {
     lexicon: PackLexicon,
-    gbdt_override: Option<MonotonicGbdt>,
-    neural_override: Option<Box<NeuralContextModel>>,
+    gbdt_override: Option<Arc<MonotonicGbdt>>,
+    neural_override: Option<Arc<NeuralContextModel>>,
 }
 
 /// Backwards-compatible alias for [`LatinScorer`].
@@ -115,11 +117,7 @@ pub type EnglishScorer = LatinScorer;
 
 impl LatinScorer {
     pub fn new(lexicon: PackLexicon) -> Self {
-        let gbdt_override = if !lexicon.gbdt_model().is_empty() {
-            MonotonicGbdt::from_bytes(lexicon.gbdt_model()).ok()
-        } else {
-            None
-        };
+        let gbdt_override = lexicon.parsed_gbdt_model().cloned();
         Self {
             lexicon,
             gbdt_override,
@@ -129,13 +127,10 @@ impl LatinScorer {
 
     #[inline]
     fn active_reranker(&self) -> Option<&MonotonicGbdt> {
-        let model = if let Some(m) = self.gbdt_override.as_ref() {
-            m
-        } else if self.lexicon.header().lang == "en" {
-            bundled_en_reranker()?
-        } else {
-            return None;
-        };
+        let model = self
+            .gbdt_override
+            .as_deref()
+            .or_else(|| self.lexicon.parsed_gbdt_model().map(Arc::as_ref))?;
         if model.version >= crate::reranker::RERANKER_VERSION
             && self.active_neural_model().is_none()
         {
@@ -151,22 +146,17 @@ impl LatinScorer {
             .or_else(|| self.lexicon.neural_model())
     }
 
-    #[cfg(feature = "bundled-en")]
-    pub fn new_bundled() -> Result<Self, crate::lexicon::LexiconError> {
-        Ok(Self::new(PackLexicon::from_bundled()?))
-    }
-
     pub fn lexicon(&self) -> &PackLexicon {
         &self.lexicon
     }
 
     pub fn with_reranker(mut self, model: MonotonicGbdt) -> Self {
-        self.gbdt_override = Some(model);
+        self.gbdt_override = Some(Arc::new(model));
         self
     }
 
     pub fn with_neural_model(mut self, model: NeuralContextModel) -> Self {
-        self.neural_override = Some(Box::new(model));
+        self.neural_override = Some(Arc::new(model));
         self
     }
 

@@ -44,7 +44,7 @@ impl SmartKeySession {
         let display_preedit: std::borrow::Cow<'_, str> = if self_vi_composing {
             std::borrow::Cow::Owned(
                 engine
-                    .simulate_vi_lotus(buf, engine.effective_lotus_options())
+                    .simulate_preedit_for("vi", buf)
                     .preedit_before_break,
             )
         } else {
@@ -219,7 +219,7 @@ impl SmartKeySession {
             let punct_opt = selected.ends_with(punct_char).then_some(punct_char);
             let is_vi = self_vi_punct;
             let vi_sim = is_vi.then(|| {
-                engine.simulate_vi_lotus(&raw_typed, engine.effective_lotus_options())
+                engine.simulate_preedit_for("vi", &raw_typed)
             });
             let matches_raw_or_vi = selected_word == raw_typed
                 || vi_sim.as_ref().is_some_and(|sim| {
@@ -240,7 +240,7 @@ impl SmartKeySession {
                         .allows_passive_unknown_in(self.profile)
                 {
                     let should_record = if let Some(sim) = &vi_sim {
-                        selected_word == raw_typed || !sim.is_valid_vietnamese
+                        selected_word == raw_typed || !sim.is_valid
                     } else {
                         matches!(
                             auto_outcome,
@@ -299,10 +299,10 @@ impl SmartKeySession {
         }
 
         if self_vi_composing {
-            let sim = engine.simulate_vi_lotus(&raw_typed, engine.effective_lotus_options());
+            let sim = engine.simulate_preedit_for("vi", &raw_typed);
             let preedit = sim.preedit_before_break;
             if selected == raw_typed && raw_typed != preedit {
-                if sim.is_composed_vietnamese {
+                if sim.is_composed {
                     Self::maybe_stage_vi_passthrough_candidate(
                         engine,
                         &raw_typed,
@@ -333,7 +333,7 @@ impl SmartKeySession {
                         let _ = self.on_mobile_undo_keep(engine, &raw_typed, replacement);
                     }
                 } else if !self.in_markdown_code
-                    && !sim.is_valid_vietnamese
+                    && !sim.is_valid
                     && engine
                         .store
                         .learning_config()
@@ -356,7 +356,7 @@ impl SmartKeySession {
                     Mode::Idle
                 };
             } else {
-                let undo_raw = if sim.is_valid_vietnamese && sim.is_composed_vietnamese {
+                let undo_raw = if sim.is_valid && sim.is_composed {
                     preedit
                 } else {
                     raw_typed
@@ -732,6 +732,7 @@ impl SmartKeySession {
         engine: &mut SmartKeyEngine,
         raw_ascii: &str,
     ) -> LearnEvent {
+        engine.default_eval_lang = self.lang.clone();
         if !engine.store.compiled().enabled
             || self.profile == AppProfile::Bypass
             || self.in_markdown_code

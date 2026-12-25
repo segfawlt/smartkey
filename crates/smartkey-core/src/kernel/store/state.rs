@@ -482,7 +482,7 @@ pub(super) static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 /// High-resolution file identity stamp used to detect external writes across processes,
 /// coarse-mtime filesystems, and mtime-preserving sync tools (e.g. Syncthing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct FileStamp {
+pub(crate) struct FileStamp {
     mtime: Option<SystemTime>,
     len: u64,
     #[cfg(unix)]
@@ -494,7 +494,7 @@ pub(super) struct FileStamp {
 }
 
 impl FileStamp {
-    pub(super) fn of(path: &Path) -> Option<Self> {
+    pub(crate) fn of(path: &Path) -> Option<Self> {
         let meta = fs::metadata(path).ok()?;
         #[cfg(unix)]
         {

@@ -281,7 +281,7 @@ pub fn rescue_telex_typo_with_options(raw_keys: &str, opts: LotusOptions) -> Opt
         raw_keys,
         opts,
         &dict,
-        crate::lexicon::bundled_vi_lexicon(),
+        crate::plugins::bundled_vi_lexicon(),
         None,
     )
 }
@@ -296,7 +296,7 @@ pub fn rescue_telex_typo_with_dict(
         raw_keys,
         opts,
         dict,
-        crate::lexicon::bundled_vi_lexicon(),
+        crate::plugins::bundled_vi_lexicon(),
         None,
     )
 }

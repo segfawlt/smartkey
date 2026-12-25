@@ -24,17 +24,56 @@ fn kernel_pure_modules_have_no_langs_imports() {
         let rel = path.strip_prefix(&kernel_dir).unwrap_or(path);
         let content = fs::read_to_string(path)
             .unwrap_or_else(|e| panic!("failed to read kernel/{}: {e}", rel.display()));
-        assert!(
-            !content.contains("crate::langs"),
-            "kernel/{} must not import crate::langs",
-            rel.display()
-        );
+        for forbidden in [
+            "crate::langs",
+            "crate::scorer",
+            "crate::vi_telex",
+            "lang-latin",
+            "lang-vi",
+            "bundled-en",
+            "bundled-vi",
+        ] {
+            assert!(
+                !content.contains(forbidden),
+                "kernel/{} must not reference {forbidden}",
+                rel.display()
+            );
+        }
     }
     assert!(
         files.len() >= 12,
         "expected >= 12 .rs files in src/kernel, checked {}",
         files.len()
     );
+}
+
+#[test]
+fn src_has_no_command_new() {
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_dir, &mut files);
+    for path in &files {
+        let rel = path.strip_prefix(&src_dir).unwrap_or(path);
+        let content = fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("failed to read src/{}: {e}", rel.display()));
+        assert!(
+            !content.contains("Command::new"),
+            "src/{} must not spawn subprocesses via Command::new",
+            rel.display()
+        );
+    }
+}
+
+#[test]
+fn lib_rs_keeps_internal_modules_private() {
+    let lib_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
+    let content = fs::read_to_string(&lib_path).expect("failed to read src/lib.rs");
+    for forbidden in ["pub mod kernel", "pub mod langs", "pub mod plugins"] {
+        assert!(
+            !content.contains(forbidden),
+            "src/lib.rs must keep internal modules private (found {forbidden})"
+        );
+    }
 }
 
 #[test]
@@ -74,4 +113,24 @@ fn language_modules_stay_isolated() {
             path.display()
         );
     }
+}
+
+#[test]
+fn kernel_lexicon_and_engine_have_no_lang_hardcoding() {
+    let lex_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/kernel/lexicon.rs");
+    let lex = fs::read_to_string(&lex_path).expect("failed to read src/kernel/lexicon.rs");
+    for forbidden in ["EnglishLexicon", "contains_any_english"] {
+        assert!(
+            !lex.contains(forbidden),
+            "src/kernel/lexicon.rs must not contain {forbidden}"
+        );
+    }
+
+    let engine_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/kernel/session/engine.rs");
+    let engine =
+        fs::read_to_string(&engine_path).expect("failed to read src/kernel/session/engine.rs");
+    assert!(
+        !engine.contains("lang == \"vi\""),
+        "src/kernel/session/engine.rs must not hardcode lang == \"vi\""
+    );
 }

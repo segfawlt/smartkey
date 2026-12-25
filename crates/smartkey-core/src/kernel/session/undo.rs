@@ -9,7 +9,6 @@ use super::context::{
 };
 use super::engine::SmartKeyEngine;
 use super::state_machine::SmartKeySession;
-use super::vi_telex;
 
 impl SmartKeySession {
     pub(super) fn commit_active_without_autocorrect(
@@ -674,23 +673,18 @@ impl SmartKeySession {
                         }
                     }
                     if self.lang.as_str() == "vi" && self.lotus_composing {
-                        let opts = engine.effective_lotus_options();
-                        if self.mobile_self_compose_vi {
-                            buf = vi_telex::backspace_telex_keys(
-                                &buf,
-                                opts,
-                                engine.active_vi_syllables(),
-                            );
+                                        if self.mobile_self_compose_vi {
+                            buf = engine.preedit_backspace_buf("vi", &buf);
                         } else {
                             let before_screen = engine
-                                .simulate_vi_lotus(&buf, opts)
+                                .simulate_preedit_for("vi", &buf)
                                 .preedit_before_break
                                 .chars()
                                 .count();
                             buf.pop();
                             while !buf.is_empty() {
                                 let after_screen = engine
-                                    .simulate_vi_lotus(&buf, opts)
+                                    .simulate_preedit_for("vi", &buf)
                                     .preedit_before_break
                                     .chars()
                                     .count();
@@ -917,7 +911,7 @@ impl SmartKeySession {
         cand_ascii: &str,
         composed_lower: &str,
     ) {
-        if vi_telex::is_impossible_standalone_vi_syllable(composed_lower) {
+        if engine.preedit_is_impossible_standalone("vi", composed_lower) {
             return;
         }
         let cand_lower = cand_ascii.to_lowercase();
@@ -933,13 +927,12 @@ impl SmartKeySession {
         orig_word: &str,
         new_buf: &str,
     ) {
-        if self.lang.as_str() != "vi" || !vi_telex::has_any_vietnamese_rune(orig_word) {
+        if self.lang.as_str() != "vi" || !engine.preedit_has_script_rune("vi", orig_word) {
             return;
         }
-        let opts = engine.effective_lotus_options();
-        let buf_sim = engine.simulate_vi_lotus(new_buf, opts);
+        let buf_sim = engine.simulate_preedit_for("vi", new_buf);
         let cand_ascii =
-            if !buf_sim.is_composed_vietnamese && buf_sim.preedit_before_break.is_ascii() {
+            if !buf_sim.is_composed && buf_sim.preedit_before_break.is_ascii() {
                 buf_sim.preedit_before_break.as_str()
             } else if !self.lotus_composing && new_buf.is_ascii() {
                 new_buf
@@ -949,7 +942,7 @@ impl SmartKeySession {
         if cand_ascii.len() < 2 {
             return;
         }
-        let re_sim = engine.simulate_vi_lotus(cand_ascii, opts);
+        let re_sim = engine.simulate_preedit_for("vi", cand_ascii);
         if eq_ignore_unicode_case(&re_sim.committed_at_break, orig_word) {
             let composed_lower = re_sim.committed_at_break.to_lowercase();
             Self::maybe_stage_vi_passthrough_candidate(engine, cand_ascii, &composed_lower);

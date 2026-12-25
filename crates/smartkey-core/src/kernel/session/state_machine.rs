@@ -23,11 +23,11 @@ pub struct SmartKeySession {
     pub(super) app: Option<String>,
     pub(super) mode: Mode,
     pub(super) prev_word: Option<String>,
-    pub(super) context_ring: ContextRingBuffer,
+    pub(crate) context_ring: ContextRingBuffer,
     pub(super) lang_momentum: VecDeque<f32>,
-    pub(super) at_sentence_start: bool,
-    pub(super) suppress_sentence_cap: bool,
-    pub(super) in_markdown_code: bool,
+    pub(crate) at_sentence_start: bool,
+    pub(crate) suppress_sentence_cap: bool,
+    pub(crate) in_markdown_code: bool,
     /// True when `fcitx5-lotus` is actively composing (false when Lotus is in `Off`/`Default` mode
     /// and forwarding raw ASCII keys without committing runes).
     pub(super) lotus_composing: bool,
@@ -48,7 +48,7 @@ pub struct SmartKeySession {
     /// `SmartKeySession` instead of delegating composition to an external IME like `fcitx5-lotus`.
     pub(super) mobile_self_compose_vi: bool,
     /// Timestamp of the immediately preceding single space commit for double-space period detection.
-    pub(super) last_space_ms: Option<u64>,
+    pub(crate) last_space_ms: Option<u64>,
 }
 
 impl Clone for SmartKeySession {
@@ -147,7 +147,7 @@ impl SmartKeySession {
         match &self.mode {
             Mode::Composing { buf, .. } => Some(if self_vi {
                 engine
-                    .simulate_vi_lotus(buf, engine.effective_lotus_options())
+                    .simulate_preedit_for("vi", buf)
                     .preedit_before_break
             } else {
                 buf.clone()
@@ -160,7 +160,7 @@ impl SmartKeySession {
             } => {
                 let mut out = if self_vi {
                     engine
-                        .simulate_vi_lotus(word, engine.effective_lotus_options())
+                        .simulate_preedit_for("vi", word)
                         .committed_at_break
                 } else {
                     word.clone()
@@ -179,7 +179,7 @@ impl SmartKeySession {
         match &self.mode {
             Mode::Composing { buf, .. } => Some(if self_vi {
                 engine
-                    .simulate_vi_lotus(buf, engine.effective_lotus_options())
+                    .simulate_preedit_for("vi", buf)
                     .committed_at_break
             } else {
                 buf.clone()
@@ -192,7 +192,7 @@ impl SmartKeySession {
             } => {
                 let mut out = if self_vi {
                     engine
-                        .simulate_vi_lotus(word, engine.effective_lotus_options())
+                        .simulate_preedit_for("vi", word)
                         .committed_at_break
                 } else {
                     word.clone()
@@ -487,7 +487,7 @@ impl SmartKeySession {
                         .unwrap_or("");
                     if self.lang.as_str() == "vi" && self.lotus_composing {
                         let preedit = engine
-                            .simulate_vi_lotus(buf, engine.effective_lotus_options())
+                            .simulate_preedit_for("vi", buf)
                             .preedit_before_break;
                         !tail_token_matches(tail_token, buf)
                             && !tail_token_matches(tail_token, &preedit)
@@ -508,7 +508,7 @@ impl SmartKeySession {
                     && *lotus_composing
                 {
                     engine
-                        .simulate_vi_lotus(word, engine.effective_lotus_options())
+                        .simulate_preedit_for("vi", word)
                         .committed_at_break
                 } else {
                     word.clone()
@@ -1074,8 +1074,8 @@ impl SmartKeySession {
         }
         let lower = core.to_lowercase();
         let is_vi = is_composed_vi
-            || engine.is_vi_dict_word(&lower)
-            || engine.is_vi_slang_word(&lower)
+            || engine.is_preedit_dict_word("vi", &lower)
+            || engine.is_preedit_slang_word("vi", &lower)
             || engine.store.is_lang_only_personal_word("vi", &lower);
         let dialect = engine.store.scorer_config().dialect;
         let is_en = lower.is_ascii()
@@ -1156,6 +1156,7 @@ impl SmartKeySession {
         key: KeyInput,
         now_ms: u64,
     ) -> SessionOutput {
+        engine.default_eval_lang = self.lang.clone();
         if !engine.store.compiled().enabled || self.profile == AppProfile::Bypass {
             self.reset_state_only();
             return SessionOutput::passthrough();

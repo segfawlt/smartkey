@@ -60,12 +60,10 @@ impl SessionOutput {
 
 #[derive(Debug, Clone)]
 pub(super) struct ContiguousPrevWord {
-    #[cfg(feature = "lang-latin")]
     pub(super) raw_typed: String,
     pub(super) on_screen: String,
     pub(super) prev_before: Option<String>,
     pub(super) space_count: usize,
-    #[cfg(feature = "lang-latin")]
     pub(super) at_sentence_start: bool,
 }
 

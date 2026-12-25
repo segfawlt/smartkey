@@ -458,3 +458,81 @@ fn rf2b_unified_slot_zero_isolation_and_lang_scoping() {
         "slot 0 pair block must not leak into session 42"
     );
 }
+
+#[cfg(all(unix, feature = "threaded-flush"))]
+#[test]
+fn deferred_apply_learn_ops_and_untouched_unknown_do_not_block_on_flock() {
+    use smartkey_core::learner::{record_untouched_unknown, LearnEvent, LearnOp};
+    use smartkey_core::store::UndoResolution;
+    use smartkey_core::types::LangId;
+    use std::fs::OpenOptions;
+    use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
+
+    let dir = temp_dir("deferred_learn_ops_lockfree");
+    let rules_path = dir.join("rules.toml");
+    let state_path = dir.join("learner_state.json");
+    let lock_path = dir.join(".smartkey.lock");
+
+    let mut store = RuleStore::load_or_init(rules_path, state_path.clone(), Preset::Balanced)
+        .expect("load store");
+    store.set_flush_policy(FlushPolicy::Deferred);
+
+    let locked_ready = Arc::new(Barrier::new(2));
+    let locked_ready_t = Arc::clone(&locked_ready);
+    let lp = lock_path.clone();
+    let holder = thread::spawn(move || {
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lp)
+            .unwrap();
+        file.lock().unwrap();
+        locked_ready_t.wait();
+        thread::sleep(Duration::from_millis(300));
+    });
+
+    locked_ready.wait();
+    let t0 = Instant::now();
+    store.apply_learn_ops(
+        0,
+        "en",
+        None,
+        vec![
+            LearnOp::LogBackspaceUndo {
+                typed: "teh".to_string(),
+                rejected: "the".to_string(),
+                resolution: UndoResolution::Triggered,
+            },
+            LearnOp::ResolvePendingUndoLog {
+                typed: "teh".to_string(),
+                rejected: "the".to_string(),
+                resolution: UndoResolution::KeptVerbatim,
+            },
+            LearnOp::RecordPairCooldown {
+                lang: "en".to_string(),
+                typed: "teh".to_string(),
+                rejected: "the".to_string(),
+            },
+        ],
+        1_000,
+    );
+    let ev = record_untouched_unknown(&mut store, None, &LangId::en(), "zqxjv");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "Deferred apply_learn_ops / 1x record_untouched_unknown blocked for {elapsed:?}"
+    );
+    assert!(matches!(ev, LearnEvent::StagedUntouchedUnknown { count: 1, .. }));
+
+    holder.join().unwrap();
+    store.flush_now().unwrap();
+
+    let saved = fs::read_to_string(&state_path).unwrap();
+    assert!(saved.contains("en:zqxjv"), "expected en:zqxjv in {saved}");
+    assert!(saved.contains("teh->the"), "expected teh->the in {saved}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

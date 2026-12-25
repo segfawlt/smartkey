@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use fst::{IntoStreamer, Map, MapBuilder, Streamer};
 use levenshtein_automata::{Distance, LevenshteinAutomatonBuilder, DFA, SINK_STATE};
@@ -8,38 +8,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::keyboard::ascii_letter_mask;
 use crate::types::Dialect;
-
-#[cfg(feature = "bundled-en")]
-pub(crate) fn bundled_en_lexicon() -> Option<&'static PackLexicon> {
-    static BUNDLED_LEX: OnceLock<Option<PackLexicon>> = OnceLock::new();
-    BUNDLED_LEX
-        .get_or_init(|| PackLexicon::from_bundled().ok())
-        .as_ref()
-}
-
-#[cfg(not(feature = "bundled-en"))]
-pub(crate) fn bundled_en_lexicon() -> Option<&'static PackLexicon> {
-    None
-}
-
-#[cfg(feature = "bundled-vi")]
-pub(crate) fn bundled_vi_lexicon() -> Option<&'static PackLexicon> {
-    static BUNDLED_VI_LEX: OnceLock<Option<PackLexicon>> = OnceLock::new();
-    BUNDLED_VI_LEX
-        .get_or_init(|| PackLexicon::from_bundled_vi().ok())
-        .as_ref()
-}
-
-#[cfg(not(feature = "bundled-vi"))]
-pub(crate) fn bundled_vi_lexicon() -> Option<&'static PackLexicon> {
-    None
-}
-
-/// Looks up a curated unambiguous English shorthand auto-expansion (`pls -> please`, `rn -> right now`)
-/// from the bundled v3 English pack's `SHORTHAND` section.
-pub fn lookup_english_shorthand(lower_word: &str) -> Option<&'static str> {
-    bundled_en_lexicon()?.lookup_shorthand(lower_word)
-}
 
 pub const MAGIC_V1: &[u8; 8] = b"SKDICT01";
 pub const MAGIC_V2: &[u8; 8] = b"SKDICT02";
@@ -700,13 +668,6 @@ impl std::ops::Deref for LexiconBytes {
     }
 }
 
-impl LexiconBytes {
-    #[inline]
-    #[cfg(test)]
-    fn is_borrowed(&self) -> bool {
-        matches!(self, Self::Borrowed(_))
-    }
-}
 
 pub struct PackLexicon {
     header: PackHeader,
@@ -727,14 +688,12 @@ pub struct PackLexicon {
     syllable_bigram_keys: Vec<u32>,
     syllable_bigram_scores: Vec<u8>,
     gbdt_model: Vec<u8>,
-    neural_model: Option<crate::neural_ctx::NeuralContextModel>,
+    parsed_gbdt_model: Option<Arc<crate::reranker::MonotonicGbdt>>,
+    neural_model: Option<Arc<crate::neural_ctx::NeuralContextModel>>,
     source_manifest: Vec<SourceManifestEntry>,
     lev1: LevenshteinAutomatonBuilder,
     lev2: LevenshteinAutomatonBuilder,
 }
-
-/// Backwards-compatible alias for [`PackLexicon`].
-pub type EnglishLexicon = PackLexicon;
 
 struct ParsedSections {
     header: PackHeader,
@@ -755,24 +714,12 @@ struct ParsedSections {
     syllable_bigram_keys: Vec<u32>,
     syllable_bigram_scores: Vec<u8>,
     gbdt_model: Vec<u8>,
-    neural_model: Option<crate::neural_ctx::NeuralContextModel>,
+    parsed_gbdt_model: Option<Arc<crate::reranker::MonotonicGbdt>>,
+    neural_model: Option<Arc<crate::neural_ctx::NeuralContextModel>>,
     source_manifest: Vec<SourceManifestEntry>,
 }
 
 impl PackLexicon {
-    /// Loads the bundled English `.skdict` dictionary when compiled with `feature = "bundled-en"`.
-    #[cfg(feature = "bundled-en")]
-    pub fn from_bundled() -> Result<Self, LexiconError> {
-        static BUNDLED: &[u8] = include_bytes!("../../assets/en_lexicon.skdict");
-        Self::from_static_bytes(BUNDLED)
-    }
-
-    /// Loads the bundled Vietnamese `.skdict` pack when compiled with `feature = "bundled-vi"`.
-    #[cfg(feature = "bundled-vi")]
-    pub fn from_bundled_vi() -> Result<Self, LexiconError> {
-        static BUNDLED_VI: &[u8] = include_bytes!("../../assets/vi_lexicon.skdict");
-        Self::from_static_bytes(BUNDLED_VI)
-    }
 
     /// Zero-copy load over a `'static` byte slice (`include_bytes!` or `mmap`).
     pub fn from_static_bytes(bytes: &'static [u8]) -> Result<Self, LexiconError> {
@@ -845,6 +792,7 @@ impl PackLexicon {
         let mut syllable_bigram_keys = Vec::new();
         let mut syllable_bigram_scores = Vec::new();
         let mut gbdt_model = Vec::new();
+        let mut parsed_gbdt_model = None;
         let mut neural_model = None;
         let mut source_manifest = Vec::new();
 
@@ -1049,18 +997,20 @@ impl PackLexicon {
                     r.finish()?;
                 }
                 TAG_GBDT_MODEL if !payload.is_empty() => {
-                    crate::reranker::MonotonicGbdt::from_bytes(payload)
+                    let model = crate::reranker::MonotonicGbdt::from_bytes(payload)
                         .map_err(|_| LexiconError::CorruptSection("GBDT_MODEL"))?;
+                    parsed_gbdt_model = Some(Arc::new(model));
                     gbdt_model = payload.to_vec();
                 }
                 TAG_GBDT_MODEL => {
                     gbdt_model.clear();
+                    parsed_gbdt_model = None;
                 }
                 TAG_NEURAL_MODEL if !payload.is_empty() => {
-                    neural_model = Some(
+                    neural_model = Some(Arc::new(
                         crate::neural_ctx::NeuralContextModel::from_bytes(payload)
                             .map_err(|_| LexiconError::CorruptSection("NEURAL_MODEL"))?,
-                    );
+                    ));
                 }
                 TAG_NEURAL_MODEL => {
                     neural_model = None;
@@ -1090,6 +1040,7 @@ impl PackLexicon {
             syllable_bigram_keys,
             syllable_bigram_scores,
             gbdt_model,
+            parsed_gbdt_model,
             neural_model,
             source_manifest,
         })
@@ -1174,6 +1125,7 @@ impl PackLexicon {
             syllable_bigram_keys: parsed.syllable_bigram_keys,
             syllable_bigram_scores: parsed.syllable_bigram_scores,
             gbdt_model: parsed.gbdt_model,
+            parsed_gbdt_model: parsed.parsed_gbdt_model,
             neural_model: parsed.neural_model,
             source_manifest: parsed.source_manifest,
             lev1: LevenshteinAutomatonBuilder::new(1, true),
@@ -1227,7 +1179,22 @@ impl PackLexicon {
     }
 
     #[inline]
+    pub fn parsed_gbdt_model(&self) -> Option<&Arc<crate::reranker::MonotonicGbdt>> {
+        self.parsed_gbdt_model.as_ref()
+    }
+
+    pub fn with_parsed_gbdt_model(mut self, model: Arc<crate::reranker::MonotonicGbdt>) -> Self {
+        self.parsed_gbdt_model = Some(model);
+        self
+    }
+
+    #[inline]
     pub fn neural_model(&self) -> Option<&crate::neural_ctx::NeuralContextModel> {
+        self.neural_model.as_deref()
+    }
+
+    #[inline]
+    pub fn neural_model_arc(&self) -> Option<&Arc<crate::neural_ctx::NeuralContextModel>> {
         self.neural_model.as_ref()
     }
 
@@ -1358,11 +1325,6 @@ impl PackLexicon {
     #[inline]
     pub fn contains_any_variant_or_elided(&self, lower_word: &str) -> bool {
         self.contains_any_variant(lower_word) || self.is_valid_elided(lower_word, Dialect::Mixed)
-    }
-
-    #[inline]
-    pub fn contains_any_english(&self, lower_word: &str) -> bool {
-        self.contains_any_variant(lower_word)
     }
 
     /// Maps a word to the preferred variant if a variant rewrite counterpart exists.
@@ -1711,12 +1673,6 @@ impl crate::traits::VocabularyOracle for PackLexicon {
     }
 }
 
-/// True when `(typed_lower, expanded_lower)` is one of the curated unconditional contraction
-/// pairs in the bundled English pack (`dont -> don't`).
-pub fn is_unconditional_contraction_pair(typed_lower: &str, expanded_lower: &str) -> bool {
-    bundled_en_lexicon().is_some_and(|lex| lex.is_contraction_pair(typed_lower, expanded_lower))
-}
-
 /// True when `candidate_cased` is eligible to hold canonical uppercase in `personal_dict`.
 pub fn allows_personal_proper_case(
     lexicon: Option<&PackLexicon>,
@@ -1745,16 +1701,11 @@ pub fn allows_personal_proper_case(
 /// True when `(typed_lower, rejected_lower)` requires `2x` rejection evidence for the given pack.
 pub fn is_staged_rejection_pair_for(
     lexicon: Option<&PackLexicon>,
-    lang: &str,
+    _lang: &str,
     typed_lower: &str,
     rejected_lower: &str,
 ) -> bool {
-    let resolved_lex = match lexicon {
-        Some(lex) => Some(lex),
-        None if lang == "en" => bundled_en_lexicon(),
-        None => None,
-    };
-    let Some(lex) = resolved_lex else {
+    let Some(lex) = lexicon else {
         return false;
     };
     if typed_lower == rejected_lower {
@@ -2135,22 +2086,6 @@ pub fn serialize_skdict_v3(p: &SkdictV3Payload<'_>) -> Vec<u8> {
 #[cfg(test)]
 mod proper_noun_lint_tests {
     use super::*;
-
-    #[cfg(feature = "bundled-en")]
-    #[test]
-    fn from_static_bytes_borrows_fst_and_typo_pool_without_copy() {
-        static RAW: &[u8] = include_bytes!("../../assets/en_lexicon.skdict");
-        let lex = super::PackLexicon::from_static_bytes(RAW).expect("bundled lexicon loads");
-        let range = RAW.as_ptr_range();
-        assert!(lex.typo_pool.is_borrowed());
-        assert!(range.contains(&lex.typo_pool.as_ptr()));
-        assert!(!lex.words_fst.as_fst().as_bytes().is_empty());
-        assert!(range.contains(&lex.words_fst.as_fst().as_bytes().as_ptr()));
-        assert!(!lex.typos_fst.as_fst().as_bytes().is_empty());
-        assert!(range.contains(&lex.typos_fst.as_fst().as_bytes().as_ptr()));
-        assert!(lex.lookup_word("the").is_some());
-        assert!(lex.lookup_known_typos("teh").is_some());
-    }
 
     #[test]
     fn skdict_v3_rejects_legacy_magics_skips_unknown_tlv_and_checks_wordmeta_reserved_bits() {

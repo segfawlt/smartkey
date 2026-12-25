@@ -14,16 +14,10 @@ use crate::types::{AppProfile, LangId, LearningMode, SpaceHabitKind};
 fn is_lexicon_known_word(lex: &PackLexicon, lower: &str) -> bool {
     lex.contains_any_variant_or_elided(lower)
         || (!lex.syllable_dict().is_empty()
-            && {
-                #[cfg(feature = "lang-vi")]
-                {
-                    crate::vi_telex::is_dict_word_in(lex.syllable_dict(), lower)
-                }
-                #[cfg(not(feature = "lang-vi"))]
-                {
-                    lex.syllable_dict().binary_search_by(|s| s.as_ref().cmp(lower)).is_ok()
-                }
-            })
+            && lex
+                .syllable_dict()
+                .binary_search_by(|s| s.as_ref().cmp(lower))
+                .is_ok())
         || lex.is_slang_word(lower)
 }
 
@@ -499,8 +493,7 @@ pub fn record_undo_keep_verbatim_in_profile_for_session(
                 rejected: rejected_lower,
             };
         }
-        #[cfg(feature = "lang-vi")]
-        if crate::vi_telex::has_any_vietnamese_rune(&typed_lower) && rejected_lower.is_ascii() {
+        if !typed_lower.is_ascii() && rejected_lower.is_ascii() {
             store.remove_telex_passthrough_if_machine_learned(&rejected_lower);
         }
 
@@ -585,29 +578,14 @@ fn is_ambiguous_competitor(
             <= weighted_keyboard_cost(raw_lower, fin_lower) + 0.15
 }
 
+pub struct UnswitchedPreeditOovHook(pub fn(&RuleStore, &str) -> bool);
+
+pub struct InflectionPairHook(pub fn(&str, &str) -> bool);
+
 fn is_unswitched_vi_telex_oov(store: &RuleStore, lower: &str) -> bool {
-    #[cfg(feature = "lang-vi")]
-    {
-        let undo_prefix = format!("en:{lower}->");
-        let has_prior_undo = store
-            .state()
-            .staged_undo_keep
-            .iter()
-            .any(|(k, &v)| v >= 1 && k.starts_with(&undo_prefix));
-        if has_prior_undo {
-            return false;
-        }
-        let opts = store.lotus_options();
-        let sim = crate::vi_telex::simulate_lotus_word_with_options(lower, opts);
-        sim.is_composed_vietnamese
-            || sim.needs_uinput_restore_on_break
-            || crate::vi_telex::rescue_telex_typo_with_options(lower, opts).is_some()
-    }
-    #[cfg(not(feature = "lang-vi"))]
-    {
-        let _ = (store, lower);
-        false
-    }
+    store
+        .plugin_config::<UnswitchedPreeditOovHook>("unswitched_preedit_oov")
+        .is_some_and(|hook| (hook.0)(store, lower))
 }
 
 /// Tokens involved in resolving a restored edit after an undo backspace.
@@ -1402,17 +1380,9 @@ fn record_manual_edit_inner(
             .entry(fixed_lower.clone())
             .or_insert(0) += 1;
 
-        let is_inflection = {
-            #[cfg(feature = "lang-latin")]
-            {
-                crate::scorer::is_english_inflection_of(&orig_lower, &fixed_lower)
-                    || crate::scorer::is_english_inflection_of(&fixed_lower, &orig_lower)
-            }
-            #[cfg(not(feature = "lang-latin"))]
-            {
-                false
-            }
-        };
+        let is_inflection = store
+            .plugin_config::<InflectionPairHook>("inflection_pair")
+            .is_some_and(|hook| (hook.0)(&orig_lower, &fixed_lower) || (hook.0)(&fixed_lower, &orig_lower));
         if learn_cfg.allows_fix_learning()
             && !is_inflection
             && !is_grammar_suffix_edit(&orig_lower, &fixed_lower)
@@ -1617,6 +1587,244 @@ fn record_manual_edit_inner(
     }
 }
 
+fn preview_bump_with_ttl(
+    map: &std::collections::BTreeMap<String, u32>,
+    timestamps: &std::collections::BTreeMap<String, u64>,
+    key: &str,
+    ns_prefix: &str,
+    delta: u32,
+    now_ms: u64,
+    ttl_days: u32,
+) -> (u32, bool) {
+    let ns_key = format!("{ns_prefix}:{key}");
+    let expired = ttl_days > 0
+        && timestamps.get(&ns_key).is_some_and(|&ts| {
+            now_ms > ts && (now_ms - ts) > u64::from(ttl_days).saturating_mul(86_400_000)
+        });
+    let base = if expired {
+        0
+    } else {
+        map.get(key).copied().unwrap_or(0)
+    };
+    (base.saturating_add(delta), expired)
+}
+
+pub fn plan_untouched_unknown(
+    store: &RuleStore,
+    lexicon: Option<&PackLexicon>,
+    lang: &LangId,
+    word_raw: &str,
+    now_ms: u64,
+) -> LearnerPlan {
+    let word_trimmed = word_raw.trim();
+    let lower = word_trimmed.to_lowercase();
+    let char_count = lower.chars().count();
+    if char_count < 2 || !is_prose_word_token(&lower) {
+        return LearnerPlan::default();
+    }
+
+    let learn_cfg = store.learning_config();
+    if learn_cfg.mode != LearningMode::Full || learn_cfg.unknown_threshold == 0 {
+        return LearnerPlan::default();
+    }
+    if is_lexicon_offensive_word(lexicon, &lower) {
+        return LearnerPlan::default();
+    }
+
+    // Never pollute `personal_dict` with expressive stretches (`soooo`, `trờiiii`)
+    if is_expressive_stretch(&lower, |w| {
+        store.is_personal_word(w) || lexicon.is_some_and(|l| is_lexicon_known_word(l, w))
+    }) {
+        return LearnerPlan::default();
+    }
+
+    let has_upper = word_trimmed.chars().any(char::is_uppercase);
+    let has_internal_upper = word_trimmed.chars().skip(1).any(char::is_uppercase);
+    let is_cased_tech_word = has_upper
+        && lexicon.is_some_and(|l| {
+            l.lookup_proper_noun(&lower).is_none()
+                && l.lookup_word(&lower).is_some_and(|m| m.is_tech())
+        });
+
+    if store.is_personal_word(&lower) {
+        let canon = if lang.as_str() != "en" {
+            store
+                .compiled()
+                .lang_personal_dict_canonical
+                .get(lang.as_str())
+                .and_then(|m| m.get(&lower))
+                .or_else(|| store.compiled().personal_dict_canonical.get(&lower))
+        } else {
+            store.compiled().personal_dict_canonical.get(&lower)
+        };
+        if is_intentional_cased_token(word_trimmed)
+            && allows_personal_proper_case(lexicon, &lower, word_trimmed)
+            && canon.is_none_or(|c| !c.chars().any(char::is_uppercase))
+        {
+            let target_lang = if lang.as_str() != "en"
+                && !store.is_explicit_personal_word(lang, &lower)
+                && store.compiled().personal_dict.contains(&lower)
+            {
+                LangId::en()
+            } else {
+                lang.clone()
+            };
+            let up_key = format!("case_upgrade:{}:{}", target_lang.as_str(), lower);
+            let (cnt, _) = preview_bump_with_ttl(
+                &store.state().untouched_unknowns,
+                &store.state().staged_timestamps_ms,
+                &up_key,
+                "unk",
+                1,
+                now_ms,
+                learn_cfg.staged_ttl_days,
+            );
+            if cnt >= learn_cfg.fix_threshold.max(1) {
+                return LearnerPlan {
+                    events: vec![LearnEvent::GraduatedPersonalWord {
+                        lang: target_lang.0.clone(),
+                        word: word_trimmed.to_string(),
+                    }],
+                    ops: vec![
+                        LearnOp::ClearUntouchedUnknownKey { key: up_key },
+                        LearnOp::AddPersonalWordWithStage {
+                            lang: target_lang.0,
+                            word: word_trimmed.to_string(),
+                            stage: "case_upgrade_2x".to_string(),
+                        },
+                    ],
+                };
+            }
+            return LearnerPlan {
+                events: vec![LearnEvent::StagedUntouchedUnknown {
+                    lang: target_lang.0,
+                    word: word_trimmed.to_string(),
+                    count: cnt,
+                }],
+                ops: vec![LearnOp::BumpUntouchedUnknown {
+                    key: up_key,
+                    ttl_days: learn_cfg.staged_ttl_days,
+                    set_canonical: None,
+                    clear_canonical: false,
+                }],
+            };
+        }
+        return LearnerPlan::default();
+    }
+    if !has_internal_upper
+        && !is_cased_tech_word
+        && lexicon.is_some_and(|l| is_lexicon_known_word(l, &lower))
+    {
+        return LearnerPlan::default();
+    }
+
+    let undo_prefix = format!("{}:{}->", lang.as_str(), lower);
+    let has_prior_undo = store
+        .state()
+        .staged_undo_keep
+        .iter()
+        .any(|(k, &v)| v >= 1 && k.starts_with(&undo_prefix));
+    if char_count < 3 && !has_prior_undo {
+        return LearnerPlan::default();
+    }
+    if !has_prior_undo
+        && lexicon.is_some_and(|l| {
+            l.lookup_known_typos(&lower).is_some()
+                || l.rules().replacements.iter().any(|r| r.typed == lower)
+                || l.lookup_shorthand(&lower).is_some()
+        })
+    {
+        return LearnerPlan::default();
+    }
+
+    let key = format!("{}:{}", lang.as_str(), lower);
+    let (count, was_expired) = preview_bump_with_ttl(
+        &store.state().untouched_unknowns,
+        &store.state().staged_timestamps_ms,
+        &key,
+        "unk",
+        1,
+        now_ms,
+        learn_cfg.staged_ttl_days,
+    );
+    let intentional_cased = has_upper
+        && is_intentional_cased_token(word_trimmed)
+        && allows_personal_proper_case(lexicon, &lower, word_trimmed);
+    let mut clear_canonical = was_expired;
+    let mut set_canonical = None;
+    if intentional_cased {
+        set_canonical = Some(word_trimmed.to_string());
+    } else if !has_upper {
+        let lang_prefix = format!("{}:", lang.as_str());
+        let target_suffix = format!("->{lower}");
+        let case_key = format!("case:{}:{lower}", lang.as_str());
+        let has_active_manual_fix = store.state().staged_corrections.iter().any(|(k, &v)| {
+            v >= 1
+                && (k == &case_key || (k.starts_with(&lang_prefix) && k.ends_with(&target_suffix)))
+        });
+        if !has_active_manual_fix {
+            clear_canonical = true;
+        }
+    }
+
+    let required_count = if has_prior_undo {
+        1
+    } else {
+        learn_cfg.unknown_threshold
+    };
+    let word_to_save = if intentional_cased {
+        word_trimmed.to_string()
+    } else if !clear_canonical {
+        store
+            .state()
+            .staged_personal_canonical
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| lower.clone())
+    } else {
+        lower.clone()
+    };
+
+    if count >= required_count {
+        let stage = if has_prior_undo {
+            "undo_keep_2x"
+        } else {
+            "untouched_3x"
+        };
+        LearnerPlan {
+            events: vec![LearnEvent::GraduatedPersonalWord {
+                lang: lang.0.clone(),
+                word: word_to_save.clone(),
+            }],
+            ops: vec![
+                LearnOp::AddPersonalWordWithStage {
+                    lang: lang.0.clone(),
+                    word: word_to_save,
+                    stage: stage.to_string(),
+                },
+                LearnOp::ClearUntouchedUnknown {
+                    lang: lang.0.clone(),
+                    lower,
+                },
+            ],
+        }
+    } else {
+        LearnerPlan {
+            events: vec![LearnEvent::StagedUntouchedUnknown {
+                lang: lang.0.clone(),
+                word: word_to_save,
+                count,
+            }],
+            ops: vec![LearnOp::BumpUntouchedUnknown {
+                key,
+                ttl_days: learn_cfg.staged_ttl_days,
+                set_canonical,
+                clear_canonical,
+            }],
+        }
+    }
+}
+
 /// Row 5: Records an unknown word that the user typed and left untouched (`3x -> personal_dict`).
 pub fn record_untouched_unknown(
     store: &mut RuleStore,
@@ -1624,205 +1832,14 @@ pub fn record_untouched_unknown(
     lang: &LangId,
     word_raw: &str,
 ) -> LearnEvent {
-    let session_id = 0u64;
-    let word_trimmed = word_raw.trim();
-    let lower = word_trimmed.to_lowercase();
-    let char_count = lower.chars().count();
-    if char_count < 2 || !is_prose_word_token(&lower) {
-        return LearnEvent::None;
-    }
-
-    store.with_file_lock(|store| {
-        store.reload_if_modified();
-        let learn_cfg = store.learning_config().clone();
-        if learn_cfg.mode != LearningMode::Full || learn_cfg.unknown_threshold == 0 {
-            return LearnEvent::None;
-        }
-        if is_lexicon_offensive_word(lexicon, &lower) {
-            return LearnEvent::None;
-        }
-
-        // Never pollute `personal_dict` with expressive stretches (`soooo`, `trờiiii`)
-        if is_expressive_stretch(&lower, |w| {
-            store.is_personal_word(w)
-                || lexicon.is_some_and(|l| is_lexicon_known_word(l, w))
-        }) {
-            return LearnEvent::None;
-        }
-
-        let now_ms = current_epoch_ms();
-        let has_upper = word_trimmed.chars().any(char::is_uppercase);
-        let has_internal_upper = word_trimmed.chars().skip(1).any(char::is_uppercase);
-        let is_cased_tech_word = has_upper
-            && lexicon.is_some_and(|l| {
-                l.lookup_proper_noun(&lower).is_none()
-                    && l.lookup_word(&lower).is_some_and(|m| m.is_tech())
-            });
-
-        if store.is_personal_word(&lower) {
-            let canon = if lang.as_str() != "en" {
-                store
-                    .compiled()
-                    .lang_personal_dict_canonical
-                    .get(lang.as_str())
-                    .and_then(|m| m.get(&lower))
-                    .or_else(|| store.compiled().personal_dict_canonical.get(&lower))
-            } else {
-                store.compiled().personal_dict_canonical.get(&lower)
-            };
-            if is_intentional_cased_token(word_trimmed)
-                && allows_personal_proper_case(lexicon, &lower, word_trimmed)
-                && canon.is_none_or(|c| !c.chars().any(char::is_uppercase))
-            {
-                let target_lang = if lang.as_str() != "en"
-                    && !store.is_explicit_personal_word(lang, &lower)
-                    && store.compiled().personal_dict.contains(&lower)
-                {
-                    LangId::en()
-                } else {
-                    lang.clone()
-                };
-                let up_key = format!("case_upgrade:{}:{}", target_lang.as_str(), lower);
-                let (cnt, _) = {
-                    let st = store.state_mut();
-                    LearnerState::bump_staged_with_ttl(
-                        &mut st.untouched_unknowns,
-                        &mut st.staged_timestamps_ms,
-                        &up_key,
-                        "unk",
-                        1,
-                        now_ms,
-                        learn_cfg.staged_ttl_days,
-                    )
-                };
-                if cnt >= learn_cfg.fix_threshold.max(1) {
-                    store.state_mut().untouched_unknowns.remove(&up_key);
-                    store
-                        .state_mut()
-                        .staged_timestamps_ms
-                        .remove(&format!("unk:{up_key}"));
-                    store.add_personal_word_with_stage_for_session(session_id, 
-                        &target_lang,
-                        word_trimmed,
-                        "case_upgrade_2x",
-                    );
-                    let _ = store.flush_state();
-                    return LearnEvent::GraduatedPersonalWord {
-                        lang: target_lang.0,
-                        word: word_trimmed.to_string(),
-                    };
-                }
-                let _ = store.flush_state();
-                return LearnEvent::StagedUntouchedUnknown {
-                    lang: target_lang.0,
-                    word: word_trimmed.to_string(),
-                    count: cnt,
-                };
-            }
-            return LearnEvent::None;
-        }
-        if !has_internal_upper
-            && !is_cased_tech_word
-            && lexicon.is_some_and(|l| is_lexicon_known_word(l, &lower))
-        {
-            return LearnEvent::None;
-        }
-
-        let undo_prefix = format!("{}:{}->", lang.as_str(), lower);
-        let has_prior_undo = store
-            .state()
-            .staged_undo_keep
-            .iter()
-            .any(|(k, &v)| v >= 1 && k.starts_with(&undo_prefix));
-        if char_count < 3 && !has_prior_undo {
-            return LearnEvent::None;
-        }
-        if !has_prior_undo
-            && lexicon.is_some_and(|l| {
-                l.lookup_known_typos(&lower).is_some()
-                    || l.rules().replacements.iter().any(|r| r.typed == lower)
-                    || l.lookup_shorthand(&lower).is_some()
-            })
-        {
-            return LearnEvent::None;
-        }
-
-        let key = format!("{}:{}", lang.as_str(), lower);
-        let (count, was_expired) = {
-            let st = store.state_mut();
-            LearnerState::bump_staged_with_ttl(
-                &mut st.untouched_unknowns,
-                &mut st.staged_timestamps_ms,
-                &key,
-                "unk",
-                1,
-                now_ms,
-                learn_cfg.staged_ttl_days,
-            )
-        };
-        if was_expired {
-            store.state_mut().staged_personal_canonical.remove(&key);
-        }
-        if has_upper
-            && is_intentional_cased_token(word_trimmed)
-            && allows_personal_proper_case(lexicon, &lower, word_trimmed)
-        {
-            store
-                .state_mut()
-                .staged_personal_canonical
-                .insert(key.clone(), word_trimmed.to_string());
-        } else if !has_upper {
-            let lang_prefix = format!("{}:", lang.as_str());
-            let target_suffix = format!("->{lower}");
-            let case_key = format!("case:{}:{lower}", lang.as_str());
-            let has_active_manual_fix = store.state().staged_corrections.iter().any(|(k, &v)| {
-                v >= 1
-                    && (k == &case_key
-                        || (k.starts_with(&lang_prefix) && k.ends_with(&target_suffix)))
-            });
-            if !has_active_manual_fix {
-                store.state_mut().staged_personal_canonical.remove(&key);
-            }
-        }
-
-        let required_count = if has_prior_undo {
-            1
-        } else {
-            learn_cfg.unknown_threshold
-        };
-        let word_to_save = if has_upper
-            && is_intentional_cased_token(word_trimmed)
-            && allows_personal_proper_case(lexicon, &lower, word_trimmed)
-        {
-            word_trimmed.to_string()
-        } else if let Some(canon) = store.state().staged_personal_canonical.get(&key).cloned() {
-            canon
-        } else {
-            lower.clone()
-        };
-
-        if count >= required_count {
-            let stage = if has_prior_undo {
-                "undo_keep_2x"
-            } else {
-                "untouched_3x"
-            };
-            store.add_personal_word_with_stage_for_session(session_id, lang, &word_to_save, stage);
-            store.clear_untouched_unknown(lang, &lower);
-            let _ = store.flush_state();
-            LearnEvent::GraduatedPersonalWord {
-                lang: lang.0.clone(),
-                word: word_to_save,
-            }
-        } else {
-            let _ = store.flush_state();
-            LearnEvent::StagedUntouchedUnknown {
-                lang: lang.0.clone(),
-                word: word_to_save,
-                count,
-            }
-        }
-    })
+    let now_ms = current_epoch_ms();
+    store
+        .execute_learner_plan(0u64, lang.as_str(), None, now_ms, |s, ts| {
+            plan_untouched_unknown(s, lexicon, lang, word_raw, ts)
+        })
+        .into_iter()
+        .next()
+        .unwrap_or(LearnEvent::None)
 }
 
 /// Single atomic side effect produced by a pure learner planning step.
@@ -1836,12 +1853,30 @@ pub enum LearnOp {
         lower: String,
         ttl_days: u32,
     },
+    BumpUntouchedUnknown {
+        key: String,
+        ttl_days: u32,
+        set_canonical: Option<String>,
+        clear_canonical: bool,
+    },
+    ClearUntouchedUnknownKey {
+        key: String,
+    },
+    ClearUntouchedUnknown {
+        lang: String,
+        lower: String,
+    },
     AddTelexPassthrough {
         raw_ascii: String,
     },
     AddPersonalWord {
         lang: String,
         word: String,
+    },
+    AddPersonalWordWithStage {
+        lang: String,
+        word: String,
+        stage: String,
     },
     AddSessionWordShield {
         lang: String,
@@ -1862,6 +1897,14 @@ pub enum LearnOp {
         typed: String,
         rejected: String,
     },
+    RecordSpaceHabit {
+        habit: SpaceHabitKind,
+    },
+    LogManualBackspaceFix {
+        orig: String,
+        fixed: String,
+        outcome: String,
+    },
     LogBackspaceUndo {
         typed: String,
         rejected: String,
@@ -1880,6 +1923,7 @@ impl LearnOp {
             self,
             Self::AddTelexPassthrough { .. }
                 | Self::AddPersonalWord { .. }
+                | Self::AddPersonalWordWithStage { .. }
                 | Self::AddPermanentBlock { .. }
         )
     }
@@ -1927,6 +1971,40 @@ impl RuleStore {
                         ttl_days,
                     );
                 }
+                LearnOp::BumpUntouchedUnknown {
+                    key,
+                    ttl_days,
+                    set_canonical,
+                    clear_canonical,
+                } => {
+                    let st = self.state_mut();
+                    LearnerState::bump_staged_with_ttl(
+                        &mut st.untouched_unknowns,
+                        &mut st.staged_timestamps_ms,
+                        &key,
+                        "unk",
+                        1,
+                        now_ms,
+                        ttl_days,
+                    );
+                    if clear_canonical {
+                        st.staged_personal_canonical.remove(&key);
+                    }
+                    if let Some(canon) = set_canonical {
+                        st.staged_personal_canonical.insert(key, canon);
+                    }
+                }
+                LearnOp::ClearUntouchedUnknownKey { key } => {
+                    let st = self.state_mut();
+                    st.untouched_unknowns.remove(&key);
+                    st.staged_timestamps_ms.remove(&format!("unk:{key}"));
+                }
+                LearnOp::ClearUntouchedUnknown {
+                    lang: unk_lang,
+                    lower,
+                } => {
+                    self.clear_untouched_unknown(&LangId(unk_lang), &lower);
+                }
                 LearnOp::AddTelexPassthrough { raw_ascii } => {
                     self.add_telex_passthrough(&raw_ascii);
                 }
@@ -1940,6 +2018,16 @@ impl RuleStore {
                         &lang_id,
                         &word,
                         "learner",
+                    );
+                }
+                LearnOp::AddPersonalWordWithStage {
+                    lang: word_lang,
+                    word,
+                    stage,
+                } => {
+                    let lang_id = LangId(word_lang);
+                    self.add_personal_word_with_stage_for_session(
+                        session_id, &lang_id, &word, &stage,
                     );
                 }
                 LearnOp::AddSessionWordShield {
@@ -1974,19 +2062,39 @@ impl RuleStore {
                 } => {
                     self.record_pair_cooldown_for_session(session_id, &cd_lang, &typed, &rejected);
                 }
+                LearnOp::RecordSpaceHabit { habit } => {
+                    let _ = self.record_space_habit_unflushed(habit);
+                }
+                LearnOp::LogManualBackspaceFix {
+                    orig,
+                    fixed,
+                    outcome,
+                } => {
+                    self.log_manual_backspace_fix_in_unflushed(
+                        lang, app_id, &orig, &fixed, &outcome,
+                    );
+                }
                 LearnOp::LogBackspaceUndo {
                     typed,
                     rejected,
                     resolution,
                 } => {
-                    self.log_backspace_undo_in(lang, app_id, &typed, &rejected, resolution);
+                    self.log_backspace_undo_in_unflushed(
+                        lang, app_id, &typed, &rejected, resolution,
+                    );
                 }
                 LearnOp::ResolvePendingUndoLog {
                     typed,
                     rejected,
                     resolution,
                 } => {
-                    self.resolve_pending_undo_log(&typed, &rejected, resolution);
+                    self.resolve_pending_undo_log_in_unflushed(
+                        Some(lang),
+                        app_id,
+                        &typed,
+                        &rejected,
+                        resolution,
+                    );
                 }
             }
         }
@@ -2282,19 +2390,17 @@ pub fn record_manual_space_split(
     })
 }
 
-/// Records a manual cross-space shift or extra-space merge repair (`addi n -> add in`,
-/// `fo rme -> for me`, `th e -> the`) to reinforce the corresponding `SpaceHabitKind`.
-pub fn record_manual_space_shift(
-    store: &mut RuleStore,
+pub fn plan_manual_space_shift(
+    store: &RuleStore,
     lexicon: Option<&PackLexicon>,
     lang: &LangId,
     orig_w1: &str,
     orig_w2: &str,
     new_w1: &str,
     new_w2: Option<&str>,
-) -> LearnEvent {
+) -> LearnerPlan {
     if lang.as_str() == "vi" {
-        return LearnEvent::None;
+        return LearnerPlan::default();
     }
     let ow1 = orig_w1.trim().to_lowercase();
     let ow2 = orig_w2.trim().to_lowercase();
@@ -2309,52 +2415,86 @@ pub fn record_manual_space_shift(
         || !is_prose_word_token(&ow2)
         || !is_prose_word_token(&nw1)
     {
-        return LearnEvent::None;
+        return LearnerPlan::default();
+    }
+    if !store.learning_config().allows_fix_learning() {
+        return LearnerPlan::default();
     }
 
-    store.with_file_lock(|store| {
-        store.reload_if_modified();
-        if !store.learning_config().allows_fix_learning() {
-            return LearnEvent::None;
+    let orig_concat = format!("{ow1}{ow2}");
+    let (habit, fixed_display) = match new_w2 {
+        None => {
+            if nw1 != orig_concat || !is_valid_prose_word_for_space(store, lexicon, &nw1) {
+                return LearnerPlan::default();
+            }
+            (SpaceHabitKind::ExtraSpace, new_w1.trim().to_string())
         }
-        let orig_concat = format!("{ow1}{ow2}");
-        let (habit, fixed_display) = match new_w2 {
-            None => {
-                if nw1 != orig_concat || !is_valid_prose_word_for_space(store, lexicon, &nw1) {
-                    return LearnEvent::None;
-                }
-                (SpaceHabitKind::ExtraSpace, new_w1.trim().to_string())
+        Some(nw2_raw) => {
+            let nw2 = nw2_raw.trim().to_lowercase();
+            if nw2.is_empty() || !nw2.is_ascii() || !is_prose_word_token(&nw2) {
+                return LearnerPlan::default();
             }
-            Some(nw2_raw) => {
-                let nw2 = nw2_raw.trim().to_lowercase();
-                if nw2.is_empty() || !nw2.is_ascii() || !is_prose_word_token(&nw2) {
-                    return LearnEvent::None;
-                }
-                let new_concat = format!("{nw1}{nw2}");
-                if new_concat != orig_concat
-                    || ow1.len().abs_diff(nw1.len()) != 1
-                    || !is_valid_prose_word_for_space(store, lexicon, &nw1)
-                    || !is_valid_prose_word_for_space(store, lexicon, &nw2)
-                {
-                    return LearnEvent::None;
-                }
-                let habit = if ow1.len() > nw1.len() {
-                    SpaceHabitKind::LateSpace
-                } else {
-                    SpaceHabitKind::EarlySpace
-                };
-                (habit, format!("{} {}", new_w1.trim(), nw2_raw.trim()))
+            let new_concat = format!("{nw1}{nw2}");
+            if new_concat != orig_concat
+                || ow1.len().abs_diff(nw1.len()) != 1
+                || !is_valid_prose_word_for_space(store, lexicon, &nw1)
+                || !is_valid_prose_word_for_space(store, lexicon, &nw2)
+            {
+                return LearnerPlan::default();
             }
-        };
+            let habit = if ow1.len() > nw1.len() {
+                SpaceHabitKind::LateSpace
+            } else {
+                SpaceHabitKind::EarlySpace
+            };
+            (habit, format!("{} {}", new_w1.trim(), nw2_raw.trim()))
+        }
+    };
 
-        let count = store.record_space_habit(habit);
-        store.log_manual_backspace_fix(
-            &format!("{} {}", orig_w1.trim(), orig_w2.trim()),
-            &fixed_display,
-            &format!("space_habit:{habit:?}"),
-        );
-        LearnEvent::RecordedSpaceHabit { habit, count }
-    })
+    let current = match habit {
+        SpaceHabitKind::MissedSpace => store.state().space_habits.missed_space,
+        SpaceHabitKind::LateSpace => store.state().space_habits.late_space,
+        SpaceHabitKind::EarlySpace => store.state().space_habits.early_space,
+        SpaceHabitKind::ExtraSpace => store.state().space_habits.extra_space,
+    };
+    let count = if store.should_flush_passive_state() {
+        current.saturating_add(1)
+    } else {
+        current
+    };
+
+    LearnerPlan {
+        events: vec![LearnEvent::RecordedSpaceHabit { habit, count }],
+        ops: vec![
+            LearnOp::RecordSpaceHabit { habit },
+            LearnOp::LogManualBackspaceFix {
+                orig: format!("{} {}", orig_w1.trim(), orig_w2.trim()),
+                fixed: fixed_display,
+                outcome: format!("space_habit:{habit:?}"),
+            },
+        ],
+    }
+}
+
+/// Records a manual cross-space shift or extra-space merge repair (`addi n -> add in`,
+/// `fo rme -> for me`, `th e -> the`) to reinforce the corresponding `SpaceHabitKind`.
+pub fn record_manual_space_shift(
+    store: &mut RuleStore,
+    lexicon: Option<&PackLexicon>,
+    lang: &LangId,
+    orig_w1: &str,
+    orig_w2: &str,
+    new_w1: &str,
+    new_w2: Option<&str>,
+) -> LearnEvent {
+    let now_ms = current_epoch_ms();
+    store
+        .execute_learner_plan(0u64, lang.as_str(), None, now_ms, |s, _ts| {
+            plan_manual_space_shift(s, lexicon, lang, orig_w1, orig_w2, new_w1, new_w2)
+        })
+        .into_iter()
+        .next()
+        .unwrap_or(LearnEvent::None)
 }
 
 #[cfg(test)]

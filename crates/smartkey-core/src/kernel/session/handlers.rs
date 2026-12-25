@@ -1,9 +1,7 @@
 use crate::learner::{record_manual_edit_for_session, record_manual_space_shift, LearnEvent};
-#[cfg(feature = "lang-latin")]
 use crate::lexicon::PackTier;
 use crate::store::UndoResolution;
-#[cfg(feature = "lang-latin")]
-use crate::traits::LanguageScorer;
+use crate::traits::SpaceShiftQuery;
 use crate::traits::{EvalContext, UserRuleView};
 use crate::types::{AppProfile, EvalOutcome, InputOrigin, MatchKind};
 
@@ -139,7 +137,6 @@ impl SmartKeySession {
                             .store
                             .resolve_pending_undo_log(&raw_typed, &rejected, res);
                     }
-                    #[cfg(feature = "lang-latin")]
                     let prev_at_sentence_start =
                         self.at_sentence_start && !self.suppress_sentence_cap;
                     if !buf.is_empty() {
@@ -151,12 +148,10 @@ impl SmartKeySession {
                         && self.lang.as_str() != "vi"
                     {
                         self.last_contiguous = Some(ContiguousPrevWord {
-                            #[cfg(feature = "lang-latin")]
                             raw_typed: buf.clone(),
                             on_screen: buf.clone(),
                             prev_before: prev_word_before.clone(),
                             space_count: 1,
-                            #[cfg(feature = "lang-latin")]
                             at_sentence_start: prev_at_sentence_start,
                         });
                     } else {
@@ -279,7 +274,6 @@ impl SmartKeySession {
                             }
                         }
                     }
-                    #[cfg(feature = "lang-latin")]
                     let prev_at_sentence_start =
                         self.at_sentence_start && !self.suppress_sentence_cap;
                     if !buf.is_empty() {
@@ -291,12 +285,10 @@ impl SmartKeySession {
                         && self.lang.as_str() != "vi"
                     {
                         self.last_contiguous = Some(ContiguousPrevWord {
-                            #[cfg(feature = "lang-latin")]
                             raw_typed: buf.clone(),
                             on_screen: buf.clone(),
                             prev_before: prev_word_before.clone(),
                             space_count: 1,
-                            #[cfg(feature = "lang-latin")]
                             at_sentence_start: prev_at_sentence_start,
                         });
                     } else {
@@ -355,7 +347,6 @@ impl SmartKeySession {
                                 learn_events.push(ev);
                             }
                         }
-                        #[cfg(feature = "lang-latin")]
                         let prev_at_sentence_start =
                             self.at_sentence_start && !self.suppress_sentence_cap;
                         if !buf_w2.is_empty() {
@@ -366,12 +357,10 @@ impl SmartKeySession {
                         if ch == ' ' && !buf_w2.is_empty() {
                             let pair_prev = Some((new_w1.clone(), prev_word_before));
                             self.last_contiguous = Some(ContiguousPrevWord {
-                                #[cfg(feature = "lang-latin")]
                                 raw_typed: buf_w2.clone(),
                                 on_screen: buf_w2.clone(),
                                 prev_before: Some(new_w1.clone()),
                                 space_count: 1,
-                                #[cfg(feature = "lang-latin")]
                                 at_sentence_start: prev_at_sentence_start,
                             });
                             self.mode = Mode::AfterWord {
@@ -419,19 +408,16 @@ impl SmartKeySession {
                             if !matches!(ev, LearnEvent::None) {
                                 learn_events.push(ev);
                             }
-                            #[cfg(feature = "lang-latin")]
                             let prev_at_sentence_start =
                                 self.at_sentence_start && !self.suppress_sentence_cap;
                             self.stage_pending_recent_word(engine, &buf_w1);
                             engine.store.bump_committed_word_seq_for_session(self.session_id);
                             self.update_context_after_commit(engine, &buf_w1, None, true);
                             self.last_contiguous = Some(ContiguousPrevWord {
-                                #[cfg(feature = "lang-latin")]
                                 raw_typed: buf_w1.clone(),
                                 on_screen: buf_w1.clone(),
                                 prev_before: prev_word_before.clone(),
                                 space_count: 1,
-                                #[cfg(feature = "lang-latin")]
                                 at_sentence_start: prev_at_sentence_start,
                             });
                             self.mode = Mode::AfterWord {
@@ -497,7 +483,7 @@ impl SmartKeySession {
                 if ch == '.' || ch == ':' {
                     let on_screen_word_chars = self.is_self_composed_vi(engine).then(|| {
                         engine
-                            .simulate_vi_lotus(&buf, engine.effective_lotus_options())
+                            .simulate_preedit_for("vi", &buf)
                             .committed_at_break
                             .chars()
                             .count()
@@ -515,7 +501,7 @@ impl SmartKeySession {
                 if ch == ';' {
                     let on_screen_word_chars = self.is_self_composed_vi(engine).then(|| {
                         engine
-                            .simulate_vi_lotus(&buf, engine.effective_lotus_options())
+                            .simulate_preedit_for("vi", &buf)
                             .committed_at_break
                             .chars()
                             .count()
@@ -602,7 +588,6 @@ impl SmartKeySession {
                     let was_empty = trailing_boundaries.is_empty();
                     trailing_boundaries.push(ch);
                     if was_empty {
-                        #[cfg(feature = "lang-latin")]
                         let prev_at_sentence_start =
                             self.at_sentence_start && !self.suppress_sentence_cap;
                         // Under `UndoMode::Step`, 1st BackSpace popped `' '` without popping `applied`
@@ -620,12 +605,10 @@ impl SmartKeySession {
                             && !raw_typed.chars().any(char::is_whitespace)
                         {
                             self.last_contiguous = Some(ContiguousPrevWord {
-                                #[cfg(feature = "lang-latin")]
                                 raw_typed: raw_typed.clone(),
                                 on_screen: applied.clone(),
                                 prev_before: prev_word_before.clone(),
                                 space_count: 1,
-                                #[cfg(feature = "lang-latin")]
                                 at_sentence_start: prev_at_sentence_start,
                             });
                         }
@@ -792,6 +775,7 @@ impl SmartKeySession {
         committed_text: &str,
         now_ms: u64,
     ) -> SessionOutput {
+        engine.default_eval_lang = self.lang.clone();
         if !engine.store.compiled().enabled
             || self.profile == AppProfile::Bypass
             || !engine.store.compiled().vi_lotus_enabled
@@ -841,8 +825,7 @@ impl SmartKeySession {
             }
         };
 
-        let opts = engine.effective_lotus_options();
-        let sim = engine.simulate_vi_lotus(&word, opts);
+        let sim = engine.simulate_preedit_for("vi", &word);
         let mut expected_commit = String::with_capacity(sim.committed_at_break.len() + 4);
         expected_commit.push_str(&sim.committed_at_break);
         expected_commit.push(boundary_ch);
@@ -946,7 +929,7 @@ impl SmartKeySession {
         // do not overwrite their fresh manual edit with statistical guesses!
         if let Some(peak) = peak_before_bs {
             let self_vi_sim = self_vi
-                .then(|| engine.simulate_vi_lotus(&word, engine.effective_lotus_options()));
+                .then(|| engine.simulate_preedit_for("vi", &word));
             let final_word = self_vi_sim
                 .as_ref()
                 .map(|s| s.committed_at_break.clone())
@@ -1041,7 +1024,7 @@ impl SmartKeySession {
                 &final_word,
                 self_vi_sim
                     .as_ref()
-                    .is_some_and(|s| s.is_valid_vietnamese && s.is_composed_vietnamese),
+                    .is_some_and(|s| s.is_valid && s.is_composed),
             );
             self.update_context_after_commit(
                 engine,
@@ -1055,12 +1038,10 @@ impl SmartKeySession {
                 && self.lang.as_str() != "vi"
             {
                 self.last_contiguous = Some(ContiguousPrevWord {
-                    #[cfg(feature = "lang-latin")]
                     raw_typed: final_word.clone(),
                     on_screen: final_word.clone(),
                     prev_before: prev_before.clone(),
                     space_count: 1,
-                    #[cfg(feature = "lang-latin")]
                     at_sentence_start: prev_at_sentence_start,
                 });
             } else {
@@ -1111,16 +1092,15 @@ impl SmartKeySession {
         let eff_cfg = self.effective_scorer_config(engine.store.scorer_config()).into_owned();
 
         let is_vi_lotus = self.lang.as_str() == "vi" && engine.store.compiled().vi_lotus_enabled;
-        let lotus_opts = engine.effective_lotus_options();
         let vi_sim = if is_vi_lotus && lotus_active {
-            let sim = engine.simulate_vi_lotus(&word, lotus_opts);
+            let sim = engine.simulate_preedit_for("vi", &word);
             // If Lotus itself is performing a uinput fallback burst on an unfiltered test path,
             // step aside until `on_lotus_boundary_commit` delivers the completed commit.
-            if sim.needs_uinput_restore_on_break && !boundary_already_committed && !self_vi {
+            if sim.needs_restore_on_break && !boundary_already_committed && !self_vi {
                 self.record_vi_clause_momentum(
                     engine,
                     &sim.committed_at_break,
-                    sim.is_valid_vietnamese && sim.is_composed_vietnamese,
+                    sim.is_valid && sim.is_composed,
                 );
                 self.update_context_after_commit(
                     engine,
@@ -1139,8 +1119,8 @@ impl SmartKeySession {
                     .all(|c| c.is_alphabetic() && c.is_lowercase());
             // If Lotus already composed a valid Vietnamese word with Vietnamese runes (e.g. `"tiếng"`),
             // leave it untouched unless `telex_passthrough`, sentence auto-cap, or the Momentum Shield applies.
-            if sim.is_valid_vietnamese
-                && sim.is_composed_vietnamese
+            if sim.is_valid
+                && sim.is_composed
                 && !needs_sentence_cap
                 && !engine.should_passthrough_telex_with_momentum(
                     &word,
@@ -1216,10 +1196,9 @@ impl SmartKeySession {
             && !self.in_markdown_code
             && self.profile != AppProfile::Bypass
         {
-            #[cfg(feature = "lang-latin")]
-            if let (Some(last), Some(scorer)) = (
+            if let (Some(last), Some(plugin)) = (
                 self.last_contiguous.as_ref().filter(|lc| lc.space_count == 1),
-                engine.scorer_for(self.lang.as_str()),
+                engine.registry().plugin(self.lang.as_str()),
             ) {
                 let prev_raw_opt = if last.on_screen != last.raw_typed {
                     Some(last.raw_typed.as_str())
@@ -1227,12 +1206,15 @@ impl SmartKeySession {
                     None
                 };
                 let rule_view = engine.store.view_for_session(self.lang.as_str(), self.session_id);
-                if let Some(shift) = scorer.evaluate_space_shift(
-                    &last.on_screen,
-                    prev_raw_opt,
-                    &word,
-                    last.prev_before.as_deref(),
-                    last.at_sentence_start,
+                let query = SpaceShiftQuery {
+                    prev_on_screen: &last.on_screen,
+                    prev_raw: prev_raw_opt,
+                    word: &word,
+                    prev_before: last.prev_before.as_deref(),
+                    prev_at_sentence_start: last.at_sentence_start,
+                };
+                if let Some(shift) = plugin.evaluate_space_shift(
+                    &query,
                     &eff_cfg,
                     &rule_view,
                 ) {
@@ -1349,7 +1331,7 @@ impl SmartKeySession {
                             engine,
                             &replacement,
                             vi_sim.as_ref().is_some_and(|s| {
-                                s.is_composed_vietnamese && replacement == s.committed_at_break
+                                s.is_composed && replacement == s.committed_at_break
                             }),
                         );
                         self.update_context_after_commit(
@@ -1384,10 +1366,10 @@ impl SmartKeySession {
                 // `1x BackSpace` reverts to the lowercase/composed form.
                 let undo_raw_typed = match &vi_sim {
                     Some(s)
-                        if s.is_composed_vietnamese
+                        if s.is_composed
                             && (replacement == word
                                 || (kind == MatchKind::ShiftSlip
-                                    && s.is_valid_vietnamese
+                                    && s.is_valid
                                     && replacement.to_lowercase()
                                         == s.committed_at_break.to_lowercase())) =>
                     {
@@ -1403,7 +1385,7 @@ impl SmartKeySession {
                     &replacement,
                     vi_sim
                         .as_ref()
-                        .is_some_and(|s| s.is_composed_vietnamese && replacement == s.committed_at_break),
+                        .is_some_and(|s| s.is_composed && replacement == s.committed_at_break),
                 );
                 self.update_context_after_commit(
                     engine,
@@ -1417,12 +1399,10 @@ impl SmartKeySession {
                     && !replacement.chars().any(char::is_whitespace)
                 {
                     self.last_contiguous = Some(ContiguousPrevWord {
-                        #[cfg(feature = "lang-latin")]
                         raw_typed: undo_raw_typed.clone(),
                         on_screen: replacement.clone(),
                         prev_before: prev_before.clone(),
                         space_count: 1,
-                        #[cfg(feature = "lang-latin")]
                         at_sentence_start: prev_at_sentence_start,
                     });
                 } else {
@@ -1576,13 +1556,13 @@ impl SmartKeySession {
                 if let Some(sim) = &vi_sim {
                     if word.len() >= 3
                         && word.is_ascii()
-                        && !sim.is_composed_vietnamese
+                        && !sim.is_composed
                         && sim.preedit_before_break.is_ascii()
                         && sim.preedit_before_break.len() + 1 == word.len()
                     {
                         let base = sim.preedit_before_break.clone();
-                        let base_sim = engine.simulate_vi_lotus(&base, lotus_opts);
-                        if base_sim.is_valid_vietnamese && base_sim.is_composed_vietnamese {
+                        let base_sim = engine.simulate_preedit_for("vi", &base);
+                        if base_sim.is_valid && base_sim.is_composed {
                             let composed_lower = base_sim.committed_at_break.to_lowercase();
                             Self::maybe_stage_vi_passthrough_candidate(
                                 engine,
@@ -1614,18 +1594,16 @@ impl SmartKeySession {
                             Some((self.lang.clone(), word.clone(), self.profile));
                     }
                     if reason != MatchKind::ValidWord {
-                        #[cfg(feature = "lang-latin")]
                         let (best_candidate, best_score, threshold) =
-                            if let Some(scorer) = engine.scorer_for(self.lang.as_str()) {
+                            if let Some(plugin) = engine.registry().plugin(self.lang.as_str()) {
                                 let rule_view = engine.store.view_for_session(self.lang.as_str(), self.session_id);
-                                let explanation = scorer.explain(
+                                let explanation = plugin.explain(
                                     &word,
                                     &ctx,
                                     &eff_cfg,
                                     &rule_view,
                                 );
-                                let (thresh, _) =
-                                    crate::scorer::LatinScorer::thresholds(eff_cfg.aggressiveness);
+                                let (thresh, _) = eff_cfg.aggressiveness.thresholds();
                                 let (cand, score) = match explanation.top_candidates.first() {
                                     Some(c) => (Some(c.replacement.clone()), c.score),
                                     None => (None, 0.0),
@@ -1634,9 +1612,6 @@ impl SmartKeySession {
                             } else {
                                 (None, 0.0, 0.14)
                             };
-                        #[cfg(not(feature = "lang-latin"))]
-                        let (best_candidate, best_score, threshold): (Option<String>, f32, f32) =
-                            (None, 0.0, 0.14);
                         engine.store.log_unfixed_unknown_in(self.lang.as_str(), self.app.as_deref(), 
                             &word,
                             best_candidate.as_deref(),
@@ -1646,16 +1621,18 @@ impl SmartKeySession {
                     }
                 } else {
                     if reason == MatchKind::ValidWord && engine.store.diagnostics().event_log {
-                        #[cfg(feature = "lang-latin")]
-                        if let (Some(prev), Some(scorer)) = (
+                        if let (Some(prev), Some(plugin)) = (
                             prev_before.as_deref(),
-                            engine.scorer_for(self.lang.as_str()),
+                            engine.registry().plugin(self.lang.as_str()),
                         ) {
-                            if scorer.lexicon().header().tier == PackTier::Data {
+                            if plugin
+                                .lexicon()
+                                .is_some_and(|l| l.header().tier == PackTier::Data)
+                            {
                                 let rule_view = engine.store.view_for_session(self.lang.as_str(), self.session_id);
                                 let mut ctx_buf = [""; ContextRingBuffer::CAPACITY];
                                 let ctx_len = self.context_ring.fill_slice(&mut ctx_buf);
-                                let alt = scorer.find_real_word_context_alternative_with_ctx(
+                                let alt = plugin.find_real_word_context_alternative(
                                     &word,
                                     prev,
                                     &ctx_buf[..ctx_len],
@@ -1699,7 +1676,7 @@ impl SmartKeySession {
                     &on_screen_final,
                     vi_sim
                         .as_ref()
-                        .is_some_and(|s| s.is_valid_vietnamese && s.is_composed_vietnamese),
+                        .is_some_and(|s| s.is_valid && s.is_composed),
                 );
                 self.update_context_after_commit(
                     engine,
@@ -1713,12 +1690,10 @@ impl SmartKeySession {
                     && self.lang.as_str() != "vi"
                 {
                     self.last_contiguous = Some(ContiguousPrevWord {
-                        #[cfg(feature = "lang-latin")]
                         raw_typed: on_screen_final.clone(),
                         on_screen: on_screen_final.clone(),
                         prev_before: prev_before.clone(),
                         space_count: 1,
-                        #[cfg(feature = "lang-latin")]
                         at_sentence_start: prev_at_sentence_start,
                     });
                 } else {

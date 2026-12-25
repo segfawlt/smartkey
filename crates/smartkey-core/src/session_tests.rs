@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fst::MapBuilder;
 
-use super::*;
+use crate::kernel::session::*;
 use crate::learner::LearnEvent;
 use crate::lexicon::PackLexicon;
 use crate::store::RuleStore;
@@ -252,7 +252,6 @@ fn multilang_session_routes_es_and_fr_packs_and_guards_learner() {
     // Spanish shorthand expansion + capitalize_standalone_i=false routing:
     assert_eq!(feed_text(&mut session, &mut engine, "xq i "), "porque i ");
 
-    // `explain_token_for_lang` inspects explicit lang ("es"):
     let exp = engine.explain_token_for_lang("es", "xq", &EvalContext::default());
     assert!(matches!(
         exp.outcome,
@@ -866,7 +865,6 @@ fn multi_lang_session_views_isolate_rules_and_bilingual_vi_stages_contractions()
     engine
         .store_mut()
         .add_correction(&LangId("es".into()), "qeu", "que");
-    // English session sees `teh -> the` isolated from `"es"` rules:
     let mut en_session = SmartKeySession::new();
     en_session.set_lang(LangId::en());
     let mut cands = Vec::new();
@@ -1386,7 +1384,6 @@ fn f03_explain_token_fallback_uses_explicit_lang_not_active_lang() {
     let cfg = crate::types::ScorerConfig::default();
 
     // "fr" has no Data scorer, so explain_token_for_lang_with_config hits the fallback path.
-    // Passing "fr" must still return the "fr" correction rule.
     let exp = engine.explain_token_for_lang_with_config("fr", "bonjr", &ctx, &cfg);
     assert!(
         matches!(

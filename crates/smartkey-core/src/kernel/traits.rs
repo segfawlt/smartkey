@@ -143,11 +143,34 @@ pub trait LanguageScorer {
     ) -> Explanation;
 }
 
+/// Query passed to `LanguagePlugin::evaluate_space_shift`.
+#[derive(Debug, Clone, Copy)]
+pub struct SpaceShiftQuery<'a> {
+    pub prev_on_screen: &'a str,
+    pub prev_raw: Option<&'a str>,
+    pub word: &'a str,
+    pub prev_before: Option<&'a str>,
+    pub prev_at_sentence_start: bool,
+}
+
+/// Candidate returned when shifting a space between two adjacent words.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpaceShiftResult {
+    pub replacement: String,
+    pub prev_on_screen_valid: bool,
+    pub used_prev_raw: bool,
+    pub prev_on_screen_freq: u8,
+    pub bg_12: f32,
+    pub avg_freq: f32,
+}
+
 /// Snapshot of an external preedit engine's simulated word composition.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PreeditSimulation {
     pub preedit_before_break: String,
     pub committed_at_break: String,
+    pub screen_chars: usize,
+    pub is_valid: bool,
     pub is_composed: bool,
     pub needs_restore_on_break: bool,
 }
@@ -156,6 +179,11 @@ pub struct PreeditSimulation {
 pub trait ExternalPreeditAdapter: Send + Sync {
     fn simulate_word(&self, raw_ascii: &str) -> PreeditSimulation;
     fn backspace_keys(&self, raw_ascii: &str) -> usize;
+    fn backspace_preedit_buf(&self, buf: &str) -> String {
+        let mut s = buf.to_string();
+        s.pop();
+        s
+    }
     fn evaluate_boundary_commit(
         &self,
         raw_ascii: &str,
@@ -164,6 +192,32 @@ pub trait ExternalPreeditAdapter: Send + Sync {
     ) -> Option<EvalOutcome>;
     fn is_dict_word(&self, lower_word: &str) -> bool;
     fn is_slang_word(&self, lower_word: &str) -> bool;
+    fn lookup_shorthand(&self, _lower_word: &str) -> Option<&str> {
+        None
+    }
+    fn has_diacritic_or_mark(&self, _s: &str) -> bool {
+        false
+    }
+    fn has_script_rune(&self, _s: &str) -> bool {
+        false
+    }
+    fn is_composed_or_rescuable(&self, _lower: &str) -> bool {
+        false
+    }
+    fn is_impossible_standalone(&self, _s: &str) -> bool {
+        false
+    }
+    fn refresh_authority(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    fn has_active_dict(&self) -> bool {
+        true
+    }
+    fn is_enabled(&self, store: &crate::store::RuleStore) -> bool {
+        let _ = store;
+        true
+    }
+    fn sync_store_options(&self, _store: &crate::store::RuleStore) {}
     fn as_any(&self) -> &dyn Any;
 }
 
@@ -173,6 +227,9 @@ pub trait LanguagePlugin: Send + Sync {
     fn ml_capability_rank(&self) -> u8;
     fn lexicon(&self) -> Option<&PackLexicon>;
     fn vocab_oracle(&self) -> &dyn VocabularyOracle;
+    fn init_store(&self, store: &mut crate::store::RuleStore) {
+        let _ = store;
+    }
     fn evaluate(
         &self,
         token: &str,
@@ -189,6 +246,27 @@ pub trait LanguagePlugin: Send + Sync {
     ) -> Explanation;
     fn preedit_adapter(&self) -> Option<&dyn ExternalPreeditAdapter> {
         None
+    }
+    fn evaluate_space_shift(
+        &self,
+        _query: &SpaceShiftQuery<'_>,
+        _config: &ScorerConfig,
+        _rules: &dyn UserRuleView,
+    ) -> Option<SpaceShiftResult> {
+        None
+    }
+    fn find_real_word_context_alternative(
+        &self,
+        _token: &str,
+        _prev: &str,
+        _recent_context: &[&str],
+        _config: &ScorerConfig,
+        _rules: &dyn UserRuleView,
+    ) -> Option<(String, f32, f32)> {
+        None
+    }
+    fn is_inflection_pair(&self, _a: &str, _b: &str) -> bool {
+        false
     }
     fn as_any(&self) -> &dyn Any;
 }

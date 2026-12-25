@@ -351,24 +351,6 @@ fn validate_tree_depth_and_monotonicity(
     Ok(())
 }
 
-#[cfg(feature = "bundled-en")]
-const BUNDLED_EN_RERANKER_BYTES: &[u8] = include_bytes!("../../assets/en_reranker.bin");
-
-/// Returns the embedded English GBDT reranker when compiled with the `bundled-en` feature.
-pub fn bundled_en_reranker() -> Option<&'static MonotonicGbdt> {
-    #[cfg(feature = "bundled-en")]
-    {
-        static MODEL: std::sync::OnceLock<Option<MonotonicGbdt>> = std::sync::OnceLock::new();
-        MODEL
-            .get_or_init(|| MonotonicGbdt::from_bytes(BUNDLED_EN_RERANKER_BYTES).ok())
-            .as_ref()
-    }
-    #[cfg(not(feature = "bundled-en"))]
-    {
-        None
-    }
-}
-
 
 #[cfg(test)]
 mod tests {
@@ -456,15 +438,6 @@ mod tests {
             }],
         };
         assert!(MonotonicGbdt::from_bytes(&bad_v1_feat_idx.to_bytes().unwrap()).is_err());
-    }
-
-    #[test]
-    fn test_bundled_en_reranker_feature_gate() {
-        assert_eq!(
-            bundled_en_reranker().is_some(),
-            cfg!(feature = "bundled-en"),
-            "bundled_en_reranker presence must match bundled-en feature flag"
-        );
     }
 
     #[test]

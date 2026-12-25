@@ -112,11 +112,21 @@ pub fn is_abbreviation_with_rules(word: &str, abbreviations: &[String]) -> bool 
     abbreviations.iter().any(|a| a == &lower)
 }
 
+const CORE_ABBREVIATIONS: &[&str] = &[
+    "e.g", "eg", "i.e", "ie", "etc", "vs", "mr", "mrs", "ms", "dr", "prof", "inc", "ltd", "jr",
+    "sr", "st", "ave", "approx", "dept", "fig", "vol", "al", "jan", "feb", "mar", "apr", "jun",
+    "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+];
+
 /// Returns true if `word` (without trailing `.`) is a common English abbreviation that suppresses
-/// automatic next-sentence capitalization (reads from bundled v3 English pack rules).
+/// automatic next-sentence capitalization.
 pub fn is_abbreviation(word: &str) -> bool {
-    crate::lexicon::bundled_en_lexicon()
-        .is_some_and(|lex| is_abbreviation_with_rules(word, &lex.rules().casing.abbreviations))
+    let trimmed = word.trim_end_matches('.');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    CORE_ABBREVIATIONS.contains(&lower.as_str())
 }
 
 /// Result of pre-processing a raw token for outer quotes, bypass guards, and Shift/CapsLock slips.

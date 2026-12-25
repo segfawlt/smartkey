@@ -6,8 +6,6 @@ use toml_edit::{DocumentMut, Item, Table};
 
 use crate::event_log::{current_epoch_ms, date_string};
 use crate::types::{AppProfile, LangId, LearningMode, MatchKind, SpaceHabitKind};
-#[cfg(feature = "lang-vi")]
-use crate::vi_telex::LotusOptions;
 
 use super::flush_worker::FlushWorker;
 use super::schema::Preset;
@@ -26,7 +24,9 @@ impl RuleStore {
         }
         self.reload_rules_if_modified();
         self.reload_state_if_modified();
-        self.sync_external_lotus_conf();
+        if let Some(hook) = self.on_reload_hook {
+            hook(self);
+        }
         self.rebuild_undo_shielded_words();
     }
 
@@ -108,25 +108,6 @@ impl RuleStore {
                 self.rebuild_undo_shielded_words();
             }
             Err(_) => {}
-        }
-    }
-
-    fn sync_external_lotus_conf(&mut self) {
-        #[cfg(feature = "lang-vi")]
-        {
-            let Some(lp) = self.lotus_conf_path.as_ref() else {
-                return;
-            };
-            let cur = FileStamp::of(lp);
-            if cur != self.last_lotus_conf_stamp {
-                self.lotus_options = match cur {
-                    Some(_) => fs::read_to_string(lp)
-                        .map(|s| LotusOptions::from_fcitx5_conf_str(&s))
-                        .unwrap_or_default(),
-                    None => LotusOptions::default(),
-                };
-                self.last_lotus_conf_stamp = cur;
-            }
         }
     }
 
@@ -738,7 +719,7 @@ impl RuleStore {
     }
 
     #[inline]
-    fn should_flush_passive_state(&self) -> bool {
+    pub(crate) fn should_flush_passive_state(&self) -> bool {
         self.compiled.learning.mode != LearningMode::Off || self.compiled.diagnostics.event_log
     }
 
@@ -837,6 +818,36 @@ impl RuleStore {
         self.log_backspace_undo_in("en", None, typed, rejected, resolution);
     }
 
+    pub(crate) fn log_backspace_undo_in_unflushed(
+        &mut self,
+        lang: &str,
+        app: Option<&str>,
+        typed: &str,
+        rejected: &str,
+        resolution: UndoResolution,
+    ) {
+        if !self.should_flush_passive_state() {
+            return;
+        }
+        let key = format!("{}->{}", typed.to_lowercase(), rejected.to_lowercase());
+        let undo_count = {
+            let e = self.state.undo_counts.entry(key).or_insert(0);
+            *e = e.saturating_add(1);
+            *e
+        };
+        let is_triggered = matches!(resolution, UndoResolution::Triggered);
+        let ev = DiagnosticEvent::BackspaceUndo {
+            typed: typed.to_string(),
+            rejected: rejected.to_string(),
+            resolution,
+            undo_count,
+        };
+        if !is_triggered {
+            self.record_event_only_in(lang, app, &ev);
+        }
+        self.state.push_event(ev);
+    }
+
     pub fn log_backspace_undo_in(
         &mut self,
         lang: &str,
@@ -849,24 +860,77 @@ impl RuleStore {
             return;
         }
         self.mutate_state_passive(|this| {
+            this.log_backspace_undo_in_unflushed(lang, app, typed, rejected, resolution);
+        });
+    }
+
+    pub(crate) fn resolve_pending_undo_log_in_unflushed(
+        &mut self,
+        lang: Option<&str>,
+        app: Option<&str>,
+        typed: &str,
+        rejected: &str,
+        resolution: UndoResolution,
+    ) {
+        if !self.should_flush_passive_state() {
+            return;
+        }
+        let mut resolved_count = None;
+        if let Some(DiagnosticEvent::BackspaceUndo {
+            typed: t,
+            rejected: r,
+            resolution: res_slot,
+            undo_count,
+        }) = self.state.recent_events.iter_mut().rev().find(|ev| {
+            matches!(
+                ev,
+                DiagnosticEvent::BackspaceUndo {
+                    resolution: UndoResolution::Triggered,
+                    ..
+                }
+            )
+        }) {
+            if t == typed && r == rejected {
+                *res_slot = resolution.clone();
+                resolved_count = Some(*undo_count);
+            }
+        }
+        let ev = if let Some(undo_count) = resolved_count {
+            DiagnosticEvent::BackspaceUndo {
+                typed: typed.to_string(),
+                rejected: rejected.to_string(),
+                resolution,
+                undo_count,
+            }
+        } else {
             let key = format!("{}->{}", typed.to_lowercase(), rejected.to_lowercase());
             let undo_count = {
-                let e = this.state.undo_counts.entry(key).or_insert(0);
+                let e = self.state.undo_counts.entry(key).or_insert(0);
                 *e = e.saturating_add(1);
                 *e
             };
-            let is_triggered = matches!(resolution, UndoResolution::Triggered);
             let ev = DiagnosticEvent::BackspaceUndo {
                 typed: typed.to_string(),
                 rejected: rejected.to_string(),
                 resolution,
                 undo_count,
             };
-            if !is_triggered {
-                this.record_event_only_in(lang, app, &ev);
+            self.state.push_event(ev.clone());
+            ev
+        };
+        if !matches!(
+            ev,
+            DiagnosticEvent::BackspaceUndo {
+                resolution: UndoResolution::Triggered,
+                ..
             }
-            this.state.push_event(ev);
-        });
+        ) {
+            if let Some(lang) = lang {
+                self.record_event_only_in(lang, app, &ev);
+            } else {
+                self.record_event_only(&ev);
+            }
+        }
     }
 
     /// Updates the most recent `Triggered` `BackspaceUndo` entry in place once the user finishes
@@ -880,62 +944,28 @@ impl RuleStore {
         if !self.should_flush_passive_state() {
             return;
         }
-        let pending_ev = self.mutate_state_passive(|this| {
-            let mut resolved_count = None;
-            if let Some(DiagnosticEvent::BackspaceUndo {
-                typed: t,
-                rejected: r,
-                resolution: res_slot,
-                undo_count,
-            }) = this.state.recent_events.iter_mut().rev().find(|ev| {
-                matches!(
-                    ev,
-                    DiagnosticEvent::BackspaceUndo {
-                        resolution: UndoResolution::Triggered,
-                        ..
-                    }
-                )
-            }) {
-                if t == typed && r == rejected {
-                    *res_slot = resolution.clone();
-                    resolved_count = Some(*undo_count);
-                }
-            }
-            if let Some(undo_count) = resolved_count {
-                Some(DiagnosticEvent::BackspaceUndo {
-                    typed: typed.to_string(),
-                    rejected: rejected.to_string(),
-                    resolution,
-                    undo_count,
-                })
-            } else {
-                let key = format!("{}->{}", typed.to_lowercase(), rejected.to_lowercase());
-                let undo_count = {
-                    let e = this.state.undo_counts.entry(key).or_insert(0);
-                    *e = e.saturating_add(1);
-                    *e
-                };
-                let ev = DiagnosticEvent::BackspaceUndo {
-                    typed: typed.to_string(),
-                    rejected: rejected.to_string(),
-                    resolution,
-                    undo_count,
-                };
-                this.state.push_event(ev.clone());
-                Some(ev)
-            }
+        self.mutate_state_passive(|this| {
+            this.resolve_pending_undo_log_in_unflushed(None, None, typed, rejected, resolution);
         });
-        if let Some(ev) = pending_ev {
-            if !matches!(
-                ev,
-                DiagnosticEvent::BackspaceUndo {
-                    resolution: UndoResolution::Triggered,
-                    ..
-                }
-            ) {
-                self.record_event_only(&ev);
-            }
+    }
+
+    pub(crate) fn record_space_habit_unflushed(&mut self, habit: SpaceHabitKind) -> u32 {
+        if !self.should_flush_passive_state() {
+            return match habit {
+                SpaceHabitKind::MissedSpace => self.state.space_habits.missed_space,
+                SpaceHabitKind::LateSpace => self.state.space_habits.late_space,
+                SpaceHabitKind::EarlySpace => self.state.space_habits.early_space,
+                SpaceHabitKind::ExtraSpace => self.state.space_habits.extra_space,
+            };
         }
+        let slot = match habit {
+            SpaceHabitKind::MissedSpace => &mut self.state.space_habits.missed_space,
+            SpaceHabitKind::LateSpace => &mut self.state.space_habits.late_space,
+            SpaceHabitKind::EarlySpace => &mut self.state.space_habits.early_space,
+            SpaceHabitKind::ExtraSpace => &mut self.state.space_habits.extra_space,
+        };
+        *slot = slot.saturating_add(1);
+        *slot
     }
 
     pub fn record_space_habit(&mut self, habit: SpaceHabitKind) -> u32 {
@@ -947,16 +977,7 @@ impl RuleStore {
                 SpaceHabitKind::ExtraSpace => self.state.space_habits.extra_space,
             };
         }
-        self.mutate_state_passive(|this| {
-            let slot = match habit {
-                SpaceHabitKind::MissedSpace => &mut this.state.space_habits.missed_space,
-                SpaceHabitKind::LateSpace => &mut this.state.space_habits.late_space,
-                SpaceHabitKind::EarlySpace => &mut this.state.space_habits.early_space,
-                SpaceHabitKind::ExtraSpace => &mut this.state.space_habits.extra_space,
-            };
-            *slot = slot.saturating_add(1);
-            *slot
-        })
+        self.mutate_state_passive(|this| this.record_space_habit_unflushed(habit))
     }
 
     pub fn record_space_fix_undo(&mut self) -> u32 {
@@ -974,7 +995,7 @@ impl RuleStore {
         self.log_manual_backspace_fix_in("en", None, orig, fixed, outcome);
     }
 
-    pub fn log_manual_backspace_fix_in(
+    pub(crate) fn log_manual_backspace_fix_in_unflushed(
         &mut self,
         lang: &str,
         app: Option<&str>,
@@ -992,25 +1013,44 @@ impl RuleStore {
         if !self.should_flush_passive_state() {
             return;
         }
+        let key = if orig_l == fixed_l {
+            format!("{orig_t}->{fixed_t}")
+        } else {
+            format!("{orig_l}->{fixed_l}")
+        };
+        let attempt_count = {
+            let e = self.state.manual_fix_counts.entry(key).or_insert(0);
+            *e = e.saturating_add(1);
+            *e
+        };
+        let ev = DiagnosticEvent::ManualBackspaceFix {
+            orig: orig_t.to_string(),
+            fixed: fixed_t.to_string(),
+            outcome: outcome.to_string(),
+            attempt_count,
+        };
+        self.record_event_only_in(lang, app, &ev);
+        self.state.push_event(ev);
+    }
+
+    pub fn log_manual_backspace_fix_in(
+        &mut self,
+        lang: &str,
+        app: Option<&str>,
+        orig: &str,
+        fixed: &str,
+        outcome: &str,
+    ) {
+        let orig_t = orig.trim();
+        let fixed_t = fixed.trim();
+        if orig_t.is_empty() || fixed_t.is_empty() || orig_t == fixed_t {
+            return;
+        }
+        if !self.should_flush_passive_state() {
+            return;
+        }
         self.mutate_state_passive(|this| {
-            let key = if orig_l == fixed_l {
-                format!("{orig_t}->{fixed_t}")
-            } else {
-                format!("{orig_l}->{fixed_l}")
-            };
-            let attempt_count = {
-                let e = this.state.manual_fix_counts.entry(key).or_insert(0);
-                *e = e.saturating_add(1);
-                *e
-            };
-            let ev = DiagnosticEvent::ManualBackspaceFix {
-                orig: orig_t.to_string(),
-                fixed: fixed_t.to_string(),
-                outcome: outcome.to_string(),
-                attempt_count,
-            };
-            this.record_event_only_in(lang, app, &ev);
-            this.state.push_event(ev);
+            this.log_manual_backspace_fix_in_unflushed(lang, app, orig, fixed, outcome);
         });
     }
 

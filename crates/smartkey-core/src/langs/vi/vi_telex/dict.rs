@@ -191,7 +191,7 @@ pub(super) fn resolve_default_vi_syllables() -> ViSyllables {
     if let Some(sys) = cached_system_lotus_dict() {
         return ViSyllables::Borrowed(sys);
     }
-    if let Some(lex) = crate::lexicon::bundled_vi_lexicon() {
+    if let Some(lex) = crate::plugins::bundled_vi_lexicon() {
         return ViSyllables::Borrowed(lex.syllable_dict());
     }
     ViSyllables::Borrowed(&[])
@@ -212,7 +212,7 @@ pub fn is_vietnamese_slang_word(word_lower: &str) -> bool {
     if word_lower.is_empty() {
         return false;
     }
-    crate::lexicon::bundled_vi_lexicon()
+    crate::plugins::bundled_vi_lexicon()
         .is_some_and(|lex| lex.is_slang_word(word_lower) || lex.lookup_shorthand(word_lower).is_some())
 }
 
@@ -222,7 +222,7 @@ pub fn lookup_vietnamese_shorthand(word_lower: &str) -> Option<&'static str> {
     if word_lower.is_empty() {
         return None;
     }
-    crate::lexicon::bundled_vi_lexicon()?.lookup_shorthand(word_lower)
+    crate::plugins::bundled_vi_lexicon()?.lookup_shorthand(word_lower)
 }
 
 pub(super) const VOWELS: [char; 72] = [

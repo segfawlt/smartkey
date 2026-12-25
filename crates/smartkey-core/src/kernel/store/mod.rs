@@ -19,15 +19,13 @@ use toml_edit::DocumentMut;
 
 use crate::event_log::{current_epoch_ms, DiagnosticsConfig, EventLog};
 use crate::types::{LangId, LearningConfig, ScorerConfig};
-#[cfg(feature = "lang-vi")]
-use crate::vi_telex::LotusOptions;
 
 pub use self::apps::{classify_builtin_program, normalize_program_id, AppProfileConfig};
 use self::flush_worker::FlushWorker;
 pub use self::rule_view::{CompiledRules, LangRuleView};
 pub use self::schema::{Preset, SettingDescriptor, SETTINGS_SCHEMA};
-pub(crate) use self::state::atomic_write_bytes;
-use self::state::{quarantine_corrupt_file, salvage_safety_flags_from_broken_toml, FileStamp};
+pub(crate) use self::state::{atomic_write_bytes, FileStamp};
+use self::state::{quarantine_corrupt_file, salvage_safety_flags_from_broken_toml};
 pub use self::state::{
     merge_learner_state_three_way, merge_ring_buffer_three_way, BlockPair, ConfidenceTier,
     DiagnosticEvent, LearnerState, PruneCandidate, PruneKinds, PruneOptions, PruneReport,
@@ -89,14 +87,10 @@ pub struct RuleStore {
     state_path: Option<PathBuf>,
     lock_path: Option<PathBuf>,
     lock_depth: usize,
-    #[cfg(feature = "lang-vi")]
-    lotus_conf_path: Option<PathBuf>,
     last_rules_stamp: Option<FileStamp>,
     last_state_stamp: Option<FileStamp>,
-    #[cfg(feature = "lang-vi")]
-    last_lotus_conf_stamp: Option<FileStamp>,
-    #[cfg(feature = "lang-vi")]
-    lotus_options: LotusOptions,
+    plugin_state: BTreeMap<String, Arc<dyn std::any::Any + Send + Sync>>,
+    on_reload_hook: Option<fn(&mut RuleStore)>,
     parse_locked: bool,
     parse_error: Option<String>,
     doc: DocumentMut,
@@ -111,6 +105,8 @@ pub struct RuleStore {
     access_clock: AtomicU64,
     /// Controls synchronous vs off-thread coalescing flushes for `learner_state.json`.
     flush_policy: FlushPolicy,
+    /// Nesting depth of active lock-free `mutate_state_passive` batches in `Deferred` mode.
+    passive_batch_depth: usize,
     /// Last synced baseline `LearnerState` used for 3-way merge when `FlushPolicy::Deferred` is active.
     base_state: Arc<LearnerState>,
     /// Background coalescing writer spawned lazily when `FlushPolicy::Deferred` is enabled on a file-backed store.
@@ -136,19 +132,15 @@ impl RuleStore {
         let raw = preset.initial_toml();
         let doc: DocumentMut = raw.parse().expect("valid preset TOML");
         let compiled = Self::extract_compiled(&doc);
-        Self {
+        let mut store = Self {
             rules_path: None,
             state_path: None,
             lock_path: None,
             lock_depth: 0,
-            #[cfg(feature = "lang-vi")]
-            lotus_conf_path: None,
             last_rules_stamp: None,
             last_state_stamp: None,
-            #[cfg(feature = "lang-vi")]
-            last_lotus_conf_stamp: None,
-            #[cfg(feature = "lang-vi")]
-            lotus_options: LotusOptions::default(),
+            plugin_state: BTreeMap::new(),
+            on_reload_hook: None,
             parse_locked: false,
             parse_error: None,
             doc,
@@ -159,12 +151,15 @@ impl RuleStore {
             session_slots: BTreeMap::new(),
             access_clock: AtomicU64::new(0),
             flush_policy: FlushPolicy::Immediate,
+            passive_batch_depth: 0,
             base_state: Arc::new(LearnerState::default()),
             flush_worker: None,
             pending_personal_hits: BTreeMap::new(),
             pending_pack_notices: Vec::new(),
             recent_words: RecentWordCache::default(),
-        }
+        };
+        crate::plugins::install_store_hooks(&mut store);
+        store
     }
 
     pub fn from_toml_str(toml_content: &str) -> Result<Self, String> {
@@ -172,19 +167,15 @@ impl RuleStore {
             .parse()
             .map_err(|e| format!("TOML error: {e}"))?;
         let compiled = Self::extract_compiled(&doc);
-        Ok(Self {
+        let mut store = Self {
             rules_path: None,
             state_path: None,
             lock_path: None,
             lock_depth: 0,
-            #[cfg(feature = "lang-vi")]
-            lotus_conf_path: None,
             last_rules_stamp: None,
             last_state_stamp: None,
-            #[cfg(feature = "lang-vi")]
-            last_lotus_conf_stamp: None,
-            #[cfg(feature = "lang-vi")]
-            lotus_options: LotusOptions::default(),
+            plugin_state: BTreeMap::new(),
+            on_reload_hook: None,
             parse_locked: false,
             parse_error: None,
             doc,
@@ -195,12 +186,15 @@ impl RuleStore {
             session_slots: BTreeMap::new(),
             access_clock: AtomicU64::new(0),
             flush_policy: FlushPolicy::Immediate,
+            passive_batch_depth: 0,
             base_state: Arc::new(LearnerState::default()),
             flush_worker: None,
             pending_personal_hits: BTreeMap::new(),
             pending_pack_notices: Vec::new(),
             recent_words: RecentWordCache::default(),
-        })
+        };
+        crate::plugins::install_store_hooks(&mut store);
+        Ok(store)
     }
 
     pub fn load_or_init(
@@ -264,43 +258,15 @@ impl RuleStore {
         let last_state_stamp = FileStamp::of(&state_path);
         let base_state = Arc::new(state.clone());
 
-        // Discover sibling `$XDG_CONFIG_HOME/fcitx5/conf/lotus.conf` relative to `rules_path`
-        // (`$XDG_CONFIG_HOME/smartkey/rules.toml`) without reading `$HOME` implicitly.
-        #[cfg(feature = "lang-vi")]
-        let lotus_conf_path = rules_path
-            .parent()
-            .and_then(|p| p.parent())
-            .map(|cfg_root| cfg_root.join("fcitx5/conf/lotus.conf"));
-        #[cfg(feature = "lang-vi")]
-        let (lotus_options, last_lotus_conf_stamp) = match lotus_conf_path.as_deref() {
-            Some(lp) if lp.exists() => {
-                let opts = fs::read_to_string(lp)
-                    .map(|s| LotusOptions::from_fcitx5_conf_str(&s))
-                    .unwrap_or_default();
-                (opts, FileStamp::of(lp))
-            }
-            _ => (LotusOptions::default(), None),
-        };
-        #[cfg(not(feature = "lang-vi"))]
-        #[cfg(feature = "lang-vi")]
-        let last_lotus_conf_stamp = lotus_conf_path
-            .as_deref()
-            .filter(|lp| lp.exists())
-            .and_then(FileStamp::of);
-
         let mut store = Self {
             rules_path: Some(rules_path),
             state_path: Some(state_path),
             lock_path,
             lock_depth: 0,
-            #[cfg(feature = "lang-vi")]
-            lotus_conf_path,
             last_rules_stamp,
             last_state_stamp,
-            #[cfg(feature = "lang-vi")]
-            last_lotus_conf_stamp,
-            #[cfg(feature = "lang-vi")]
-            lotus_options,
+            plugin_state: BTreeMap::new(),
+            on_reload_hook: None,
             parse_locked,
             parse_error,
             doc,
@@ -311,6 +277,7 @@ impl RuleStore {
             session_slots: BTreeMap::new(),
             access_clock: AtomicU64::new(0),
             flush_policy: FlushPolicy::Immediate,
+            passive_batch_depth: 0,
             base_state,
             flush_worker: None,
             pending_personal_hits: BTreeMap::new(),
@@ -318,6 +285,7 @@ impl RuleStore {
             recent_words: RecentWordCache::default(),
         };
         store.rebuild_undo_shielded_words();
+        crate::plugins::install_store_hooks(&mut store);
         drop(_init_lock);
         if swept || migrated || sanitized {
             let _ = store.with_file_lock(|this| {
@@ -333,14 +301,20 @@ impl RuleStore {
         Ok(store)
     }
 
-    #[cfg(feature = "lang-vi")]
-    pub fn lotus_options(&self) -> LotusOptions {
-        self.lotus_options
+    pub fn plugin_config<T: std::any::Any + Send + Sync>(&self, key: &str) -> Option<&T> {
+        self.plugin_state.get(key).and_then(|v| v.downcast_ref::<T>())
     }
 
-    #[cfg(feature = "lang-vi")]
-    pub fn set_lotus_options(&mut self, opts: LotusOptions) {
-        self.lotus_options = opts;
+    pub fn set_plugin_config<T: std::any::Any + Send + Sync>(
+        &mut self,
+        key: impl Into<String>,
+        value: T,
+    ) {
+        self.plugin_state.insert(key.into(), Arc::new(value));
+    }
+
+    pub fn set_on_reload_hook(&mut self, hook: fn(&mut RuleStore)) {
+        self.on_reload_hook = Some(hook);
     }
 
     /// Read-only loader for inspection commands (`status`, `rules`, `log`, `explain`):
@@ -382,28 +356,6 @@ impl RuleStore {
         state.migrate_legacy_unfixed_unknowns();
         state.prune_expired_staged(current_epoch_ms(), compiled.learning.staged_ttl_days);
 
-        #[cfg(feature = "lang-vi")]
-        let lotus_conf_path = rules_path
-            .parent()
-            .and_then(|p| p.parent())
-            .map(|cfg_root| cfg_root.join("fcitx5/conf/lotus.conf"));
-        #[cfg(feature = "lang-vi")]
-        let (lotus_options, last_lotus_conf_stamp) = match lotus_conf_path.as_deref() {
-            Some(lp) if lp.exists() => {
-                let opts = fs::read_to_string(lp)
-                    .map(|s| LotusOptions::from_fcitx5_conf_str(&s))
-                    .unwrap_or_default();
-                (opts, FileStamp::of(lp))
-            }
-            _ => (LotusOptions::default(), None),
-        };
-        #[cfg(not(feature = "lang-vi"))]
-        #[cfg(feature = "lang-vi")]
-        let last_lotus_conf_stamp = lotus_conf_path
-            .as_deref()
-            .filter(|lp| lp.exists())
-            .and_then(FileStamp::of);
-
         let base_state = Arc::new(state.clone());
         let mut store = Self {
             rules_path: if rules_exists {
@@ -418,14 +370,10 @@ impl RuleStore {
             },
             lock_path: None,
             lock_depth: 0,
-            #[cfg(feature = "lang-vi")]
-            lotus_conf_path,
             last_rules_stamp: FileStamp::of(&rules_path),
             last_state_stamp: FileStamp::of(&state_path),
-            #[cfg(feature = "lang-vi")]
-            last_lotus_conf_stamp,
-            #[cfg(feature = "lang-vi")]
-            lotus_options,
+            plugin_state: BTreeMap::new(),
+            on_reload_hook: None,
             parse_locked,
             parse_error,
             doc,
@@ -436,6 +384,7 @@ impl RuleStore {
             session_slots: BTreeMap::new(),
             access_clock: AtomicU64::new(0),
             flush_policy: FlushPolicy::Immediate,
+            passive_batch_depth: 0,
             base_state,
             flush_worker: None,
             pending_personal_hits: BTreeMap::new(),
@@ -444,6 +393,7 @@ impl RuleStore {
         };
         store.state.sanitize();
         store.rebuild_undo_shielded_words();
+        crate::plugins::install_store_hooks(&mut store);
         Ok((store, rules_exists))
     }
 
@@ -672,13 +622,23 @@ impl RuleStore {
     /// Mutates passive `learner_state.json` fields without taking `.smartkey.lock` when `Deferred`
     /// flush mode and a background worker are active at `lock_depth == 0`.
     pub fn mutate_state_passive<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        if self.passive_batch_depth > 0 {
+            return f(self);
+        }
         if self.flush_policy == FlushPolicy::Deferred
             && self.has_background_flush_worker()
             && self.lock_depth == 0
         {
-            let out = f(self);
-            let _ = self.flush_state();
-            out
+            self.passive_batch_depth += 1;
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
+            self.passive_batch_depth -= 1;
+            match res {
+                Ok(out) => {
+                    let _ = self.flush_state();
+                    out
+                }
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
         } else {
             self.with_file_lock(|this| {
                 this.sync_external_state_before_write();
