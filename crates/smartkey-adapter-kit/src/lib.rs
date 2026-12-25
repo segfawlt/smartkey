@@ -7,7 +7,7 @@ pub mod trace;
 pub mod turn;
 pub mod verify;
 
-pub use classify::{classify_field_and_app, FieldHintFlags};
+pub use classify::{classify_field_and_app, classify_field_and_app_with_reason, FieldHintFlags};
 pub use paths::{ensure_private_dir, resolve_xdg_dir_from_value, SmartKeyPaths};
 pub use smartkey_core::types::AppProfile;
 pub use trace::{

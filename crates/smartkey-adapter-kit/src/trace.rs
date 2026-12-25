@@ -129,6 +129,12 @@ impl FlightRecorder {
 
     /// Records a structured flight-recorder event matching `windows-smartkey`'s JSONL schema.
     pub fn record_event(&mut self, event: FlightEvent<'_>) {
+        let _ = self.try_record_event(event);
+    }
+
+    /// Fallible variant of [`Self::record_event`] that propagates serialization, symlink,
+    /// rotation, and disk write errors, updating `last_mono_ms` only after a successful write.
+    pub fn try_record_event(&mut self, event: FlightEvent<'_>) -> io::Result<()> {
         let ts_ms = Self::epoch_ms();
         let mono_ms = self.mono_ms();
         let dt_ms = if self.last_mono_ms == 0 || mono_ms < self.last_mono_ms {
@@ -136,7 +142,6 @@ impl FlightRecorder {
         } else {
             mono_ms - self.last_mono_ms
         };
-        self.last_mono_ms = mono_ms;
 
         let is_bypass = event.im.eq_ignore_ascii_case("bypass");
         let mut obj = serde_json::Map::new();
@@ -175,9 +180,11 @@ impl FlightRecorder {
             obj.insert("s0".to_string(), serde_json::Value::from("[REDACTED]"));
         }
 
-        if let Ok(line) = serde_json::to_string(&serde_json::Value::Object(obj)) {
-            let _ = self.record_line_at(ts_ms, &line);
-        }
+        let line = serde_json::to_string(&serde_json::Value::Object(obj))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        self.record_line_at(ts_ms, &line)?;
+        self.last_mono_ms = mono_ms;
+        Ok(())
     }
 
     pub fn active_path(&self) -> PathBuf {

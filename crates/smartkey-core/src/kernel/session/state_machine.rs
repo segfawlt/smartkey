@@ -116,6 +116,13 @@ impl SmartKeySession {
         self.session_id
     }
 
+    /// Restores session state from a snapshot while preserving this session's `session_id`.
+    #[inline]
+    pub fn restore_state_from(&mut self, mut snapshot: Self) {
+        snapshot.session_id = self.session_id;
+        *self = snapshot;
+    }
+
     pub fn set_mobile_options(
         &mut self,
         auto_cap_sentence: Option<bool>,

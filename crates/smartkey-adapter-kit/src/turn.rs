@@ -84,8 +84,9 @@ pub fn step_turn(
     caps: HostCapabilities,
     pre_cursor_utf8: Option<&str>,
 ) -> AdapterTurn {
-    let had_preedit = !active_preedit.is_empty();
-    let preedit_before = if had_preedit {
+    let prev_preedit = active_preedit.clone();
+    let prev_session = session.clone();
+    let preedit_before = if !prev_preedit.is_empty() {
         Some(std::mem::take(active_preedit))
     } else {
         None
@@ -97,23 +98,44 @@ pub fn step_turn(
         None
     };
 
+    let is_precheck_trigger = matches!(
+        input,
+        KeyInput::BackSpace | KeyInput::CtrlBackSpace | KeyInput::Enter | KeyInput::Tab
+    ) || matches!(
+        input,
+        KeyInput::Char(c) if !c.is_alphanumeric() && c != '\'' && c != '-'
+    );
+    if prev_preedit.is_empty() && caps.supports_surrounding_text && is_precheck_trigger {
+        if let (Some(surrounding), Some(word)) = (pre_cursor_utf8, tracked_word_before.as_deref()) {
+            if !verify_pre_cursor_utf8(surrounding, word) {
+                session.reconcile_surrounding(
+                    engine,
+                    surrounding,
+                    surrounding.chars().count(),
+                    now_ms,
+                );
+                return AdapterTurn::ForwardKey;
+            }
+        }
+    }
+
     let output = session.process_key(engine, input, now_ms);
     match output.action {
         SessionAction::Replace {
             delete_chars,
             insert,
         } => {
-            if let Some(prev_preedit) = preedit_before {
-                let prev_chars = prev_preedit.chars().count();
+            if let Some(p) = preedit_before {
+                let prev_chars = p.chars().count();
                 if delete_chars == 0 {
                     return AdapterTurn::ClearPreeditAndCommit {
-                        committed: format!("{prev_preedit}{insert}"),
+                        committed: format!("{p}{insert}"),
                         forward_trigger: false,
                     };
                 }
                 if delete_chars <= prev_chars {
                     let keep_chars = prev_chars - delete_chars;
-                    let prefix: String = prev_preedit.chars().take(keep_chars).collect();
+                    let prefix: String = p.chars().take(keep_chars).collect();
                     let committed = format!("{prefix}{insert}");
                     return AdapterTurn::ReplaceCommitted {
                         delete_chars: 0,
@@ -125,6 +147,8 @@ pub fn step_turn(
                 if caps.supports_surrounding_text {
                     if let Some(surrounding) = pre_cursor_utf8 {
                         if !verify_committed_delete(surrounding, committed_delete, None) {
+                            session.restore_state_from(prev_session);
+                            *active_preedit = prev_preedit;
                             return AdapterTurn::ForwardKey;
                         }
                     }
@@ -143,6 +167,8 @@ pub fn step_turn(
                         delete_chars,
                         tracked_word_before.as_deref(),
                     ) {
+                        session.restore_state_from(prev_session);
+                        *active_preedit = prev_preedit;
                         return AdapterTurn::ForwardKey;
                     }
                 }

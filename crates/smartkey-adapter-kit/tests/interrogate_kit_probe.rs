@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use smartkey_adapter_kit::{
-    classify_field_and_app, ensure_private_dir, resolve_xdg_dir_from_value, verify_pre_cursor_utf8,
+    classify_field_and_app, classify_field_and_app_with_reason, ensure_private_dir, resolve_xdg_dir_from_value, verify_pre_cursor_utf8,
     verify_pre_cursor_utf16, verify_pre_cursor_utf16_len, AdapterTurn, AdapterTurnRunner,
     FieldHintFlags, FlightRecorder, HostCapabilities, MAX_FLIGHT_LOG_BYTES,
 };
@@ -219,6 +219,208 @@ fn probe_flight_recorder_redacts_bypass_payloads() {
     assert!(!content.contains("typed-secret"), "s0 must be redacted on bypass");
     assert!(!content.contains("prev-secret"), "s1 must be redacted on bypass");
     assert!(content.contains("[REDACTED]"), "expected redaction marker");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn probe_rf1_desynced_surrounding_skips_process_key_and_preserves_state() {
+    let caps = HostCapabilities {
+        supports_preedit: false,
+        supports_surrounding_text: true,
+    };
+
+    for bad_surrounding in ["", "unrelated", "footeh"] {
+        let mut store = RuleStore::in_memory(Preset::Balanced);
+        store.set_snippet("teh", "the").unwrap();
+        let mut engine = SmartKeyEngine::from_registry(LexiconRegistry::new(), store);
+        let mut session = SmartKeySession::new();
+        session.set_profile(AppProfile::Prose);
+        let initial_id = session.session_id();
+        let mut runner = AdapterTurnRunner::new();
+
+        for (i, ch) in ['t', 'e', 'h'].into_iter().enumerate() {
+            let _ = runner.step(
+                &mut session,
+                &mut engine,
+                KeyInput::Char(ch),
+                100 + i as u64 * 10,
+                caps,
+                None,
+            );
+        }
+
+        let recent_before = engine.store().state().recent_events.len();
+        let unknown_before = engine.store().state().untouched_unknowns.len();
+
+        let turn = runner.step(
+            &mut session,
+            &mut engine,
+            KeyInput::Char(' '),
+            250,
+            caps,
+            Some(bad_surrounding),
+        );
+        assert_eq!(turn, AdapterTurn::ForwardKey, "surrounding={bad_surrounding:?}");
+        assert_eq!(session.session_id(), initial_id, "session_id must stay invariant");
+        assert_eq!(engine.store().state().recent_events.len(), recent_before);
+        assert_eq!(engine.store().state().untouched_unknowns.len(), unknown_before);
+
+        for (i, ch) in ['t', 'e', 'h'].into_iter().enumerate() {
+            let _ = runner.step(
+                &mut session,
+                &mut engine,
+                KeyInput::Char(ch),
+                300 + i as u64 * 10,
+                caps,
+                None,
+            );
+        }
+        let recovered = runner.step(
+            &mut session,
+            &mut engine,
+            KeyInput::Char(' '),
+            400,
+            caps,
+            Some("hello teh"),
+        );
+        assert_eq!(
+            recovered,
+            AdapterTurn::ReplaceCommitted {
+                delete_chars: 3,
+                replacement: "the ".to_string(),
+                forward_trigger: false,
+            },
+            "recovery after surrounding={bad_surrounding:?}"
+        );
+    }
+}
+
+#[test]
+fn probe_rf1_preedit_crossing_committed_delete_rolls_back() {
+    let mut store = RuleStore::in_memory(Preset::Balanced);
+    store.set_snippet("teh", "the").unwrap();
+    let mut engine = SmartKeyEngine::from_registry(LexiconRegistry::new(), store);
+    let mut session = SmartKeySession::new();
+    session.set_profile(AppProfile::Prose);
+    let initial_id = session.session_id();
+
+    let caps = HostCapabilities {
+        supports_preedit: true,
+        supports_surrounding_text: true,
+    };
+    let mut runner = AdapterTurnRunner::new();
+    for (i, ch) in ['t', 'e', 'h'].into_iter().enumerate() {
+        let _ = runner.step(
+            &mut session,
+            &mut engine,
+            KeyInput::Char(ch),
+            100 + i as u64 * 10,
+            caps,
+            None,
+        );
+    }
+    runner.set_active_preedit("h");
+
+    let turn = runner.step(
+        &mut session,
+        &mut engine,
+        KeyInput::Char(' '),
+        200,
+        caps,
+        Some(""),
+    );
+    assert_eq!(turn, AdapterTurn::ForwardKey);
+    assert_eq!(runner.active_preedit, "h", "active_preedit must be restored on rollback");
+    assert_eq!(session.session_id(), initial_id, "session_id must be preserved on rollback");
+    assert_eq!(session.debug_snapshot().active_buf, "teh");
+
+    let ok = runner.step(
+        &mut session,
+        &mut engine,
+        KeyInput::Char(' '),
+        220,
+        caps,
+        Some("te"),
+    );
+    assert_eq!(
+        ok,
+        AdapterTurn::ReplaceCommitted {
+            delete_chars: 2,
+            replacement: "the ".to_string(),
+            forward_trigger: false,
+        }
+    );
+    assert!(runner.active_preedit.is_empty());
+}
+
+#[test]
+fn probe_rf3_classify_reason_whitespace_app_id_fallback() {
+    let store = RuleStore::in_memory(Preset::Balanced);
+    let expected = store.compiled().app_profiles.classify_app("discord");
+    for blank in [Some("   "), Some(""), None] {
+        assert_eq!(
+            classify_field_and_app_with_reason(
+                FieldHintFlags::NONE,
+                blank,
+                Some("discord"),
+                Some(&store)
+            ),
+            expected
+        );
+        assert_eq!(
+            classify_field_and_app_with_reason(
+                FieldHintFlags::NONE,
+                blank,
+                Some("kitty"),
+                Some(&store)
+            ),
+            (AppProfile::Bypass, "program-list")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn probe_rf3_try_record_event_propagates_symlink_and_rotation_errors() {
+    use smartkey_adapter_kit::FlightEvent;
+    use std::os::unix::fs::symlink;
+
+    let base = unique_temp_dir("try-rec");
+    let log_dir = base.join("logs");
+    ensure_private_dir(&log_dir).unwrap();
+
+    let real = log_dir.join("real.jsonl");
+    fs::write(&real, b"").unwrap();
+    let link = log_dir.join("link.jsonl");
+    symlink(&real, &link).unwrap();
+
+    let sample = || FlightEvent {
+        ctx_id: 1,
+        app: "notes",
+        frontend: "test",
+        im: "en",
+        ev: "key",
+        out: "pass",
+        code: Some(b'a' as u32),
+        ch: Some("a"),
+        del: None,
+        txt: None,
+        s0: "Idle",
+        s1: None,
+    };
+
+    let mut bad_rec = FlightRecorder::new(&link);
+    let err = bad_rec.try_record_event(sample()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    let rot_log = log_dir.join("rot-event.jsonl");
+    let rot_link = log_dir.join("rot-event.jsonl.1");
+    symlink(log_dir.join("victim.txt"), &rot_link).unwrap();
+    let mut rot_rec = FlightRecorder::new(&rot_log).with_max_bytes(180);
+    rot_rec.try_record_event(sample()).unwrap();
+    let err = rot_rec.try_record_event(sample()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
     let _ = fs::remove_dir_all(&base);
 }

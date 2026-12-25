@@ -96,32 +96,59 @@ pub fn classify_field_and_app(
     window_title: Option<&str>,
     store: Option<&RuleStore>,
 ) -> AppProfile {
+    classify_field_and_app_with_reason(hints, app_id, window_title, store).0
+}
+
+/// Resolves the effective `AppProfile` and a stable classification reason string.
+///
+/// Fails closed to `(AppProfile::Bypass, "field_hint_bypass")` for sensitive/unknown hints or
+/// `(AppProfile::Bypass, "invalid_engine")` when `store` is `None`. Explicit store `Bypass`
+/// rules always take precedence over `CODE`/`CHAT`/`PROSE` hints.
+pub fn classify_field_and_app_with_reason(
+    hints: FieldHintFlags,
+    app_id: Option<&str>,
+    window_title: Option<&str>,
+    store: Option<&RuleStore>,
+) -> (AppProfile, &'static str) {
     if hints.forces_bypass() {
-        return AppProfile::Bypass;
+        return (AppProfile::Bypass, "field_hint_bypass");
     }
     let Some(store) = store else {
-        return AppProfile::Bypass;
+        return (AppProfile::Bypass, "invalid_engine");
     };
 
     let raw_app = app_id.filter(|s| !s.trim().is_empty()).or(window_title);
-    let store_profile = match raw_app {
-        Some(name) => store.compiled().app_profiles.classify_app(name).0,
-        None => AppProfile::Prose,
-    };
+    let (store_profile, store_reason) = raw_app
+        .map(|name| store.compiled().app_profiles.classify_app(name))
+        .unwrap_or((AppProfile::Prose, "prose"));
 
     if store_profile == AppProfile::Bypass {
-        return AppProfile::Bypass;
+        return (AppProfile::Bypass, store_reason);
     }
     if hints.contains(FieldHintFlags::CODE) {
-        return AppProfile::Bypass;
+        return (AppProfile::Bypass, "field_hint_bypass");
     }
     if hints.contains(FieldHintFlags::CHAT) {
-        return AppProfile::Chat;
+        return (
+            AppProfile::Chat,
+            if store_profile == AppProfile::Chat {
+                store_reason
+            } else {
+                "field_hint_chat"
+            },
+        );
     }
     if hints.contains(FieldHintFlags::PROSE) {
-        return AppProfile::Prose;
+        return (
+            AppProfile::Prose,
+            if store_profile == AppProfile::Prose {
+                store_reason
+            } else {
+                "field_hint_prose"
+            },
+        );
     }
-    store_profile
+    (store_profile, store_reason)
 }
 
 #[cfg(test)]
@@ -190,5 +217,81 @@ mod tests {
             classify_field_and_app(FieldHintFlags::NONE, Some("firefox"), None, Some(&store)),
             AppProfile::Browser
         );
+    }
+
+    #[test]
+    fn classify_with_reason_preserves_precedence_and_whitespace_fallback() {
+        let store = RuleStore::in_memory(Preset::Balanced);
+        assert_eq!(
+            classify_field_and_app_with_reason(
+                FieldHintFlags::PASSWORD,
+                Some("libreoffice"),
+                None,
+                Some(&store)
+            ),
+            (AppProfile::Bypass, "field_hint_bypass")
+        );
+        assert_eq!(
+            classify_field_and_app_with_reason(FieldHintFlags::PROSE, Some("notes"), None, None),
+            (AppProfile::Bypass, "invalid_engine")
+        );
+        let kitty_reason = store.compiled().app_profiles.classify_app("kitty").1;
+        assert_eq!(
+            classify_field_and_app_with_reason(
+                FieldHintFlags::CHAT,
+                Some("kitty"),
+                None,
+                Some(&store)
+            ),
+            (AppProfile::Bypass, kitty_reason)
+        );
+        assert_eq!(
+            classify_field_and_app_with_reason(
+                FieldHintFlags::CODE,
+                Some("libreoffice"),
+                None,
+                Some(&store)
+            ),
+            (AppProfile::Bypass, "field_hint_bypass")
+        );
+        assert_eq!(
+            classify_field_and_app_with_reason(
+                FieldHintFlags::CHAT,
+                Some("libreoffice"),
+                None,
+                Some(&store)
+            ),
+            (AppProfile::Chat, "field_hint_chat")
+        );
+        assert_eq!(
+            classify_field_and_app_with_reason(
+                FieldHintFlags::PROSE,
+                Some("discord"),
+                None,
+                Some(&store)
+            ),
+            (AppProfile::Prose, "field_hint_prose")
+        );
+        let discord_expected = store.compiled().app_profiles.classify_app("discord");
+        for blank in [Some("   "), Some(""), None] {
+            assert_eq!(
+                classify_field_and_app_with_reason(
+                    FieldHintFlags::NONE,
+                    blank,
+                    Some("discord"),
+                    Some(&store)
+                ),
+                discord_expected
+            );
+            assert_eq!(
+                classify_field_and_app_with_reason(
+                    FieldHintFlags::NONE,
+                    blank,
+                    None,
+                    Some(&store)
+                ),
+                (AppProfile::Prose, "prose")
+            );
+        }
     }
 }
