@@ -205,6 +205,7 @@ pub trait KeyInjector {
 pub trait ImBackend {
     fn kind(&self) -> ImKind;
     fn start(&mut self, env: &BTreeMap<String, String>) -> Result<(), String>;
+    fn switch_im(&mut self, im_name: &str) -> Result<(), String>;
     fn check_health(&self) -> Result<(), String>;
     fn shutdown(&mut self);
 }

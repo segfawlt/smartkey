@@ -1,10 +1,28 @@
 use crate::trace::{record_matches_ev_out, TraceCursor};
 use crate::traits::{
-    ContentPurpose, ImKind, KeyChord, KeyInjector, ProbeOracle, ProbeSnapshot, ScenarioTag,
+    ContentPurpose, ImBackend, ImKind, KeyChord, KeyInjector, ProbeOracle, ProbeSnapshot,
+    ScenarioTag,
 };
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+fn type_ascii_pumped(
+    injector: &mut dyn KeyInjector,
+    probe: &mut dyn ProbeOracle,
+    text: &str,
+    per_key_pump_ms: u64,
+) -> Result<(), String> {
+    let mut buf = [0u8; 4];
+    for ch in text.chars() {
+        let s = ch.encode_utf8(&mut buf);
+        injector.type_ascii(s, 0)?;
+        if per_key_pump_ms > 0 {
+            probe.pump(Duration::from_millis(per_key_pump_ms))?;
+        }
+    }
+    Ok(())
+}
 
 fn wait_for_probe_text<F>(
     probe: &mut dyn ProbeOracle,
@@ -123,6 +141,7 @@ pub struct ScenarioRunConfig<'a> {
 
 pub fn run_all_scenarios(
     cfg: &ScenarioRunConfig<'_>,
+    im_backend: &mut dyn ImBackend,
     injector: &mut dyn KeyInjector,
     probe: &mut dyn ProbeOracle,
 ) -> Result<Vec<&'static str>, String> {
@@ -134,11 +153,23 @@ pub fn run_all_scenarios(
     let backspace_evdev = cfg.backspace_evdev;
     let mut cursor = TraceCursor::new();
     let mut passed = Vec::new();
+    let mut active_im: Option<&'static str> = None;
     let wait_timeout = Duration::from_secs(3);
 
     for def in CORE_SCENARIOS {
         if !scenario_enabled(*def, im, lotus_enabled, filter) {
             continue;
+        }
+        if im == ImKind::Fcitx5 {
+            let target_im = match def.tag {
+                ScenarioTag::ViLotus => "lotus",
+                ScenarioTag::CommonCore | ScenarioTag::UnsyncedPolicy => "keyboard-us",
+            };
+            if active_im != Some(target_im) {
+                im_backend.switch_im(target_im)?;
+                probe.pump(Duration::from_millis(40))?;
+                active_im = Some(target_im);
+            }
         }
         cursor.advance_to_end(log_dir);
 
@@ -408,6 +439,25 @@ pub fn run_all_scenarios(
                         "{}: expected 'a' after >45 ms BackSpace, got {:?}",
                         def.id, snap_a.text
                     ));
+                }
+
+                for (typed, expected) in [
+                    ("tieengs vieetj ", "tiếng việt "),
+                    ("ttieengs hoagfn ", "tiếng hoàng "),
+                    ("the quick brown 2 of ", "the quick brown 2 of "),
+                ] {
+                    probe.reset("", ContentPurpose::Normal, true, false)?;
+                    cursor.advance_to_end(log_dir);
+                    type_ascii_pumped(injector, probe, typed, 35)?;
+                    let snap = wait_for_probe_text(probe, Duration::from_secs(2), |s| {
+                        s.text == expected
+                    })?;
+                    if snap.text != expected {
+                        return Err(format!(
+                            "{}: expected {expected:?}, got {:?}",
+                            def.id, snap.text
+                        ));
+                    }
                 }
             }
             other => return Err(format!("unknown scenario id: {other}")),

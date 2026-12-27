@@ -120,15 +120,17 @@ fn run_cli(cli: CliArgs) -> Result<(), (i32, String)> {
         Err(e) => eprintln!("preflight Ctrl+S warning: {e}"),
     }
 
+    let log_dir = im.log_dir.clone();
+    let rules_path = im.rules_path.clone();
     let run_cfg = ScenarioRunConfig {
         im: ImKind::Fcitx5,
         lotus_enabled: cli.enable_lotus,
         filter: cli.filter.as_deref(),
-        log_dir: &im.log_dir,
-        rules_path: &im.rules_path,
+        log_dir: &log_dir,
+        rules_path: &rules_path,
         backspace_evdev: EVDEV_BACKSPACE,
     };
-    let passed = run_all_scenarios(&run_cfg, &mut injector, &mut probe)
+    let passed = run_all_scenarios(&run_cfg, &mut im, &mut injector, &mut probe)
         .map_err(|e| (1, format!("smartkey-e2e FAILED: {e}")))?;
 
     im.check_health()
@@ -143,7 +145,7 @@ fn run_cli(cli: CliArgs) -> Result<(), (i32, String)> {
         let mut ext_oracle = srv
             .accept_oracle_timeout(Duration::from_secs(10))
             .map_err(|e| (1, format!("toolkit oracle accept failed: {e}")))?;
-        let ext_passed = run_all_scenarios(&run_cfg, &mut injector, &mut ext_oracle)
+        let ext_passed = run_all_scenarios(&run_cfg, &mut im, &mut injector, &mut ext_oracle)
             .map_err(|e| (1, format!("smartkey-e2e toolkit FAILED: {e}")))?;
         im.check_health()
             .map_err(|e| (1, format!("fcitx5 health check failed after toolkits: {e}")))?;
@@ -418,10 +420,12 @@ mod tests {
         assert!(!addon_conf.contains("libsmartkey.so"));
 
         let profile = render_fcitx5_profile(true);
-        assert!(profile.contains("DefaultIM=lotus"));
+        assert!(profile.contains("DefaultIM=keyboard-us"));
         assert!(profile.contains("Name=keyboard-us"));
         assert!(profile.contains("Name=lotus"));
-        assert!(render_fcitx5_global_config().contains("0=Alt+Z"));
+        let global_cfg = render_fcitx5_global_config();
+        assert!(global_cfg.contains("0=Alt+Z"));
+        assert!(global_cfg.contains("ShareInputState=All"));
         assert!(render_lotus_conf().contains("PreferVirtualKeyboard=True"));
 
         let run = ManagedRunRoot::create(false).unwrap();
@@ -453,6 +457,249 @@ mod tests {
         assert!(check_fcitx5_log_for_errors(&bad_log).is_err());
 
         let _ = fs::remove_dir_all(&fake_dicts);
+    }
+
+    #[test]
+    fn fcitx5_log_scanner_catches_lotus_load_failure() {
+        use smartkey_e2e::fcitx5::check_fcitx5_log_for_addon_errors;
+
+        let dir = unique_tmp_dir("lotus-log");
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("fcitx5.log");
+
+        fs::write(
+            &log_path,
+            "E2026 Failed to load addon lotus: missing liblotus.so\n",
+        )
+        .unwrap();
+        assert!(check_fcitx5_log_for_addon_errors(&log_path, false).is_ok());
+        assert!(check_fcitx5_log_for_addon_errors(&log_path, true).is_err());
+
+        fs::write(
+            &log_path,
+            "E2026 Failed to load addon: lotus: init failed\n",
+        )
+        .unwrap();
+        assert!(check_fcitx5_log_for_addon_errors(&log_path, false).is_ok());
+        assert!(check_fcitx5_log_for_addon_errors(&log_path, true).is_err());
+
+        fs::write(&log_path, "E2026 Cannot load library liblotus.so\n").unwrap();
+        assert!(check_fcitx5_log_for_addon_errors(&log_path, false).is_err());
+        assert!(check_fcitx5_log_for_addon_errors(&log_path, true).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_all_scenarios_switches_im_between_common_core_and_vi_lotus() {
+        use smartkey_e2e::scenarios::{run_all_scenarios, ScenarioRunConfig};
+        use smartkey_e2e::traits::{ImBackend, KeyChord, KeyInjector, ProbeOracle};
+        use std::time::Duration;
+
+        struct MockIm {
+            switched: Vec<String>,
+        }
+        impl ImBackend for MockIm {
+            fn kind(&self) -> ImKind {
+                ImKind::Fcitx5
+            }
+            fn start(&mut self, _env: &BTreeMap<String, String>) -> Result<(), String> {
+                Ok(())
+            }
+            fn switch_im(&mut self, im_name: &str) -> Result<(), String> {
+                self.switched.push(im_name.to_string());
+                Ok(())
+            }
+            fn check_health(&self) -> Result<(), String> {
+                Ok(())
+            }
+            fn shutdown(&mut self) {}
+        }
+
+        #[derive(Clone)]
+        struct SharedProbeState {
+            text: String,
+            purpose: ContentPurpose,
+            surrounding_enabled: bool,
+            drop_delete_surrounding: bool,
+        }
+
+        struct MockInjector {
+            state: std::rc::Rc<std::cell::RefCell<SharedProbeState>>,
+            trace_file: PathBuf,
+        }
+        impl KeyInjector for MockInjector {
+            fn send_chord(&mut self, chord: KeyChord) -> Result<(), String> {
+                if chord.evdev_key == 14 {
+                    self.state.borrow_mut().text.pop();
+                }
+                Ok(())
+            }
+            fn type_ascii(&mut self, s: &str, _inter_key_ms: u64) -> Result<(), String> {
+                let (purpose, drop_delete) = {
+                    let mut st = self.state.borrow_mut();
+                    st.text.push_str(s);
+                    let next = if st.purpose == ContentPurpose::Normal {
+                        match st.text.as_str() {
+                            "teh " => Some("the "),
+                            "tieengs vieetj " => Some("tiếng việt "),
+                            "ttieengs hoagfn " => Some("tiếng hoàng "),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(rep) = next {
+                        st.text.clear();
+                        st.text.push_str(rep);
+                    }
+                    (st.purpose, st.drop_delete_surrounding)
+                };
+                if purpose == ContentPurpose::Normal {
+                    use std::io::Write;
+                    let mut f = fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&self.trace_file)
+                        .unwrap();
+                    writeln!(f, "{{\"ev\":\"pre_key\",\"out\":\"direct_pass\"}}").unwrap();
+                    if drop_delete {
+                        writeln!(
+                            f,
+                            "{{\"ev\":\"surround\",\"out\":\"dropped_delete_untrusted\"}}"
+                        )
+                        .unwrap();
+                    } else {
+                        writeln!(
+                            f,
+                            "{{\"ev\":\"replace\",\"out\":\"delete_surround\",\"txt\":\"the \"}}"
+                        )
+                        .unwrap();
+                    }
+                }
+                Ok(())
+            }
+            fn reset_modifiers(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        struct MockProbe {
+            state: std::rc::Rc<std::cell::RefCell<SharedProbeState>>,
+        }
+        impl ProbeOracle for MockProbe {
+            fn snapshot(&mut self) -> Result<ProbeSnapshot, String> {
+                let st = self.state.borrow();
+                let cursor_chars = st.text.chars().count();
+                Ok(ProbeSnapshot {
+                    text: st.text.clone(),
+                    cursor_chars,
+                    anchor_chars: cursor_chars,
+                    focused: true,
+                    purpose: st.purpose,
+                    drop_delete_surrounding: st.drop_delete_surrounding,
+                    surrounding_enabled: st.surrounding_enabled,
+                    last_ctrl_s_seen: false,
+                })
+            }
+            fn reset(
+                &mut self,
+                text: &str,
+                purpose: ContentPurpose,
+                surrounding_enabled: bool,
+                drop_delete_surrounding: bool,
+            ) -> Result<(), String> {
+                let mut st = self.state.borrow_mut();
+                st.text = text.to_string();
+                st.purpose = purpose;
+                st.surrounding_enabled = surrounding_enabled;
+                st.drop_delete_surrounding = drop_delete_surrounding;
+                Ok(())
+            }
+            fn move_cursor(&mut self, _cursor_chars: usize) -> Result<(), String> {
+                Ok(())
+            }
+            fn pump(&mut self, _timeout: Duration) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir = unique_tmp_dir("rf-l3");
+        fs::create_dir_all(&dir).unwrap();
+        let rules_path = dir.join("rules.toml");
+        fs::write(&rules_path, "enabled = true\n").unwrap();
+        let trace_file = dir.join("trace-2026-12-27.jsonl");
+        fs::write(
+            &trace_file,
+            "{\"ev\":\"pre_key\",\"out\":\"direct_pass\"}\n\
+             {\"ev\":\"replace\",\"out\":\"delete_surround\",\"txt\":\"the \"}\n",
+        )
+        .unwrap();
+
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(SharedProbeState {
+            text: String::new(),
+            purpose: ContentPurpose::Normal,
+            surrounding_enabled: true,
+            drop_delete_surrounding: false,
+        }));
+        let mut im = MockIm { switched: vec![] };
+        let mut trace_inj = MockInjector {
+            state: shared.clone(),
+            trace_file,
+        };
+        let mut probe = MockProbe { state: shared };
+
+        // 1. CommonCore scenario switches to keyboard-us.
+        let cfg_en = ScenarioRunConfig {
+            im: ImKind::Fcitx5,
+            lotus_enabled: true,
+            filter: Some("en_autocorrect_surround_sync"),
+            log_dir: &dir,
+            rules_path: &rules_path,
+            backspace_evdev: 14,
+        };
+        let passed_en = run_all_scenarios(&cfg_en, &mut im, &mut trace_inj, &mut probe).unwrap();
+        assert_eq!(passed_en, vec!["en_autocorrect_surround_sync"]);
+        assert_eq!(im.switched, vec!["keyboard-us"]);
+
+        // 2. ViLotus scenario switches to lotus.
+        let cfg_vi = ScenarioRunConfig {
+            im: ImKind::Fcitx5,
+            lotus_enabled: true,
+            filter: Some("vi_lotus"),
+            log_dir: &dir,
+            rules_path: &rules_path,
+            backspace_evdev: 14,
+        };
+        let passed_vi = run_all_scenarios(&cfg_vi, &mut im, &mut trace_inj, &mut probe).unwrap();
+        assert_eq!(passed_vi, vec!["vi_lotus_bilingual_and_echo_bs"]);
+        assert_eq!(im.switched, vec!["keyboard-us", "lotus"]);
+
+        // 3. Single run_all_scenarios call matching 2 consecutive CommonCore + ViLotus emits
+        //    only ["keyboard-us", "lotus"] with zero duplicate consecutive switches.
+        im.switched.clear();
+        let cfg_single_pass = ScenarioRunConfig {
+            im: ImKind::Fcitx5,
+            lotus_enabled: true,
+            filter: Some("b"),
+            log_dir: &dir,
+            rules_path: &rules_path,
+            backspace_evdev: 14,
+        };
+        let passed_single =
+            run_all_scenarios(&cfg_single_pass, &mut im, &mut trace_inj, &mut probe).unwrap();
+        assert_eq!(
+            passed_single,
+            vec![
+                "canvas_drop_delete_circuit_breaker",
+                "bypass_password_and_terminal",
+                "vi_lotus_bilingual_and_echo_bs",
+            ]
+        );
+        assert_eq!(im.switched, vec!["keyboard-us", "lotus"]);
+        assert!(im.switched.windows(2).all(|w| w[0] != w[1]));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "linux")]

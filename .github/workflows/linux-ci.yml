@@ -72,7 +72,20 @@ jobs:
           pacman -Syu --noconfirm --needed \
             base-devel cmake pkgconf git rust \
             fcitx5 wayland wayland-protocols libxkbcommon \
-            xorg-xwayland cage niri dbus mesa
+            xorg-xwayland cage niri dbus mesa \
+            libnotify libxcb glib2 xkeyboard-config zstd curl
+
+      - name: Install pinned fcitx5-lotus v7.2.0
+        run: |
+          LOTUS_URL="https://github.com/LotusInputMethod/fcitx5-lotus/releases/download/v7.2.0/fcitx5-lotus-v7.2.0-x86_64-archlinux.tar.zst"
+          LOTUS_SHA256="e495b32841dc72ae9cf635c15316b0d843bde8ef12a6a064b189c9c894cd672a"
+          curl -fsSL -o /tmp/fcitx5-lotus.tar.zst "${LOTUS_URL}"
+          echo "${LOTUS_SHA256}  /tmp/fcitx5-lotus.tar.zst" | sha256sum -c -
+          tar --zstd -xf /tmp/fcitx5-lotus.tar.zst -C /
+          rm -f /tmp/fcitx5-lotus.tar.zst
+          test -f /usr/lib/fcitx5/liblotus.so
+          test -f /usr/share/fcitx5/lotus/vietnamese.cm.dict
+          ! ldd /usr/lib/fcitx5/liblotus.so | grep -q "not found"
 
       - name: Build fcitx5-smartkey and smartkey-e2e
         run: |
@@ -88,4 +101,5 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
             ./target/release/smartkey-e2e \
               --addon-lib "${LIBSMARTKEY}" \
-              --dict-dir crates/smartkey-core/assets
+              --dict-dir crates/smartkey-core/assets \
+              --with-lotus

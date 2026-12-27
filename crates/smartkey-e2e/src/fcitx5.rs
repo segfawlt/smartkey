@@ -43,15 +43,14 @@ pub fn render_smartkey_addon_conf(so_path: &Path) -> String {
 
 /// Generates `$XDG_CONFIG_HOME/fcitx5/profile` activating `keyboard-us` and optional `lotus`.
 pub fn render_fcitx5_profile(enable_lotus: bool) -> String {
-    let default_im = if enable_lotus { "lotus" } else { "keyboard-us" };
-    let mut out = format!(
+    let mut out = String::from(
         "[Groups/0]\n\
          Name=Default\n\
          Default Layout=us\n\
-         DefaultIM={default_im}\n\n\
+         DefaultIM=keyboard-us\n\n\
          [Groups/0/Items/0]\n\
          Name=keyboard-us\n\
-         Layout=\n"
+         Layout=\n",
     );
     if enable_lotus {
         out.push_str(
@@ -64,9 +63,9 @@ pub fn render_fcitx5_profile(enable_lotus: bool) -> String {
     out
 }
 
-/// Generates `$XDG_CONFIG_HOME/fcitx5/config` with explicit `Alt+Z` trigger key.
+/// Generates `$XDG_CONFIG_HOME/fcitx5/config` with explicit `Alt+Z` trigger key and shared IM state.
 pub fn render_fcitx5_global_config() -> String {
-    "[Hotkey/TriggerKeys]\n0=Alt+Z\n".to_string()
+    "[Hotkey/TriggerKeys]\n0=Alt+Z\n\n[Behavior]\nShareInputState=All\n".to_string()
 }
 
 /// Generates `$XDG_CONFIG_HOME/fcitx5/conf/lotus.conf` enforcing rootless Wayland virtual keyboard.
@@ -156,8 +155,11 @@ pub fn stage_fcitx5_files(run: &ManagedRunRoot, cfg: &Fcitx5Config) -> Result<Pa
     Ok(sk_log_dir)
 }
 
-/// Scans `fcitx5.log` for fatal addon or SmartKey load errors.
-pub fn check_fcitx5_log_for_errors(log_path: &Path) -> Result<(), String> {
+/// Scans `fcitx5.log` for fatal addon or SmartKey (and optional Lotus) load errors.
+pub fn check_fcitx5_log_for_addon_errors(
+    log_path: &Path,
+    require_lotus: bool,
+) -> Result<(), String> {
     let Ok(contents) = fs::read_to_string(log_path) else {
         return Ok(());
     };
@@ -169,8 +171,59 @@ pub fn check_fcitx5_log_for_errors(log_path: &Path) -> Result<(), String> {
         {
             return Err(format!("fcitx5.log reported fatal SmartKey error: {line}"));
         }
+        if require_lotus
+            && (line.contains("Failed to load addon lotus")
+                || line.contains("Failed to load addon: lotus"))
+        {
+            return Err(format!("fcitx5.log reported fatal Lotus error: {line}"));
+        }
     }
     Ok(())
+}
+
+/// Scans `fcitx5.log` for fatal addon or SmartKey load errors.
+pub fn check_fcitx5_log_for_errors(log_path: &Path) -> Result<(), String> {
+    check_fcitx5_log_for_addon_errors(log_path, false)
+}
+
+/// Executes `fcitx5-remote` with an isolated environment and a per-call timeout.
+///
+/// On timeout, the child process is killed and reaped and `Ok((false, String::new()))` is returned.
+fn run_fcitx5_remote(
+    env: &BTreeMap<String, String>,
+    args: &[&str],
+    per_call_timeout: Duration,
+) -> Result<(bool, String), String> {
+    let mut child = Command::new("fcitx5-remote")
+        .env_clear()
+        .envs(env)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to invoke fcitx5-remote {}: {e}", args.join(" ")))?;
+
+    let deadline = Instant::now() + per_call_timeout;
+    loop {
+        match child
+            .try_wait()
+            .map_err(|e| format!("failed polling fcitx5-remote {}: {e}", args.join(" ")))?
+        {
+            Some(_) => {
+                let output = child.wait_with_output().map_err(|e| {
+                    format!("failed reading fcitx5-remote {} output: {e}", args.join(" "))
+                })?;
+                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                return Ok((output.status.success(), stdout));
+            }
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok((false, String::new()));
+            }
+            None => thread::sleep(Duration::from_millis(10)),
+        }
+    }
 }
 
 pub struct Fcitx5Backend {
@@ -179,6 +232,7 @@ pub struct Fcitx5Backend {
     pub rules_path: PathBuf,
     pub log_dir: PathBuf,
     pub daemon_log: PathBuf,
+    session_env: BTreeMap<String, String>,
     child: Option<Child>,
 }
 
@@ -194,6 +248,7 @@ impl Fcitx5Backend {
             rules_path,
             log_dir,
             daemon_log,
+            session_env: BTreeMap::new(),
             child: None,
         })
     }
@@ -205,15 +260,17 @@ impl Fcitx5Backend {
     ) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            check_fcitx5_log_for_errors(&self.daemon_log)?;
-            let mut cmd = Command::new("fcitx5-remote");
-            cmd.env_clear()
-                .envs(env)
-                .arg("--check")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            if cmd.status().is_ok_and(|s| s.success()) {
-                return Ok(());
+            check_fcitx5_log_for_addon_errors(&self.daemon_log, self.cfg.enable_lotus)?;
+            let (ok, im_name) = run_fcitx5_remote(env, &["-n"], Duration::from_millis(1000))?;
+            if ok && !im_name.is_empty() {
+                if !self.cfg.enable_lotus {
+                    return Ok(());
+                }
+                let (m_ok, addon) =
+                    run_fcitx5_remote(env, &["-m", "lotus"], Duration::from_millis(1000))?;
+                if m_ok && addon == "lotus" {
+                    return Ok(());
+                }
             }
             thread::sleep(Duration::from_millis(25));
         }
@@ -236,10 +293,15 @@ impl ImBackend for Fcitx5Backend {
             .try_clone()
             .map_err(|e| format!("failed to clone fcitx5.log handle: {e}"))?;
 
+        let mut session_env = env.clone();
+        session_env.insert(
+            "SMARTKEY_DICT_DIR".to_string(),
+            self.staged_dict_dir.display().to_string(),
+        );
+
         let mut cmd = Command::new("fcitx5");
         cmd.env_clear()
-            .envs(env)
-            .env("SMARTKEY_DICT_DIR", &self.staged_dict_dir)
+            .envs(&session_env)
             .arg("--verbose=default=4")
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_err));
@@ -261,9 +323,10 @@ impl ImBackend for Fcitx5Backend {
         let child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn fcitx5: {e}"))?;
+        self.session_env = session_env;
         self.child = Some(child);
 
-        self.wait_for_dbus_ready(env, Duration::from_secs(5))?;
+        self.wait_for_dbus_ready(&self.session_env, Duration::from_secs(5))?;
         let _ = writeln!(
             std::io::stderr(),
             "[e2e] fcitx5 ready ({})",
@@ -272,8 +335,43 @@ impl ImBackend for Fcitx5Backend {
         Ok(())
     }
 
+    fn switch_im(&mut self, im_name: &str) -> Result<(), String> {
+        if self.child.is_none() || self.session_env.is_empty() {
+            return Err("cannot switch IM: fcitx5 daemon is not started".to_string());
+        }
+
+        let (ok, _) =
+            run_fcitx5_remote(&self.session_env, &["-s", im_name], Duration::from_secs(2))?;
+        if !ok {
+            return Err(format!(
+                "fcitx5-remote -s {im_name} failed or timed out (log: {})",
+                self.daemon_log.display()
+            ));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut last_observed = String::from("<unknown>");
+        while Instant::now() < deadline {
+            self.check_health()?;
+            let (n_ok, current) =
+                run_fcitx5_remote(&self.session_env, &["-n"], Duration::from_millis(1000))?;
+            if n_ok {
+                if current == im_name {
+                    return Ok(());
+                }
+                last_observed = current;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        Err(format!(
+            "timed out switching fcitx5 IM to {im_name:?} (last observed: {last_observed:?}, log: {})",
+            self.daemon_log.display()
+        ))
+    }
+
     fn check_health(&self) -> Result<(), String> {
-        check_fcitx5_log_for_errors(&self.daemon_log)
+        check_fcitx5_log_for_addon_errors(&self.daemon_log, self.cfg.enable_lotus)
     }
 
     fn shutdown(&mut self) {

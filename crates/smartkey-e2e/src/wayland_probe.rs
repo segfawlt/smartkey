@@ -5,10 +5,12 @@
 use crate::traits::{
     validate_unix_socket_path, ContentPurpose, ProbeCommand, ProbeOracle, ProbeSnapshot,
 };
+use std::ffi::{c_char, c_int, c_void};
 use std::io::{BufRead, BufReader, Write};
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
@@ -52,6 +54,305 @@ fn create_shm_buffer_fd(byte_len: usize) -> Result<OwnedFd, String> {
     Ok(file.into())
 }
 
+const XKB_CONTEXT_NO_FLAGS: u32 = 0;
+const XKB_KEYMAP_FORMAT_TEXT_V1: u32 = 1;
+const XKB_KEYMAP_COMPILE_NO_FLAGS: u32 = 0;
+const XKB_MAX_KEYMAP_SIZE: u32 = 16 * 1024 * 1024;
+const XKB_KEY_BACKSPACE: u32 = 0xff08;
+const XKB_KEY_LEFT: u32 = 0xff51;
+const XKB_KEY_DELETE: u32 = 0xffff;
+
+struct XkbApi {
+    _lib: *mut c_void,
+    context_new: unsafe extern "C" fn(u32) -> *mut c_void,
+    context_unref: unsafe extern "C" fn(*mut c_void),
+    keymap_new_from_buffer:
+        unsafe extern "C" fn(*mut c_void, *const c_char, usize, u32, u32) -> *mut c_void,
+    keymap_unref: unsafe extern "C" fn(*mut c_void),
+    state_new: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    state_unref: unsafe extern "C" fn(*mut c_void),
+    state_update_mask: unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32, u32, u32) -> u32,
+    state_key_get_one_sym: unsafe extern "C" fn(*mut c_void, u32) -> u32,
+    state_key_get_utf8: unsafe extern "C" fn(*mut c_void, u32, *mut c_char, usize) -> c_int,
+}
+
+unsafe impl Send for XkbApi {}
+unsafe impl Sync for XkbApi {}
+
+fn load_xkb_api() -> Option<&'static XkbApi> {
+    static API: OnceLock<Option<XkbApi>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let mut handle = libc::dlopen(
+            c"libxkbcommon.so.0".as_ptr(),
+            libc::RTLD_NOW | libc::RTLD_LOCAL,
+        );
+        if handle.is_null() {
+            handle = libc::dlopen(
+                c"libxkbcommon.so".as_ptr(),
+                libc::RTLD_NOW | libc::RTLD_LOCAL,
+            );
+        }
+        if handle.is_null() {
+            return None;
+        }
+        macro_rules! sym {
+            ($name:literal, $ty:ty) => {{
+                let ptr = libc::dlsym(handle, $name.as_ptr());
+                if ptr.is_null() {
+                    libc::dlclose(handle);
+                    return None;
+                }
+                std::mem::transmute::<*mut c_void, $ty>(ptr)
+            }};
+        }
+        Some(XkbApi {
+            _lib: handle,
+            context_new: sym!(c"xkb_context_new", unsafe extern "C" fn(u32) -> *mut c_void),
+            context_unref: sym!(c"xkb_context_unref", unsafe extern "C" fn(*mut c_void)),
+            keymap_new_from_buffer: sym!(
+                c"xkb_keymap_new_from_buffer",
+                unsafe extern "C" fn(*mut c_void, *const c_char, usize, u32, u32) -> *mut c_void
+            ),
+            keymap_unref: sym!(c"xkb_keymap_unref", unsafe extern "C" fn(*mut c_void)),
+            state_new: sym!(c"xkb_state_new", unsafe extern "C" fn(*mut c_void) -> *mut c_void),
+            state_unref: sym!(c"xkb_state_unref", unsafe extern "C" fn(*mut c_void)),
+            state_update_mask: sym!(
+                c"xkb_state_update_mask",
+                unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32, u32, u32) -> u32
+            ),
+            state_key_get_one_sym: sym!(
+                c"xkb_state_key_get_one_sym",
+                unsafe extern "C" fn(*mut c_void, u32) -> u32
+            ),
+            state_key_get_utf8: sym!(
+                c"xkb_state_key_get_utf8",
+                unsafe extern "C" fn(*mut c_void, u32, *mut c_char, usize) -> c_int
+            ),
+        })
+    })
+    .as_ref()
+}
+
+struct XkbKeymapDecoder {
+    api: Option<&'static XkbApi>,
+    context: *mut c_void,
+    keymap: *mut c_void,
+    state: *mut c_void,
+    mods_depressed: u32,
+    mods_latched: u32,
+    mods_locked: u32,
+    group: u32,
+}
+
+impl Default for XkbKeymapDecoder {
+    fn default() -> Self {
+        Self {
+            api: None,
+            context: std::ptr::null_mut(),
+            keymap: std::ptr::null_mut(),
+            state: std::ptr::null_mut(),
+            mods_depressed: 0,
+            mods_latched: 0,
+            mods_locked: 0,
+            group: 0,
+        }
+    }
+}
+
+impl Drop for XkbKeymapDecoder {
+    fn drop(&mut self) {
+        if let Some(api) = self.api {
+            unsafe {
+                if !self.state.is_null() {
+                    (api.state_unref)(self.state);
+                    self.state = std::ptr::null_mut();
+                }
+                if !self.keymap.is_null() {
+                    (api.keymap_unref)(self.keymap);
+                    self.keymap = std::ptr::null_mut();
+                }
+                if !self.context.is_null() {
+                    (api.context_unref)(self.context);
+                    self.context = std::ptr::null_mut();
+                }
+            }
+        }
+    }
+}
+
+impl XkbKeymapDecoder {
+    fn ensure_context(&mut self) -> Option<(&'static XkbApi, *mut c_void)> {
+        if self.api.is_none() {
+            self.api = load_xkb_api();
+        }
+        let api = self.api?;
+        if self.context.is_null() {
+            let ctx = unsafe { (api.context_new)(XKB_CONTEXT_NO_FLAGS) };
+            if ctx.is_null() {
+                return None;
+            }
+            self.context = ctx;
+        }
+        Some((api, self.context))
+    }
+
+    fn load_keymap_fd(&mut self, fd: RawFd, size: u32) -> bool {
+        if size == 0 || size > XKB_MAX_KEYMAP_SIZE {
+            return false;
+        }
+        let Some((api, ctx)) = self.ensure_context() else {
+            return false;
+        };
+        let map_len = size as usize;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                fd,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return false;
+        }
+
+        let new_keymap = unsafe {
+            let bytes = std::slice::from_raw_parts(ptr as *const u8, map_len);
+            let mut len = bytes.len();
+            while len > 0 && bytes[len - 1] == 0 {
+                len -= 1;
+            }
+            let km = if len == 0 {
+                std::ptr::null_mut()
+            } else {
+                (api.keymap_new_from_buffer)(
+                    ctx,
+                    bytes.as_ptr() as *const c_char,
+                    len,
+                    XKB_KEYMAP_FORMAT_TEXT_V1,
+                    XKB_KEYMAP_COMPILE_NO_FLAGS,
+                )
+            };
+            libc::munmap(ptr, map_len);
+            km
+        };
+
+        if new_keymap.is_null() {
+            return false;
+        }
+        let new_state = unsafe { (api.state_new)(new_keymap) };
+        if new_state.is_null() {
+            unsafe { (api.keymap_unref)(new_keymap) };
+            return false;
+        }
+
+        unsafe {
+            if !self.state.is_null() {
+                (api.state_unref)(self.state);
+            }
+            if !self.keymap.is_null() {
+                (api.keymap_unref)(self.keymap);
+            }
+            self.keymap = new_keymap;
+            self.state = new_state;
+            (api.state_update_mask)(
+                self.state,
+                self.mods_depressed,
+                self.mods_latched,
+                self.mods_locked,
+                0,
+                0,
+                self.group,
+            );
+        }
+        true
+    }
+
+    fn update_modifiers(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) {
+        self.mods_depressed = depressed;
+        self.mods_latched = latched;
+        self.mods_locked = locked;
+        self.group = group;
+        if let Some(api) = self.api {
+            if !self.state.is_null() {
+                unsafe {
+                    (api.state_update_mask)(
+                        self.state,
+                        depressed,
+                        latched,
+                        locked,
+                        0,
+                        0,
+                        group,
+                    );
+                }
+            }
+        }
+    }
+
+    fn has_keymap(&self) -> bool {
+        self.api.is_some() && !self.state.is_null()
+    }
+
+    fn key_sym(&self, evdev_key: u32) -> Option<u32> {
+        let api = self.api?;
+        if self.state.is_null() {
+            return None;
+        }
+        let xkb_key = evdev_key.checked_add(8)?;
+        let sym = unsafe { (api.state_key_get_one_sym)(self.state, xkb_key) };
+        if sym == 0 {
+            None
+        } else {
+            Some(sym)
+        }
+    }
+
+    fn key_utf8(&self, evdev_key: u32) -> Option<String> {
+        let api = self.api?;
+        if self.state.is_null() {
+            return None;
+        }
+        let xkb_key = evdev_key.checked_add(8)?;
+        let mut stack_buf = [0u8; 64];
+        let needed = unsafe {
+            (api.state_key_get_utf8)(
+                self.state,
+                xkb_key,
+                stack_buf.as_mut_ptr() as *mut c_char,
+                stack_buf.len(),
+            )
+        };
+        if needed <= 0 {
+            return None;
+        }
+        let needed_usize = needed as usize;
+        if needed_usize < stack_buf.len() {
+            return std::str::from_utf8(&stack_buf[..needed_usize])
+                .ok()
+                .map(str::to_string);
+        }
+        let mut heap_buf = vec![0u8; needed_usize + 1];
+        let written = unsafe {
+            (api.state_key_get_utf8)(
+                self.state,
+                xkb_key,
+                heap_buf.as_mut_ptr() as *mut c_char,
+                heap_buf.len(),
+            )
+        };
+        if written <= 0 {
+            return None;
+        }
+        let len = (written as usize).min(heap_buf.len());
+        std::str::from_utf8(&heap_buf[..len])
+            .ok()
+            .map(str::to_string)
+    }
+}
+
 #[derive(Default)]
 struct ProbeState {
     compositor: Option<wl_compositor::WlCompositor>,
@@ -72,6 +373,7 @@ struct ProbeState {
     pending_delete_after: u32,
     pending_commit_str: Option<String>,
     focused: bool,
+    suppress_ti_events: bool,
 
     text: String,
     cursor_chars: usize,
@@ -83,6 +385,7 @@ struct ProbeState {
     shift_depressed: bool,
     ctrl_depressed: bool,
     last_ctrl_s_seen: bool,
+    xkb: XkbKeymapDecoder,
 }
 
 impl ProbeState {
@@ -107,6 +410,16 @@ impl ProbeState {
             let end = self.byte_offset_for_char(self.cursor_chars);
             self.text.replace_range(start..end, "");
             self.cursor_chars -= 1;
+            self.anchor_chars = self.cursor_chars;
+        }
+    }
+
+    fn apply_delete_forward_one(&mut self) {
+        let char_len = self.text.chars().count();
+        if self.cursor_chars < char_len {
+            let start = self.byte_offset_for_char(self.cursor_chars);
+            let end = self.byte_offset_for_char(self.cursor_chars + 1);
+            self.text.replace_range(start..end, "");
             self.anchor_chars = self.cursor_chars;
         }
     }
@@ -344,9 +657,25 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for ProbeState {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            wl_keyboard::Event::Modifiers { mods_depressed, .. } => {
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd,
+                size,
+            } => {
+                state.xkb.load_keymap_fd(fd.as_raw_fd(), size);
+            }
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
                 state.shift_depressed = (mods_depressed & 1) != 0;
                 state.ctrl_depressed = (mods_depressed & 4) != 0;
+                state
+                    .xkb
+                    .update_modifiers(mods_depressed, mods_latched, mods_locked, group);
             }
             wl_keyboard::Event::Key {
                 key,
@@ -357,13 +686,33 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for ProbeState {
                     state.last_ctrl_s_seen = true;
                     return;
                 }
-                if key == 14 && !state.ctrl_depressed {
-                    state.apply_backspace_one();
-                    state.send_ti_state();
-                    return;
-                }
                 if !state.ctrl_depressed {
-                    if let Some(ch) = crate::wayland_vk::evdev_to_ascii(key, state.shift_depressed)
+                    let sym = state.xkb.key_sym(key);
+                    if key == 14 || sym == Some(XKB_KEY_BACKSPACE) {
+                        state.apply_backspace_one();
+                        state.send_ti_state();
+                        return;
+                    }
+                    if key == 111 || sym == Some(XKB_KEY_DELETE) {
+                        state.apply_delete_forward_one();
+                        state.send_ti_state();
+                        return;
+                    }
+                    if key == 105 || sym == Some(XKB_KEY_LEFT) {
+                        state.cursor_chars = state.cursor_chars.saturating_sub(1);
+                        state.anchor_chars = state.cursor_chars;
+                        state.send_ti_state();
+                        return;
+                    }
+                    if state.xkb.has_keymap() {
+                        if let Some(txt) = state.xkb.key_utf8(key) {
+                            if !txt.is_empty() && txt.chars().all(|c| c >= ' ' && c != '\x7f') {
+                                state.apply_commit_text(&txt);
+                                state.send_ti_state();
+                            }
+                        }
+                    } else if let Some(ch) =
+                        crate::wayland_vk::evdev_to_ascii(key, state.shift_depressed)
                     {
                         let mut buf = [0u8; 4];
                         state.apply_commit_text(ch.encode_utf8(&mut buf));
@@ -397,13 +746,22 @@ impl Dispatch<ZwpTextInputV3, ()> for ProbeState {
                 before_length,
                 after_length,
             } => {
+                if state.suppress_ti_events {
+                    return;
+                }
                 state.pending_delete_before = before_length;
                 state.pending_delete_after = after_length;
             }
             zwp_text_input_v3::Event::CommitString { text } => {
+                if state.suppress_ti_events {
+                    return;
+                }
                 state.pending_commit_str = text;
             }
             zwp_text_input_v3::Event::Done { serial } => {
+                if state.suppress_ti_events {
+                    return;
+                }
                 state.last_done_serial = serial;
                 let del_b = std::mem::take(&mut state.pending_delete_before);
                 let del_a = std::mem::take(&mut state.pending_delete_after);
@@ -413,7 +771,7 @@ impl Dispatch<ZwpTextInputV3, ()> for ProbeState {
                 if (del_b > 0 || del_a > 0)
                     && (serial == state.commit_serial
                         || !state.surrounding_enabled
-                        || serial.wrapping_add(4) >= state.commit_serial)
+                        || state.commit_serial.wrapping_sub(serial) <= 4)
                 {
                     state.apply_delete_surrounding(del_b, del_a);
                     del_applied = true;
@@ -556,6 +914,23 @@ impl ProbeOracle for TextInputV3Probe {
         surrounding_enabled: bool,
         drop_delete_surrounding: bool,
     ) -> Result<(), String> {
+        self.state.pending_commit_str = None;
+        self.state.pending_delete_before = 0;
+        self.state.pending_delete_after = 0;
+        self.state.last_resynced_done_serial = None;
+
+        if self.state.focused {
+            self.state.suppress_ti_events = true;
+            if let Some(ti) = &self.state.ti {
+                ti.disable();
+                ti.commit();
+                self.state.commit_serial = self.state.commit_serial.wrapping_add(1);
+            }
+            let rt = self.event_queue.roundtrip(&mut self.state);
+            self.state.suppress_ti_events = false;
+            rt.map_err(|e| format!("probe disable reset roundtrip failed: {e}"))?;
+        }
+
         self.state.text = text.to_string();
         self.state.cursor_chars = text.chars().count();
         self.state.anchor_chars = self.state.cursor_chars;
@@ -564,9 +939,10 @@ impl ProbeOracle for TextInputV3Probe {
         self.state.drop_delete_surrounding = drop_delete_surrounding;
         self.state.last_ctrl_s_seen = false;
         self.state.send_ti_state();
-        self.conn
-            .flush()
-            .map_err(|e| format!("probe reset flush failed: {e}"))
+        self.event_queue
+            .roundtrip(&mut self.state)
+            .map_err(|e| format!("probe reset roundtrip failed: {e}"))?;
+        Ok(())
     }
 
     fn move_cursor(&mut self, cursor_chars: usize) -> Result<(), String> {
@@ -804,5 +1180,98 @@ impl UnixJsonlProbeClient {
             .map_err(|e| format!("failed to read ProbeSnapshot: {e}"))?;
         serde_json::from_str::<ProbeSnapshot>(&resp)
             .map_err(|e| format!("invalid ProbeSnapshot JSON '{resp}': {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn memfd_with_nul_terminated(contents: &str) -> (OwnedFd, u32) {
+        let mut bytes = contents.as_bytes().to_vec();
+        bytes.push(0);
+        let fd = create_shm_buffer_fd(bytes.len()).expect("memfd_create failed");
+        let mut file = std::fs::File::from(fd);
+        file.write_all(&bytes).expect("write keymap memfd failed");
+        let size = bytes.len() as u32;
+        (file.into(), size)
+    }
+
+    #[test]
+    fn xkb_keymap_decoder_decodes_lotus_unicode_memfd_and_restores_us_layout() {
+        let mut decoder = XkbKeymapDecoder::default();
+        let lotus_keymap = r#"xkb_keymap {
+xkb_keycodes "lotus_virtual" {
+    minimum = 8;
+    maximum = 255;
+    <K00> = 10;
+    <K01> = 11;
+    <K02> = 12;
+    <BKSP> = 22;
+    <LEFT> = 113;
+    <DELE> = 119;
+};
+xkb_types "lotus_virtual" {
+    type "LOTUS_LITERAL" {
+        modifiers = Shift + Lock;
+        map[None] = Level1;
+        map[Shift] = Level1;
+        map[Lock] = Level1;
+        map[Shift+Lock] = Level1;
+        level_name[Level1] = "Base";
+    };
+    type "ONE_LEVEL" {
+        modifiers = None;
+        map[None] = Level1;
+        level_name[Level1] = "Any";
+    };
+};
+xkb_compatibility "minimal" {
+    interpret Any+AnyOf(all) { action = SetMods(modifiers=modMapMods,clearLocks); };
+};
+xkb_symbols "lotus_virtual" {
+    name[Group1] = "Lotus Virtual";
+    key <K00> { type="LOTUS_LITERAL", [ U1EBF ] };
+    key <K01> { type="LOTUS_LITERAL", [ U00E0 ] };
+    key <K02> { type="LOTUS_LITERAL", [ U0111 ] };
+    key <BKSP> { type="ONE_LEVEL", [ BackSpace ] };
+    key <LEFT> { type="ONE_LEVEL", [ Left ] };
+    key <DELE> { type="ONE_LEVEL", [ Delete ] };
+};
+};
+"#;
+        let (lotus_fd, lotus_size) = memfd_with_nul_terminated(lotus_keymap);
+        assert!(decoder.load_keymap_fd(lotus_fd.as_raw_fd(), lotus_size));
+        assert!(decoder.has_keymap());
+
+        decoder.update_modifiers(0, 0, 0, 0);
+        assert_eq!(decoder.key_utf8(2).as_deref(), Some("ế"));
+        assert_eq!(decoder.key_utf8(3).as_deref(), Some("à"));
+        assert_eq!(decoder.key_utf8(4).as_deref(), Some("đ"));
+
+        // Shift + Lock must stay at Level1 under LOTUS_LITERAL.
+        decoder.update_modifiers(1, 0, 2, 0);
+        assert_eq!(decoder.key_utf8(2).as_deref(), Some("ế"));
+        assert_eq!(decoder.key_utf8(3).as_deref(), Some("à"));
+        assert_eq!(decoder.key_utf8(4).as_deref(), Some("đ"));
+
+        assert_eq!(decoder.key_sym(14), Some(XKB_KEY_BACKSPACE));
+        assert_eq!(decoder.key_sym(105), Some(XKB_KEY_LEFT));
+        assert_eq!(decoder.key_sym(111), Some(XKB_KEY_DELETE));
+
+        // Unmapped keys must return None/empty rather than corrupt ASCII fallback.
+        assert!(decoder.key_utf8(119).is_none_or(|s| s.is_empty()));
+        assert!(decoder.key_utf8(42).is_none_or(|s| s.is_empty()));
+
+        // Restore compositor US layout.
+        let (us_fd, us_size) = memfd_with_nul_terminated(crate::wayland_vk::US_EVDEV_XKB_KEYMAP);
+        assert!(decoder.load_keymap_fd(us_fd.as_raw_fd(), us_size));
+        assert!(decoder.has_keymap());
+
+        decoder.update_modifiers(0, 0, 0, 0);
+        assert_eq!(decoder.key_utf8(30).as_deref(), Some("a"));
+
+        decoder.update_modifiers(1, 0, 0, 0);
+        assert_eq!(decoder.key_utf8(30).as_deref(), Some("A"));
     }
 }
