@@ -99,7 +99,7 @@ if [ -n "${NOTES_SOURCE_FILE}" ] && [ ! -f "${NOTES_SOURCE_FILE}" ]; then
     exit 1
 fi
 
-for cmd in git cargo cmake ctest zstd sha256sum makepkg gh; do
+for cmd in git cargo cmake ctest zstd sha256sum; do
     command -v "$cmd" >/dev/null 2>&1 || {
         echo "error: required command not found in PATH: $cmd" >&2
         exit 1
@@ -124,6 +124,12 @@ if [ -n "$(git -C "${ROOT}" status --porcelain --untracked-files=no)" ]; then
 fi
 
 if [ "${DRY_RUN}" -eq 0 ]; then
+    for cmd in makepkg gh; do
+        command -v "$cmd" >/dev/null 2>&1 || {
+            echo "error: required command not found in PATH: $cmd" >&2
+            exit 1
+        }
+    done
     if ! command -v docker >/dev/null 2>&1 && ! command -v podman >/dev/null 2>&1; then
         echo "error: portable container build requires docker or podman in PATH" >&2
         exit 1
@@ -228,22 +234,37 @@ cleanup() {
         if [ "${CREATED_COMMIT}" -eq 1 ]; then
             git -C "${ROOT}" reset --hard "${PRE_RELEASE_SHA}" >/dev/null 2>&1 || true
         elif [ "${MODIFIED_FILES}" -eq 1 ]; then
-            git -C "${ROOT}" checkout -- \
-                Cargo.toml \
-                Cargo.lock \
-                README.md \
-                adapters/fcitx5-smartkey/CMakeLists.txt \
-                adapters/ibus-smartkey/CMakeLists.txt \
-                adapters/android-fcitx5/app/src/main/cpp/CMakeLists.txt \
-                adapters/android-fcitx5/app/src/main/fcitx5/addon/smartkey.conf \
-                adapters/android-fcitx5/gradle.properties \
-                adapters/android-fcitx5/scripts/build-apk.sh \
-                crates/smartkey-ffi/include/smartkey.h \
-                crates/smartkey-gui/Cargo.toml \
-                crates/smartkey-gui/Cargo.lock \
-                packaging/arch/PKGBUILD \
-                packaging/arch/PKGBUILD-gui \
-                packaging/arch/PKGBUILD-ibus >/dev/null 2>&1 || true
+            local tracked_checkout=(
+                Cargo.toml
+                Cargo.lock
+                README.md
+                adapters/fcitx5-smartkey/CMakeLists.txt
+                adapters/android-fcitx5/app/src/main/cpp/CMakeLists.txt
+                adapters/android-fcitx5/app/src/main/fcitx5/addon/smartkey.conf
+                adapters/android-fcitx5/gradle.properties
+                adapters/android-fcitx5/scripts/build-apk.sh
+                crates/smartkey-ffi/include/smartkey.h
+                crates/smartkey-gui/Cargo.toml
+                crates/smartkey-gui/Cargo.lock
+                packaging/arch/PKGBUILD
+                packaging/arch/PKGBUILD-gui
+            )
+            local optional_ibus_file
+            for optional_ibus_file in adapters/ibus-smartkey/CMakeLists.txt packaging/arch/PKGBUILD-ibus; do
+                if git -C "${ROOT}" ls-files --error-unmatch "${optional_ibus_file}" >/dev/null 2>&1; then
+                    tracked_checkout+=("${optional_ibus_file}")
+                elif [ -f "${ROOT}/${optional_ibus_file}" ]; then
+                    case "${optional_ibus_file}" in
+                        adapters/ibus-smartkey/CMakeLists.txt)
+                            sed -i "s/^project(ibus-smartkey VERSION [^ ]* LANGUAGES CXX)/project(ibus-smartkey VERSION ${CURRENT_VER} LANGUAGES CXX)/" "${ROOT}/${optional_ibus_file}" || true
+                            ;;
+                        packaging/arch/PKGBUILD-ibus)
+                            sed -i -e "s/^pkgver=.*/pkgver=${CURRENT_VER}/" -e "s/^pkgrel=.*/pkgrel=1/" "${ROOT}/${optional_ibus_file}" || true
+                            ;;
+                    esac
+                fi
+            done
+            git -C "${ROOT}" checkout -- "${tracked_checkout[@]}" >/dev/null 2>&1 || true
         fi
     fi
 }

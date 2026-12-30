@@ -14,14 +14,14 @@ sha256sums=('SKIP')
 prepare() {
     cd "$pkgbase-$pkgver"
     export PATH="$HOME/.cargo/bin:$PATH"
-    export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-stable}
+    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
     cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
     cd "$pkgbase-$pkgver"
     export PATH="$HOME/.cargo/bin:$PATH"
-    export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-stable}
+    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
     export CARGO_TARGET_DIR="$PWD/target"
     cargo build --frozen --release --no-default-features -p smartkey-cli --bin smartkey
     cmake -B build -S adapters/fcitx5-smartkey \
@@ -35,7 +35,7 @@ build() {
 check() {
     cd "$pkgbase-$pkgver"
     export PATH="$HOME/.cargo/bin:$PATH"
-    export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-stable}
+    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
     export CARGO_TARGET_DIR="$PWD/target"
     cargo test --frozen --workspace
     ctest --test-dir build --output-on-failure

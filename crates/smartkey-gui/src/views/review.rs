@@ -566,6 +566,12 @@ fn view_changes(app: &App) -> Element<'_, Message> {
                 !e.inverse_ops.is_empty()
             };
 
+        let lock_tooltip_active = s.parse_locked || superseded;
+        let lock_tooltip_msg = if s.parse_locked {
+            "Fix rules.toml syntax error to unlock edits"
+        } else {
+            "Superseded by a newer change"
+        };
         let toggle_btn = maybe_locked_tooltip(
             p,
             button(
@@ -580,8 +586,8 @@ fn view_changes(app: &App) -> Element<'_, Message> {
             .style(ghost_button_style(p))
             .on_press_maybe(can_toggle.then_some(Message::ToggleHistoryEntry(e.id)))
             .into(),
-            superseded,
-            "Superseded by a newer change",
+            lock_tooltip_active,
+            lock_tooltip_msg,
         );
 
         let jump_summary = button(

@@ -3,7 +3,8 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -159,10 +160,7 @@ fn cmd_status(args: &[String]) -> CliResult {
             }
             "--dir" => {
                 i += 1;
-                let p = args
-                    .get(i)
-                    .ok_or_else(|| CliError::Usage("--dir requires a path".to_string()))?;
-                dir = PathBuf::from(p);
+                dir = parse_non_empty_path_arg("--dir", args.get(i))?;
             }
             "--json" => {
                 as_json = true;
@@ -262,7 +260,7 @@ fn cmd_status(args: &[String]) -> CliResult {
                 "Preedit (warning: vi-lotus bridge is inactive in Preedit mode; use Surrounding Text or Uinput)"
                     .to_string()
             } else if cfg.mode == "Uinput (Super Smooth)" && is_wayland_session() {
-                if c.enabled && c.vi_lotus_enabled {
+                if c.vi_lotus_enabled {
                     if cfg.prefer_virtual_keyboard {
                         "Uinput (Super Smooth) | Wayland 0ms pacer=active (5ms)".to_string()
                     } else {
@@ -270,7 +268,7 @@ fn cmd_status(args: &[String]) -> CliResult {
                             .to_string()
                     }
                 } else {
-                    "Uinput (Super Smooth) (warning: enable SmartKey or use Surrounding Text / Uinput (Smooth) to avoid 0ms wireless key-roll races)"
+                    "Uinput (Super Smooth) (warning: enable vi-lotus via `smartkey plugin enable vi-lotus` or use Surrounding Text / Uinput (Smooth) to avoid 0ms wireless key-roll races)"
                         .to_string()
                 }
             } else {
@@ -404,10 +402,7 @@ fn cmd_set_enabled(args: &[String], mode: Option<bool>) -> CliResult {
             }
             "--dir" => {
                 i += 1;
-                let p = args
-                    .get(i)
-                    .ok_or_else(|| CliError::Usage("--dir requires a path".to_string()))?;
-                dir = PathBuf::from(p);
+                dir = parse_non_empty_path_arg("--dir", args.get(i))?;
             }
             other => {
                 return Err(CliError::Usage(format!(
@@ -472,7 +467,7 @@ fn cmd_reload(args: &[String]) -> CliResult {
     #[cfg(not(windows))]
     {
         if notify_fcitx5_reload() {
-            println!("Reloaded Fcitx5 SmartKey configuration.");
+            println!("Reloaded SmartKey configuration.");
             Ok(())
         } else {
             Err(CliError::Runtime(
@@ -500,10 +495,7 @@ fn cmd_init(args: &[String]) -> CliResult {
             }
             "--dir" => {
                 i += 1;
-                let p = args
-                    .get(i)
-                    .ok_or_else(|| CliError::Usage("--dir requires a path".to_string()))?;
-                dir = PathBuf::from(p);
+                dir = parse_non_empty_path_arg("--dir", args.get(i))?;
             }
             "--preset" => {
                 i += 1;
@@ -535,10 +527,16 @@ fn cmd_init(args: &[String]) -> CliResult {
             rules_path.display()
         )));
     }
-    if force && rules_path.exists() {
-        fs::remove_file(&rules_path).map_err(|e| CliError::Runtime(e.to_string()))?;
+    if force {
+        let _ = RuleStore::overwrite_with_preset(
+            rules_path.clone(),
+            dir.join("learner_state.json"),
+            preset,
+        )
+        .map_err(|e| CliError::Runtime(e.to_string()))?;
+    } else {
+        let _ = load_rule_store_mut(&dir, preset)?;
     }
-    let _ = load_rule_store_mut(&dir, preset)?;
     let _ = notify_fcitx5_reload();
     println!(
         "Initialized SmartKey rules ({preset:?}) at {}",
@@ -553,6 +551,19 @@ fn map_store_err(err: io::Error) -> CliError {
     } else {
         CliError::Runtime(err.to_string())
     }
+}
+
+pub(crate) fn parse_non_empty_path_arg(
+    flag: &str,
+    raw: Option<&String>,
+) -> Result<PathBuf, CliError> {
+    let Some(val) = raw else {
+        return Err(CliError::Usage(format!("{flag} requires a path")));
+    };
+    if val.trim().is_empty() {
+        return Err(CliError::Usage(format!("{flag} path cannot be empty")));
+    }
+    Ok(PathBuf::from(val))
 }
 
 fn parse_lang_arg(raw: &str) -> Result<LangId, CliError> {
@@ -861,10 +872,7 @@ fn cmd_rules(args: &[String]) -> CliResult {
             }
             "--dir" => {
                 i += 1;
-                let p = args
-                    .get(i)
-                    .ok_or_else(|| CliError::Usage("--dir requires a path".to_string()))?;
-                dir = PathBuf::from(p);
+                dir = parse_non_empty_path_arg("--dir", args.get(i))?;
             }
             "--lang" | "-l" => {
                 i += 1;
@@ -1226,10 +1234,9 @@ fn cmd_rules(args: &[String]) -> CliResult {
                 store.learning_config(),
                 smartkey_core::event_log::current_epoch_ms(),
             );
-            staged.retain(|e| {
-                e.queue != "telex_passthrough"
-                    || !store.compiled().telex_passthrough.contains(&e.key)
-            });
+            let active =
+                smartkey_ui::ops::build_active_rule_keys(&smartkey_ui::ops::collect_rules(&store));
+            staged.retain(|e| !smartkey_ui::ops::staged_already_active(e.queue, &e.key, &active));
             let rules_path = dir.join("rules.toml");
             if as_json {
                 let payload = StagedJson {
@@ -1266,8 +1273,14 @@ fn cmd_rules(args: &[String]) -> CliResult {
             }
             let rules_path = dir.join("rules.toml");
             let state_path = dir.join("learner_state.json");
-            let mut store = RuleStore::load_or_init(rules_path, state_path, Preset::Balanced)
-                .map_err(map_store_err)?;
+            let mut store = if dry_run {
+                RuleStore::load_readonly_or_default(rules_path, state_path, Preset::Balanced)
+                    .map_err(map_store_err)?
+                    .0
+            } else {
+                RuleStore::load_or_init(rules_path, state_path, Preset::Balanced)
+                    .map_err(map_store_err)?
+            };
             let now_ms = current_epoch_ms();
             let opts = PruneOptions {
                 older_than_ms,
@@ -1309,7 +1322,7 @@ fn cmd_rules(args: &[String]) -> CliResult {
         "add" => {
             let Some(&kind) = pos.get(1) else {
                 return Err(CliError::Usage(
-                    "usage: smartkey rules add <fix|context|snippet|word|block|passthrough> ..."
+                    "usage: smartkey rules add <fix|context|snippet|word|pin|block|passthrough> ..."
                         .to_string(),
                 ));
             };
@@ -1621,10 +1634,7 @@ fn cmd_config(args: &[String]) -> CliResult {
             }
             "--dir" => {
                 i += 1;
-                let p = args
-                    .get(i)
-                    .ok_or_else(|| CliError::Usage("--dir requires a path".to_string()))?;
-                dir = PathBuf::from(p);
+                dir = parse_non_empty_path_arg("--dir", args.get(i))?;
             }
             "--json" => {
                 as_json = true;
@@ -2123,6 +2133,7 @@ fn cmd_log(args: &[String]) -> CliResult {
     let mut dir = default_config_dir();
     let mut log_dir: Option<PathBuf> = None;
     let mut limit: usize = 50;
+    let mut limit_set = false;
     let mut clear = false;
     let mut as_json = false;
     let mut today = false;
@@ -2147,17 +2158,11 @@ fn cmd_log(args: &[String]) -> CliResult {
             }
             "--dir" => {
                 i += 1;
-                let p = args
-                    .get(i)
-                    .ok_or_else(|| CliError::Usage("--dir requires a path".to_string()))?;
-                dir = PathBuf::from(p);
+                dir = parse_non_empty_path_arg("--dir", args.get(i))?;
             }
             "--log-dir" => {
                 i += 1;
-                let p = args
-                    .get(i)
-                    .ok_or_else(|| CliError::Usage("--log-dir requires a path".to_string()))?;
-                log_dir = Some(PathBuf::from(p));
+                log_dir = Some(parse_non_empty_path_arg("--log-dir", args.get(i))?);
             }
             "--limit" | "-n" => {
                 i += 1;
@@ -2167,6 +2172,7 @@ fn cmd_log(args: &[String]) -> CliResult {
                 limit = raw.parse::<usize>().map_err(|_| {
                     CliError::Usage(format!("invalid --limit {raw:?} (expected integer)"))
                 })?;
+                limit_set = true;
             }
             "--since" => {
                 i += 1;
@@ -2226,6 +2232,21 @@ fn cmd_log(args: &[String]) -> CliResult {
         .clone()
         .unwrap_or_else(smartkey_core::default_state_log_dir);
     let expected_state_path = dir.join("learner_state.json");
+
+    if clear
+        && (today
+            || yesterday
+            || since_raw.is_some()
+            || grep_pat.is_some()
+            || as_json
+            || limit_set
+            || !matches!(filter, LogFilter::All))
+    {
+        return Err(CliError::Usage(
+            "--clear wipes all diagnostic logs and cannot be combined with query or filter flags"
+                .to_string(),
+        ));
+    }
 
     if clear {
         if expected_state_path.exists() || dir.join("rules.toml").exists() {
@@ -2610,10 +2631,17 @@ fn query_trace_tail(
             }
         }
         let f = fs::File::open(&file.path).map_err(|e| CliError::Runtime(e.to_string()))?;
-        let reader = io::BufReader::new(f);
-        for line_res in reader.lines() {
-            let Ok(raw_line) = line_res else {
-                break;
+        let mut reader = io::BufReader::new(f);
+        let mut line_buf = Vec::new();
+        loop {
+            line_buf.clear();
+            match reader.read_until(b'\n', &mut line_buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            let Ok(raw_line) = std::str::from_utf8(&line_buf) else {
+                continue;
             };
             let trimmed = raw_line.trim();
             if trimmed.is_empty() {
@@ -2710,17 +2738,11 @@ fn cmd_trace(args: &[String]) -> CliResult {
             }
             "--dir" => {
                 i += 1;
-                let p = args
-                    .get(i)
-                    .ok_or_else(|| CliError::Usage("--dir requires a path".to_string()))?;
-                dir = PathBuf::from(p);
+                dir = parse_non_empty_path_arg("--dir", args.get(i))?;
             }
             "--log-dir" => {
                 i += 1;
-                let p = args
-                    .get(i)
-                    .ok_or_else(|| CliError::Usage("--log-dir requires a path".to_string()))?;
-                log_dir = Some(PathBuf::from(p));
+                log_dir = Some(parse_non_empty_path_arg("--log-dir", args.get(i))?);
             }
             "--limit" | "-n" => {
                 i += 1;
@@ -3066,17 +3088,14 @@ fn cmd_explain(args: &[String]) -> CliResult {
             }
             "--dir" => {
                 i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| CliError::Usage("--dir requires a path".to_string()))?;
-                dir = Some(PathBuf::from(raw));
+                dir = Some(parse_non_empty_path_arg("--dir", args.get(i))?);
             }
             "--sentence-start" => {
                 sentence_start = true;
             }
             other if other.starts_with('-') => {
                 return Err(CliError::Usage(format!(
-                    "unknown flag {other} (usage: smartkey explain [--json] [--lang en|vi] [--prev <word>] [--punct <char>] [--dialect mixed|us|gb] [--dir <path>] [--sentence-start] <token>)"
+                    "unknown flag {other} (usage: smartkey explain [--json] [--lang <code>] [--prev <word>] [--punct <char>] [--dialect mixed|us|gb] [--dir <path>] [--sentence-start] <token>)"
                 )));
             }
             other => {
@@ -3093,7 +3112,7 @@ fn cmd_explain(args: &[String]) -> CliResult {
 
     let Some(tok) = token else {
         return Err(CliError::Usage(
-            "usage: smartkey explain [--json] [--lang en|vi] [--prev <word>] [--punct <char>] [--dialect mixed|us|gb] [--dir <path>] [--sentence-start] <token>"
+            "usage: smartkey explain [--json] [--lang <code>] [--prev <word>] [--punct <char>] [--dialect mixed|us|gb] [--dir <path>] [--sentence-start] <token>"
                 .to_string(),
         ));
     };
@@ -3188,12 +3207,141 @@ fn tier_label(tier: PackTier) -> &'static str {
     }
 }
 
+static STAGED_DICT_NONCE: AtomicU64 = AtomicU64::new(1);
+
+struct StagedFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagedFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagedFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn allocate_staged_dict_file(
+    user_dir: &Path,
+    lang: &str,
+) -> Result<(PathBuf, fs::File, StagedFileGuard), CliError> {
+    let pid = std::process::id();
+    let mut last_err = None;
+    for _ in 0..16 {
+        let nonce = STAGED_DICT_NONCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = user_dir.join(format!(".{lang}.skdict.tmp.{pid}.{nonce}"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                let guard = StagedFileGuard::new(candidate.clone());
+                return Ok((candidate, file, guard));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(CliError::Runtime(e.to_string())),
+        }
+    }
+    Err(CliError::Runtime(
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "failed to allocate staged dictionary file".to_string()),
+    ))
+}
+
+fn ensure_regular_non_symlink(path: &Path) -> Result<(), CliError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| CliError::Runtime(e.to_string()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CliError::Runtime(format!(
+            "staged dictionary path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn download_url_to_staged_file(url: &str, staged_file: &mut fs::File) -> Result<(), CliError> {
+    let stdout_file = staged_file
+        .try_clone()
+        .map_err(|e| CliError::Runtime(e.to_string()))?;
+    let status = Command::new("curl")
+        .args(["-fsSL", url])
+        .stdout(Stdio::from(stdout_file))
+        .status()
+        .map_err(|e| CliError::Runtime(format!("failed to run curl: {e}")))?;
+    if !status.success() {
+        return Err(CliError::Runtime(format!(
+            "curl download failed with status {status}"
+        )));
+    }
+    staged_file
+        .sync_all()
+        .map_err(|e| CliError::Runtime(e.to_string()))?;
+    Ok(())
+}
+
+fn install_skdict_from_source(
+    user_dir: &Path,
+    lang: &str,
+    source: &str,
+) -> Result<(PackHeader, PathBuf), CliError> {
+    fs::create_dir_all(user_dir).map_err(|e| CliError::Runtime(e.to_string()))?;
+    let target_path = user_dir.join(format!("{lang}.skdict"));
+    let (staged_path, mut staged_file, mut guard) = allocate_staged_dict_file(user_dir, lang)?;
+
+    if source.starts_with("http://") || source.starts_with("https://") {
+        println!("Downloading {source}...");
+        download_url_to_staged_file(source, &mut staged_file)?;
+        drop(staged_file);
+        ensure_regular_non_symlink(&staged_path)?;
+    } else {
+        let src_path = PathBuf::from(source);
+        if !src_path.exists() {
+            return Err(CliError::Runtime(format!(
+                "source file does not exist: {}",
+                src_path.display()
+            )));
+        }
+        let mut src_file =
+            fs::File::open(&src_path).map_err(|e| CliError::Runtime(e.to_string()))?;
+        io::copy(&mut src_file, &mut staged_file).map_err(|e| CliError::Runtime(e.to_string()))?;
+        staged_file
+            .sync_all()
+            .map_err(|e| CliError::Runtime(e.to_string()))?;
+        drop(staged_file);
+    }
+
+    let hdr = validate_and_install_skdict(&staged_path, &target_path, lang)?;
+    guard.disarm();
+    Ok((hdr, target_path))
+}
+
 fn validate_and_install_skdict(
     staged_path: &Path,
     target_path: &Path,
     expected_lang: &str,
 ) -> Result<PackHeader, CliError> {
-    let bytes = fs::read(staged_path).map_err(|e| CliError::Runtime(e.to_string()))?;
+    let bytes = fs::read(staged_path).map_err(|e| {
+        let _ = fs::remove_file(staged_path);
+        CliError::Runtime(e.to_string())
+    })?;
     let lex = match PackLexicon::from_owned_bytes(bytes) {
         Ok(lex) => lex,
         Err(err) => {
@@ -3442,20 +3590,21 @@ fn validate_dict_lang(lang: &str) -> Result<&str, CliError> {
 }
 
 fn cmd_dict(args: &[String]) -> CliResult {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "USAGE:\n  smartkey dict [list [-v|--verbose] [--json]|dir|install <lang> <path_or_url>|remove <lang>|update [lang]]\n  Alias: dicts\n\n\
+             Inspect, install, update, or remove modular .skdict language dictionary packs."
+        );
+        return Ok(());
+    }
     match args.first().map(String::as_str) {
-        Some("--help" | "-h") => {
-            println!(
-                "USAGE:\n  smartkey dict [list [-v|--verbose] [--json]|dir|install <lang> <path_or_url>|remove <lang>|update [lang]]\n  Alias: dicts\n\n\
-                 Inspect, install, update, or remove modular .skdict language dictionary packs."
-            );
-            Ok(())
-        }
         Some("list" | "ls") | Some("--json" | "-v" | "--verbose") | None => {
-            let skip_n = usize::from(matches!(args.first().map(String::as_str), Some("list" | "ls")));
+            let mut saw_list = false;
             let mut verbose = false;
             let mut as_json = false;
-            for arg in args.iter().skip(skip_n) {
+            for arg in args {
                 match arg.as_str() {
+                    "list" | "ls" if !saw_list => saw_list = true,
                     "-v" | "--verbose" => verbose = true,
                     "--json" => as_json = true,
                     other => {
@@ -3542,35 +3691,7 @@ fn cmd_dict(args: &[String]) -> CliResult {
             let lang = validate_dict_lang(&args[1])?;
             let source = &args[2];
             let user_dir = smartkey_core::default_user_dict_dir();
-            fs::create_dir_all(&user_dir).map_err(|e| CliError::Runtime(e.to_string()))?;
-            let target_path = user_dir.join(format!("{lang}.skdict"));
-            let staged_path =
-                user_dir.join(format!(".{lang}.skdict.tmp.{}", std::process::id()));
-
-            if source.starts_with("http://") || source.starts_with("https://") {
-                println!("Downloading {source}...");
-                let status = Command::new("curl")
-                    .args(["-fsSL", source, "-o", staged_path.to_str().unwrap()])
-                    .status()
-                    .map_err(|e| CliError::Runtime(format!("failed to run curl: {e}")))?;
-                if !status.success() {
-                    let _ = fs::remove_file(&staged_path);
-                    return Err(CliError::Runtime(format!(
-                        "curl download failed with status {status}"
-                    )));
-                }
-            } else {
-                let src_path = PathBuf::from(source);
-                if !src_path.exists() {
-                    return Err(CliError::Runtime(format!(
-                        "source file does not exist: {}",
-                        src_path.display()
-                    )));
-                }
-                fs::copy(&src_path, &staged_path).map_err(|e| CliError::Runtime(e.to_string()))?;
-            }
-
-            let hdr = validate_and_install_skdict(&staged_path, &target_path, lang)?;
+            let (hdr, target_path) = install_skdict_from_source(&user_dir, lang, source)?;
 
             let reloaded = notify_fcitx5_reload();
             println!(
@@ -3632,15 +3753,14 @@ fn cmd_dict(args: &[String]) -> CliResult {
             let user_dir = smartkey_core::default_user_dict_dir();
             fs::create_dir_all(&user_dir).map_err(|e| CliError::Runtime(e.to_string()))?;
             let target_path = user_dir.join(format!("{lang}.skdict"));
-            let staged_path =
-                user_dir.join(format!(".{lang}.skdict.tmp.{}", std::process::id()));
-
-            let status = Command::new("curl")
-                .args(["-fsSL", &url, "-o", staged_path.to_str().unwrap()])
-                .status();
-            match status {
-                Ok(s) if s.success() => {
+            let (staged_path, mut staged_file, mut guard) =
+                allocate_staged_dict_file(&user_dir, lang)?;
+            match download_url_to_staged_file(&url, &mut staged_file) {
+                Ok(()) => {
+                    drop(staged_file);
+                    ensure_regular_non_symlink(&staged_path)?;
                     let hdr = validate_and_install_skdict(&staged_path, &target_path, lang)?;
+                    guard.disarm();
                     let reloaded = notify_fcitx5_reload();
                     println!(
                         "Updated {lang}.skdict (v{}.{}.{}, tier={}, variants=[{}]) at {} ({})",
@@ -3658,8 +3778,8 @@ fn cmd_dict(args: &[String]) -> CliResult {
                     );
                     Ok(())
                 }
-                _ => {
-                    let _ = fs::remove_file(&staged_path);
+                Err(_) => {
+                    drop(staged_file);
                     Err(CliError::Runtime(format!(
                         "could not download from {url} (you can manually place {lang}.skdict in {})",
                         user_dir.display()
@@ -3768,10 +3888,7 @@ fn cmd_plugin(args: &[String]) -> CliResult {
             }
             "--dir" => {
                 i += 1;
-                let p = args
-                    .get(i)
-                    .ok_or_else(|| CliError::Usage("--dir requires a path".to_string()))?;
-                dir = PathBuf::from(p);
+                dir = parse_non_empty_path_arg("--dir", args.get(i))?;
             }
             other if other.starts_with('-') => {
                 return Err(CliError::Usage(format!(
@@ -3965,10 +4082,7 @@ fn cmd_app(args: &[String]) -> CliResult {
             }
             "--dir" => {
                 i += 1;
-                let p = args
-                    .get(i)
-                    .ok_or_else(|| CliError::Usage("--dir requires a path".to_string()))?;
-                dir = PathBuf::from(p);
+                dir = parse_non_empty_path_arg("--dir", args.get(i))?;
             }
             other if other.starts_with('-') => {
                 return Err(CliError::Usage(format!(
@@ -4168,6 +4282,16 @@ fn cmd_app(args: &[String]) -> CliResult {
     }
 }
 
+fn utf8_lead_width(b0: u8) -> Option<usize> {
+    match b0 {
+        0x00..=0x7F => Some(1),
+        0xC2..=0xDF => Some(2),
+        0xE0..=0xEF => Some(3),
+        0xF0..=0xF4 => Some(4),
+        _ => None,
+    }
+}
+
 fn cmd_repl(args: &[String]) -> CliResult {
     let mut dir = default_config_dir();
     let mut in_memory = false;
@@ -4185,10 +4309,7 @@ fn cmd_repl(args: &[String]) -> CliResult {
             }
             "--dir" => {
                 i += 1;
-                let p = args
-                    .get(i)
-                    .ok_or_else(|| CliError::Usage("--dir requires a path".to_string()))?;
-                dir = PathBuf::from(p);
+                dir = parse_non_empty_path_arg("--dir", args.get(i))?;
             }
             "--in-memory" => {
                 in_memory = true;
@@ -4198,10 +4319,7 @@ fn cmd_repl(args: &[String]) -> CliResult {
                 let raw = args
                     .get(i)
                     .ok_or_else(|| CliError::Usage("--lang requires an id (en|vi)".to_string()))?;
-                lang = match raw.as_str() {
-                    "vi" | "vi-lotus" | "vi_lotus" | "lotus" => LangId::vi(),
-                    other => LangId(other.to_string()),
-                };
+                lang = parse_lang_arg(raw)?;
             }
             other => {
                 return Err(CliError::Usage(format!(
@@ -4275,14 +4393,8 @@ fn cmd_repl(args: &[String]) -> CliResult {
         } else if b0 == b'\t' {
             KeyInput::Tab
         } else {
-            let width = if b0 < 0x80 {
-                1
-            } else if (b0 & 0xE0) == 0xC0 {
-                2
-            } else if (b0 & 0xF0) == 0xE0 {
-                3
-            } else {
-                4
+            let Some(width) = utf8_lead_width(b0) else {
+                continue;
             };
             if width > 1 {
                 stdin
@@ -4358,10 +4470,7 @@ fn cmd_install(args: &[String]) -> CliResult {
             }
             "--dir" => {
                 i += 1;
-                let p = args
-                    .get(i)
-                    .ok_or_else(|| CliError::Usage("--dir requires a path".to_string()))?;
-                dir = PathBuf::from(p);
+                dir = parse_non_empty_path_arg("--dir", args.get(i))?;
             }
             "--user" => {
                 user_only = true;
@@ -4420,7 +4529,21 @@ fn cmd_install(args: &[String]) -> CliResult {
             if let Some(ref sys_dir) = machine_install_dir {
                 if fs::create_dir_all(sys_dir).is_ok() {
                     let test_dll = sys_dir.join("smartkey_tsf.dll");
-                    if fs::copy(&src_dll, &test_dll).is_ok() {
+                    let writable = if src_dll == test_dll {
+                        let probe = sys_dir.join(format!(".smartkey_write_probe.{}", std::process::id()));
+                        let ok = fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&probe)
+                            .is_ok();
+                        if ok {
+                            let _ = fs::remove_file(&probe);
+                        }
+                        ok
+                    } else {
+                        fs::copy(&src_dll, &test_dll).is_ok()
+                    };
+                    if writable {
                         sys_dir.clone()
                     } else {
                         use_hkcu = true;
@@ -4625,11 +4748,9 @@ fn cmd_setup(args: &[String]) -> CliResult {
             "--dir" | "--log-dir" => {
                 let flag = &args[i];
                 i += 1;
-                let Some(val) = args.get(i) else {
-                    return Err(CliError::Usage(format!("{flag} requires a path")));
-                };
+                let val = parse_non_empty_path_arg(flag, args.get(i))?;
                 extra_args.push(flag.clone());
-                extra_args.push(val.clone());
+                extra_args.push(val.to_string_lossy().into_owned());
             }
             other => {
                 return Err(CliError::Usage(format!(
@@ -5199,6 +5320,27 @@ mod tests {
             Err(CliError::Usage(_))
         ));
 
+        // Combining `--clear` with query/filter flags must fail without deleting logs.
+        assert!(matches!(
+            run_cli(&vec_args(&[
+                "log",
+                "--today",
+                "--clear",
+                "--dir",
+                cfg_str,
+                "--log-dir",
+                log_str
+            ])),
+            Err(CliError::Usage(_))
+        ));
+        assert_eq!(
+            EventLog::read_records_in_range(&log_dir, None, None)
+                .unwrap()
+                .len(),
+            2,
+            "rejected `log --today --clear` must not delete logs"
+        );
+
         // `--clear` must delete durable `events-*.jsonl` files too!
         assert_eq!(
             run_cli(&vec_args(&[
@@ -5218,6 +5360,21 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn utf8_lead_width_rejects_continuation_and_overlong_bytes() {
+        assert_eq!(utf8_lead_width(b'a'), Some(1));
+        assert_eq!(utf8_lead_width(0x7F), Some(1));
+        assert_eq!(utf8_lead_width(0xC2), Some(2));
+        assert_eq!(utf8_lead_width(0xDF), Some(2));
+        assert_eq!(utf8_lead_width(0xE0), Some(3));
+        assert_eq!(utf8_lead_width(0xEF), Some(3));
+        assert_eq!(utf8_lead_width(0xF0), Some(4));
+        assert_eq!(utf8_lead_width(0xF4), Some(4));
+        for invalid in [0x80u8, 0xBF, 0xC0, 0xC1, 0xF5, 0xFF] {
+            assert_eq!(utf8_lead_width(invalid), None, "byte {invalid:#x}");
+        }
     }
 
     #[test]
@@ -5657,6 +5814,7 @@ mod tests {
             Ok(())
         );
         assert_eq!(run_cli(&vec_args(&["plugin", "--json", "--dir", dir_str])), Ok(()));
+        assert_eq!(run_cli(&vec_args(&["dict", "install", "--help"])), Ok(()));
         assert!(matches!(
             run_cli(&vec_args(&["plugin", "enable", "--json", "--dir", dir_str])),
             Err(CliError::Usage(_))
@@ -5812,5 +5970,113 @@ mod tests {
 
         let fallback_plan = plan_setup_launch(|_| None, &tui_exe, &[]);
         assert_eq!(fallback_plan, SetupLaunch::FallbackNotify);
+    }
+
+    #[test]
+    fn rules_prune_dry_run_creates_no_files_in_empty_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "smartkey_prune_dry_{}_{}",
+            std::process::id(),
+            current_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let args = vec![
+            "prune".to_string(),
+            "--dry-run".to_string(),
+            "--dir".to_string(),
+            dir.to_string_lossy().into_owned(),
+        ];
+        cmd_rules(&args).expect("dry-run prune should succeed");
+        assert!(!dir.exists(), "dry-run prune must not create config dir or files");
+    }
+
+    #[test]
+    fn trace_tail_skips_invalid_utf8_and_dict_install_cleans_staged_and_init_force_overwrites() {
+        let dir = env::temp_dir().join(format!(
+            "smartkey_cycle7_cli_{}_{}",
+            std::process::id(),
+            current_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. query_trace_tail skips corrupt non-UTF-8 line mid-file.
+        let log_dir = dir.join("logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        let trace_file = log_dir.join("trace-2026-11-18.jsonl");
+        let mut content = Vec::new();
+        content.extend_from_slice(
+            br#"{"v":1,"ts_ms":1794960000100,"mono_ms":100,"dt_ms":0,"ic":1,"app":"zen","fe":"wayland_v2","im":"en","ev":"pre_key","out":"pass","s0":"Idle","s1":"Composing(a)"}"#,
+        );
+        content.extend_from_slice(b"\n{\"bad\":\xff\xfe}\n");
+        content.extend_from_slice(
+            br#"{"v":1,"ts_ms":1794960000200,"mono_ms":200,"dt_ms":100,"ic":1,"app":"zen","fe":"wayland_v2","im":"en","ev":"pre_key","out":"pass","s0":"Composing(a)","s1":"Composing(ab)"}"#,
+        );
+        content.push(b'\n');
+        fs::write(&trace_file, &content).unwrap();
+        let (tot, rows) = query_trace_tail(&log_dir, None, None, None, None, true, 10).unwrap();
+        assert_eq!(tot, 2);
+        assert_eq!(rows.len(), 2);
+
+        // 2. install_skdict_from_source rejects corrupt local file and leaves zero `.skdict.tmp.*`.
+        let user_dir = dir.join("dicts");
+        let bad_src = dir.join("bad.skdict");
+        fs::write(&bad_src, b"not a valid skdict").unwrap();
+        assert!(install_skdict_from_source(&user_dir, "en", bad_src.to_str().unwrap()).is_err());
+        let leftovers: Vec<_> = fs::read_dir(&user_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".skdict.tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover staged files: {leftovers:?}");
+
+        // 3. cmd_init --force atomically overwrites customized rules.toml with fresh preset.
+        let cfg_dir = dir.join("cfg");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let rules_path = cfg_dir.join("rules.toml");
+        fs::write(&rules_path, "[settings\nbroken = true\n").unwrap();
+        run_cli(&vec_args(&[
+            "init",
+            "--preset",
+            "developer_strict",
+            "--dir",
+            cfg_dir.to_str().unwrap(),
+            "--force",
+        ]))
+        .expect("init --force should succeed");
+        assert_eq!(
+            fs::read_to_string(&rules_path).unwrap(),
+            Preset::DeveloperStrict.initial_toml()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_rejects_empty_dir_flags_accepts_dict_json_list_and_validates_repl_lang() {
+        assert!(matches!(
+            run_cli(&vec_args(&["status", "--dir", ""])),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            run_cli(&vec_args(&["log", "--log-dir", "   "])),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            run_cli(&vec_args(&["setup", "--dir", ""])),
+            Err(CliError::Usage(_))
+        ));
+        assert_eq!(run_cli(&vec_args(&["dict", "--json", "list"])), Ok(()));
+        assert!(matches!(
+            run_cli(&vec_args(&["dict", "list", "list"])),
+            Err(CliError::Usage(_))
+        ));
+        assert_eq!(parse_lang_arg("en_US").unwrap(), LangId::en());
+        assert_eq!(parse_lang_arg("en_GB").unwrap(), LangId::en());
+        assert!(matches!(
+            run_cli(&vec_args(&["repl", "--lang", "", "--in-memory"])),
+            Err(CliError::Usage(_))
+        ));
     }
 }

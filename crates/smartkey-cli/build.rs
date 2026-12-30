@@ -57,8 +57,17 @@ fn main() {
     println!("cargo:rustc-env=SMARTKEY_GIT_VERSION={desc}");
 
     if let Some(git_dir) = root.as_deref().and_then(resolve_git_dir) {
+        let head_ref = fs::read_to_string(git_dir.join("HEAD"))
+            .ok()
+            .and_then(|s| s.trim().strip_prefix("ref: ").map(str::to_string));
         for rel in ["HEAD", "index", "logs/HEAD", "packed-refs", "refs/tags"] {
             let p = git_dir.join(rel);
+            if p.exists() {
+                println!("cargo:rerun-if-changed={}", p.display());
+            }
+        }
+        if let Some(ref sym) = head_ref {
+            let p = git_dir.join(sym);
             if p.exists() {
                 println!("cargo:rerun-if-changed={}", p.display());
             }
@@ -68,6 +77,12 @@ fn main() {
             let common = git_dir.join(raw.trim());
             for rel in ["packed-refs", "logs/HEAD", "refs/tags"] {
                 let p = common.join(rel);
+                if p.exists() {
+                    println!("cargo:rerun-if-changed={}", p.display());
+                }
+            }
+            if let Some(ref sym) = head_ref {
+                let p = common.join(sym);
                 if p.exists() {
                     println!("cargo:rerun-if-changed={}", p.display());
                 }

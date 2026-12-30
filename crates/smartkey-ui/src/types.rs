@@ -353,8 +353,7 @@ pub enum StoreOp {
     RestoreStaged {
         queue: String,
         key: String,
-        count: u32,
-        canonical: Option<String>,
+        snapshot: smartkey_core::StagedEntrySnapshot,
     },
     Batch(Vec<StoreOp>),
 }
@@ -900,6 +899,26 @@ impl Form {
             ),
         }
     }
+}
+
+pub fn is_valid_lang_code(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return false;
+    }
+    let mut parts = trimmed.split(['-', '_']);
+    let Some(primary) = parts.next() else {
+        return false;
+    };
+    if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    for sub in parts {
+        if !(2..=8).contains(&sub.len()) || !sub.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return false;
+        }
+    }
+    true
 }
 
 pub const APP_CHOICES: [(Option<AppProfile>, &str, &str); 5] = [

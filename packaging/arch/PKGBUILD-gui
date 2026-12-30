@@ -16,7 +16,7 @@ sha256sums=('SKIP')
 prepare() {
     cd "$pkgname-$pkgver"
     export PATH="$HOME/.cargo/bin:$PATH"
-    export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-stable}
+    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
     cargo fetch --locked --manifest-path crates/smartkey-gui/Cargo.toml \
         --target "$(rustc -vV | sed -n 's/host: //p')"
 }
@@ -24,7 +24,7 @@ prepare() {
 build() {
     cd "$pkgname-$pkgver"
     export PATH="$HOME/.cargo/bin:$PATH"
-    export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-stable}
+    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
     export CARGO_TARGET_DIR=target-gui
     cargo build --frozen --release --manifest-path crates/smartkey-gui/Cargo.toml
 }
@@ -32,7 +32,7 @@ build() {
 check() {
     cd "$pkgname-$pkgver"
     export PATH="$HOME/.cargo/bin:$PATH"
-    export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-stable}
+    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
     export CARGO_TARGET_DIR=target-gui
     cargo test --frozen --manifest-path crates/smartkey-gui/Cargo.toml
 }

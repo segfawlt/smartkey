@@ -19,8 +19,8 @@ use crate::{
 };
 
 use super::ops::{
-    activity_actions, collect_rules, collect_seen_apps, describe_event, describe_staged_rich,
-    explain_target, staged_already_active,
+    activity_actions, build_active_rule_keys, collect_rules, collect_seen_apps, describe_event,
+    describe_staged_rich, explain_target, staged_already_active,
 };
 use super::theme::{clamp, cli_error_text, language_name, near_x, near_y, point_in, step};
 use super::types::{
@@ -200,6 +200,7 @@ impl App {
         self.lotus_installed = detect_fcitx5_module_so("liblotus.so").is_some();
         self.fcitx5_running = detect_fcitx5_running();
         self.ibus_running = detect_ibus_running();
+        self.env_warnings = inspect_im_environment().1;
 
         let now = current_epoch_ms();
         self.last_refresh_ms = now;
@@ -230,6 +231,19 @@ impl App {
                 _ => None,
             })
             .filter(|s| !s.is_empty());
+        let active_len = match self.screen {
+            Screen::Activity if self.activity_layout == ActivityLayout::Split => {
+                self.split_views[self.activity_pane.index()].len()
+            }
+            Screen::Activity => self.activity_view.len(),
+            Screen::Review if self.review_tab == ReviewTab::Queue => self.review.len(),
+            Screen::Review => self.history.len(),
+            Screen::Dictionary => self.dict_view.len(),
+            Screen::Settings => self.settings_rows.len(),
+        };
+        if self.visual_anchor.is_some_and(|a| a >= active_len) {
+            self.visual_anchor = None;
+        }
     }
 
     fn build_activity(
@@ -407,29 +421,30 @@ impl App {
             });
         }
 
-        let active: BTreeSet<String> = rules
-            .iter()
-            .map(|r| match r.kind {
-                RuleKind::Fix => format!("fix:{}:{}", r.lang.as_str(), r.a),
-                RuleKind::Context => format!("ctx:{}|{}", r.prev, r.a),
-                RuleKind::Word => format!("word:{}:{}", r.lang.as_str(), r.a),
-                RuleKind::Passthrough => format!("pt:{}", r.a),
-                _ => String::new(),
-            })
-            .collect();
+        let active = build_active_rule_keys(rules);
         let staged = collect_staged_entries_with_config(
             store.state(),
             store.learning_config(),
             current_epoch_ms(),
         );
         let mut almost: Vec<(u32, ReviewItem)> = Vec::new();
-        let mut already = 0usize;
+        let mut single_use_hidden = 0usize;
         for s in &staged {
             if staged_already_active(s.queue, &s.key, &active) {
-                already += 1;
                 continue;
             }
             if s.count < 2 {
+                if describe_staged_rich(
+                    s.queue,
+                    &s.key,
+                    s.canonical.as_deref(),
+                    2,
+                    s.threshold.max(2),
+                )
+                .is_some()
+                {
+                    single_use_hidden += 1;
+                }
                 continue;
             }
             let Some(meta) = describe_staged_rich(
@@ -478,9 +493,8 @@ impl App {
         }
         almost.sort_by_key(|(count, _)| std::cmp::Reverse(*count));
         almost.truncate(MAX_ALMOST);
-        let shown = almost.len();
         items.extend(almost.into_iter().map(|(_, item)| item));
-        self.review_hidden = staged.len().saturating_sub(shown + already);
+        self.review_hidden = single_use_hidden;
         items.sort_by_key(|i| match i.section {
             ReviewSection::Learned => 0,
             ReviewSection::Blocked => 1,
@@ -503,7 +517,7 @@ impl App {
             .dict_view
             .get(self.dict_idx)
             .and_then(|&i| self.dict.get(i))
-            .map(|r| (r.section, r.label.clone(), r.cols.clone()));
+            .map(|r| (r.section, r.label.clone(), r.cols.get(1).cloned()));
         let mut rows = Vec::new();
         let now = current_epoch_ms();
         for r in rules {
@@ -580,10 +594,10 @@ impl App {
         self.dict_counts = counts;
         self.dict = rows;
         self.rebuild_dict_view();
-        if let Some((sec, label, cols)) = selected_key {
+        if let Some((sec, label, lang_col)) = selected_key {
             if let Some(pos) = self.dict_view.iter().position(|&i| {
                 let r = &self.dict[i];
-                r.section == sec && r.label == label && r.cols == cols
+                r.section == sec && r.label == label && r.cols.get(1).cloned() == lang_col
             }) {
                 self.dict_idx = pos;
             }
@@ -727,31 +741,34 @@ impl App {
             Ok(s) => s,
             Err(err) => return Err((cli_error_text(&err).to_string(), Vec::new())),
         };
-        if store.is_parse_locked() {
-            return Err((
-                "rules.toml has a syntax error, so changes are blocked until it is fixed"
-                    .to_string(),
-                Vec::new(),
-            ));
-        }
-        let mut inverses = Vec::new();
-        for op in ops {
-            match op.apply(&mut store) {
-                Ok(Some(inv)) => inverses.push(inv),
-                Ok(None) => {}
-                Err(e) => {
-                    inverses.reverse();
-                    return Err((e, inverses));
+        store.with_file_lock(|store| {
+            store.reload_if_modified();
+            if store.is_parse_locked() {
+                return Err((
+                    "rules.toml has a syntax error, so changes are blocked until it is fixed"
+                        .to_string(),
+                    Vec::new(),
+                ));
+            }
+            let mut inverses = Vec::new();
+            for op in ops {
+                match op.apply(store) {
+                    Ok(Some(inv)) => inverses.push(inv),
+                    Ok(None) => {}
+                    Err(e) => {
+                        inverses.reverse();
+                        return Err((e, inverses));
+                    }
                 }
             }
-        }
-        inverses.reverse();
-        Ok(inverses)
+            inverses.reverse();
+            Ok(inverses)
+        })
     }
 
-    pub(super) fn mutate(&mut self, kind: ChangeKind, ops: Vec<StoreOp>, msg: String) {
+    pub(super) fn mutate(&mut self, kind: ChangeKind, ops: Vec<StoreOp>, msg: String) -> bool {
         if ops.is_empty() {
-            return;
+            return false;
         }
         let result = self.apply_ops(&ops);
         let changed = matches!(result, Ok(ref inv) if !inv.is_empty())
@@ -770,16 +787,20 @@ impl App {
                     self.undo_stack.push(id);
                     self.redo_stack.clear();
                     self.set_status(format!("{msg}{suffix} · u undo"));
+                    true
                 } else {
                     self.set_status(format!("Already set: {msg}"));
+                    false
                 }
             }
             Err((err, partial)) => {
                 if !partial.is_empty() {
                     let id = self.record_change(kind, msg.clone(), Vec::new(), partial);
                     self.undo_stack.push(id);
+                    self.redo_stack.clear();
                 }
                 self.set_error(err);
+                false
             }
         }
     }
@@ -810,60 +831,144 @@ impl App {
         id
     }
 
+    pub(super) fn has_actionable_undo(&self) -> bool {
+        self.undo_stack.iter().any(|&id| {
+            self.history.iter().position(|e| e.id == id).is_some_and(|pos| {
+                !self.history[pos].reverted
+                    && !self.history[pos].inverse_ops.is_empty()
+                    && !self.is_change_superseded(pos)
+            })
+        })
+    }
+
+    pub(super) fn has_actionable_redo(&self) -> bool {
+        self.redo_stack.iter().any(|&id| {
+            self.history.iter().position(|e| e.id == id).is_some_and(|pos| {
+                self.history[pos].reverted
+                    && !self.history[pos].forward_ops.is_empty()
+                    && !self.is_change_superseded(pos)
+            })
+        })
+    }
+
     pub(super) fn undo_last(&mut self) {
-        while let Some(id) = self.undo_stack.pop() {
-            let Some(pos) = self.history.iter().position(|e| e.id == id) else {
-                continue;
-            };
-            if self.history[pos].reverted || self.history[pos].inverse_ops.is_empty() {
-                continue;
-            }
-            let ops = self.history[pos].inverse_ops.clone();
-            let label = self.history[pos].summary.clone();
-            let result = self.apply_ops(&ops);
-            (self.notify_reload)();
-            self.refresh();
-            match result {
-                Ok(_) => {
-                    if let Some(entry) = self.history.iter_mut().find(|e| e.id == id) {
-                        entry.reverted = true;
-                    }
-                    self.redo_stack.push(id);
-                    self.set_status(format!("Undid: {label} · Ctrl+r redo"));
-                }
-                Err((err, _)) => self.set_error(format!("Undo failed: {err}")),
+        self.visual_anchor = None;
+        self.undo_stack.retain(|&id| {
+            self.history
+                .iter()
+                .any(|e| e.id == id && !e.reverted && !e.inverse_ops.is_empty())
+        });
+        let Some(stack_idx) = (0..self.undo_stack.len()).rev().find(|&si| {
+            let id = self.undo_stack[si];
+            self.history
+                .iter()
+                .position(|e| e.id == id)
+                .is_some_and(|pos| !self.is_change_superseded(pos))
+        }) else {
+            if self.undo_stack.is_empty() {
+                self.set_status("Nothing to undo");
+            } else {
+                self.set_status("Superseded by a newer change — revert the newer one first");
             }
             return;
+        };
+        let id = self.undo_stack.remove(stack_idx);
+        let Some(pos) = self.history.iter().position(|e| e.id == id) else {
+            self.set_status("Nothing to undo");
+            return;
+        };
+        let ops = self.history[pos].inverse_ops.clone();
+        let label = self.history[pos].summary.clone();
+        let result = self.apply_ops(&ops);
+        let changed = matches!(result, Ok(ref inv) if !inv.is_empty())
+            || matches!(result, Err((_, ref p)) if !p.is_empty());
+        if changed {
+            (self.notify_reload)();
         }
-        self.set_status("Nothing to undo");
+        self.refresh();
+        match result {
+            Ok(_) => {
+                if let Some(entry) = self.history.iter_mut().find(|e| e.id == id) {
+                    entry.reverted = true;
+                }
+                self.redo_stack.push(id);
+                self.set_status(format!("Undid: {label} · Ctrl+r redo"));
+            }
+            Err((err, partial)) => {
+                let restore_at = stack_idx.min(self.undo_stack.len());
+                self.undo_stack.insert(restore_at, id);
+                if !partial.is_empty() {
+                    let pid = self.record_change(
+                        ChangeKind::Changed,
+                        format!("Partial: {label}"),
+                        Vec::new(),
+                        partial,
+                    );
+                    self.undo_stack.push(pid);
+                }
+                self.set_error(format!("Undo failed: {err}"));
+            }
+        }
     }
 
     pub(super) fn redo_last(&mut self) {
-        while let Some(id) = self.redo_stack.pop() {
-            let Some(pos) = self.history.iter().position(|e| e.id == id) else {
-                continue;
-            };
-            if !self.history[pos].reverted || self.history[pos].forward_ops.is_empty() {
-                continue;
-            }
-            let ops = self.history[pos].forward_ops.clone();
-            let label = self.history[pos].summary.clone();
-            let result = self.apply_ops(&ops);
-            (self.notify_reload)();
-            self.refresh();
-            match result {
-                Ok(_) => {
-                    if let Some(entry) = self.history.iter_mut().find(|e| e.id == id) {
-                        entry.reverted = false;
-                    }
-                    self.undo_stack.push(id);
-                    self.set_status(format!("Redid: {label} · u undo"));
-                }
-                Err((err, _)) => self.set_error(format!("Redo failed: {err}")),
+        self.visual_anchor = None;
+        self.redo_stack.retain(|&id| {
+            self.history
+                .iter()
+                .any(|e| e.id == id && e.reverted && !e.forward_ops.is_empty())
+        });
+        let Some(stack_idx) = (0..self.redo_stack.len()).rev().find(|&si| {
+            let id = self.redo_stack[si];
+            self.history
+                .iter()
+                .position(|e| e.id == id)
+                .is_some_and(|pos| !self.is_change_superseded(pos))
+        }) else {
+            if self.redo_stack.is_empty() {
+                self.set_status("Nothing to redo");
+            } else {
+                self.set_status("Superseded by a newer change — revert the newer one first");
             }
             return;
+        };
+        let id = self.redo_stack.remove(stack_idx);
+        let Some(pos) = self.history.iter().position(|e| e.id == id) else {
+            self.set_status("Nothing to redo");
+            return;
+        };
+        let ops = self.history[pos].forward_ops.clone();
+        let label = self.history[pos].summary.clone();
+        let result = self.apply_ops(&ops);
+        let changed = matches!(result, Ok(ref inv) if !inv.is_empty())
+            || matches!(result, Err((_, ref p)) if !p.is_empty());
+        if changed {
+            (self.notify_reload)();
         }
-        self.set_status("Nothing to redo");
+        self.refresh();
+        match result {
+            Ok(_) => {
+                if let Some(entry) = self.history.iter_mut().find(|e| e.id == id) {
+                    entry.reverted = false;
+                }
+                self.undo_stack.push(id);
+                self.set_status(format!("Redid: {label} · u undo"));
+            }
+            Err((err, partial)) => {
+                let restore_at = stack_idx.min(self.redo_stack.len());
+                self.redo_stack.insert(restore_at, id);
+                if !partial.is_empty() {
+                    let pid = self.record_change(
+                        ChangeKind::Changed,
+                        format!("Partial: {label}"),
+                        Vec::new(),
+                        partial,
+                    );
+                    self.undo_stack.push(pid);
+                }
+                self.set_error(format!("Redo failed: {err}"));
+            }
+        }
     }
 
     pub(super) fn toggle_selected_change(&mut self) {
@@ -873,17 +978,21 @@ impl App {
         let hist_idx = self.history.len() - 1 - self.changes_idx.min(self.history.len() - 1);
         let entry = self.history[hist_idx].clone();
         let id = entry.id;
+        if self.is_change_superseded(hist_idx) {
+            self.set_status("Superseded by a newer change — revert the newer one first");
+            return;
+        }
         if !entry.reverted {
-            if self.is_change_superseded(hist_idx) {
-                self.set_status("Superseded by a newer change — revert the newer one first");
-                return;
-            }
             if entry.inverse_ops.is_empty() {
                 self.set_error("This change cannot be undone");
                 return;
             }
             let result = self.apply_ops(&entry.inverse_ops);
-            (self.notify_reload)();
+            let changed = matches!(result, Ok(ref inv) if !inv.is_empty())
+                || matches!(result, Err((_, ref p)) if !p.is_empty());
+            if changed {
+                (self.notify_reload)();
+            }
             self.refresh();
             match result {
                 Ok(_) => {
@@ -894,7 +1003,18 @@ impl App {
                     self.redo_stack.push(id);
                     self.set_status(format!("Reverted: {}", entry.summary));
                 }
-                Err((err, _)) => self.set_error(format!("Revert failed: {err}")),
+                Err((err, partial)) => {
+                    if !partial.is_empty() {
+                        let pid = self.record_change(
+                            ChangeKind::Changed,
+                            format!("Partial: {}", entry.summary),
+                            Vec::new(),
+                            partial,
+                        );
+                        self.undo_stack.push(pid);
+                    }
+                    self.set_error(format!("Revert failed: {err}"));
+                }
             }
         } else {
             if entry.forward_ops.is_empty() {
@@ -902,7 +1022,11 @@ impl App {
                 return;
             }
             let result = self.apply_ops(&entry.forward_ops);
-            (self.notify_reload)();
+            let changed = matches!(result, Ok(ref inv) if !inv.is_empty())
+                || matches!(result, Err((_, ref p)) if !p.is_empty());
+            if changed {
+                (self.notify_reload)();
+            }
             self.refresh();
             match result {
                 Ok(_) => {
@@ -911,37 +1035,26 @@ impl App {
                     }
                     self.redo_stack.retain(|&x| x != id);
                     self.undo_stack.push(id);
-                    self.set_status(format!("Reapplied: {}", entry.summary));
+                    self.set_status(format!("Redid: {}", entry.summary));
                 }
-                Err((err, _)) => self.set_error(format!("Reapply failed: {err}")),
+                Err((err, partial)) => {
+                    if !partial.is_empty() {
+                        let pid = self.record_change(
+                            ChangeKind::Changed,
+                            format!("Partial: {}", entry.summary),
+                            Vec::new(),
+                            partial,
+                        );
+                        self.undo_stack.push(pid);
+                    }
+                    self.set_error(format!("Reapply failed: {err}"));
+                }
             }
         }
     }
 
     pub(super) fn is_change_superseded(&self, hist_idx: usize) -> bool {
-        let Some(entry) = self.history.get(hist_idx) else {
-            return false;
-        };
-        if entry.reverted || entry.forward_ops.is_empty() {
-            return false;
-        }
-        let mut keys = Vec::new();
-        for op in &entry.forward_ops {
-            op_target_keys(op, &mut keys);
-        }
-        if keys.is_empty() {
-            return false;
-        }
-        self.history[hist_idx + 1..].iter().any(|later| {
-            if later.reverted {
-                return false;
-            }
-            let mut later_keys = Vec::new();
-            for op in &later.forward_ops {
-                op_target_keys(op, &mut later_keys);
-            }
-            later_keys.iter().any(|k| keys.contains(k))
-        })
+        super::ops::is_change_superseded(&self.history, hist_idx)
     }
 
     pub(super) fn active_change_count(&self) -> usize {
@@ -1050,6 +1163,7 @@ impl App {
                 return false;
             }
             KeyCode::Char('r') => {
+                self.visual_anchor = None;
                 self.refresh();
                 self.set_status("Reloaded from disk");
                 return false;
@@ -1502,7 +1616,12 @@ impl App {
                         .collect();
                     let n = items.len();
                     let ops: Vec<StoreOp> = items.into_iter().map(|i| i.keep_op).collect();
-                    self.mutate(ChangeKind::Kept, ops, format!("Kept {n} items"));
+                    let batch = if ops.len() > 1 {
+                        vec![StoreOp::Batch(ops)]
+                    } else {
+                        ops
+                    };
+                    self.mutate(ChangeKind::Kept, batch, format!("Kept {n} items"));
                 } else if let Some(item) = self.review.get(self.review_idx).cloned() {
                     self.mutate(
                         ChangeKind::Kept,
@@ -1530,7 +1649,7 @@ impl App {
                         self.modal = Some(Modal::Confirm {
                             prompt: format!("Remove {n} selected items?"),
                             kind: ChangeKind::Removed,
-                            ops,
+                            ops: vec![StoreOp::Batch(ops)],
                             msg: format!("Removed {n} items"),
                             clear_marks: false,
                         });
@@ -1550,8 +1669,14 @@ impl App {
                     self.set_status("Mark items with Space or v first");
                 } else {
                     let n = ops.len();
-                    self.review_marked.clear();
-                    self.mutate(ChangeKind::Kept, ops, format!("Kept {n} items"));
+                    let batch = if ops.len() > 1 {
+                        vec![StoreOp::Batch(ops)]
+                    } else {
+                        ops
+                    };
+                    if self.mutate(ChangeKind::Kept, batch, format!("Kept {n} items")) {
+                        self.review_marked.clear();
+                    }
                 }
             }
             KeyCode::Char('D') => {
@@ -1561,10 +1686,15 @@ impl App {
                     self.set_status("Mark items with Space or v first");
                 } else {
                     let n = ops.len();
+                    let batch = if ops.len() > 1 {
+                        vec![StoreOp::Batch(ops)]
+                    } else {
+                        ops
+                    };
                     self.modal = Some(Modal::Confirm {
                         prompt: format!("Remove {n} marked items?"),
                         kind: ChangeKind::Removed,
-                        ops,
+                        ops: batch,
                         msg: format!("Removed {n} items"),
                         clear_marks: true,
                     });
@@ -1673,7 +1803,7 @@ impl App {
                         self.modal = Some(Modal::Confirm {
                             prompt: format!("Remove {n} selected entries?"),
                             kind: ChangeKind::Removed,
-                            ops,
+                            ops: vec![StoreOp::Batch(ops)],
                             msg: format!("Removed {n} entries"),
                             clear_marks: false,
                         });
@@ -1697,27 +1827,36 @@ impl App {
 
     pub(super) fn move_settings(&mut self, delta: isize) {
         let len = self.settings_rows.len();
-        if len == 0 {
+        if len == 0 || delta == 0 {
             return;
         }
-        let mut i = self.settings_idx as isize;
-        loop {
-            let next = i + delta;
-            if next < 0 || next >= len as isize {
-                break;
+        let cur = self.settings_idx.min(len - 1);
+        let target = (cur as isize + delta).clamp(0, len as isize - 1) as usize;
+        let is_selectable = |idx: usize| !matches!(self.settings_rows[idx], SettingsRow::Header(_));
+
+        if delta > 0 {
+            if let Some(pos) = (target..len).find(|&idx| is_selectable(idx)) {
+                self.settings_idx = pos;
+                return;
             }
-            i = next;
-            if !matches!(self.settings_rows[i as usize], SettingsRow::Header(_)) {
-                self.settings_idx = i as usize;
+            if let Some(pos) = (cur + 1..target).rev().find(|&idx| is_selectable(idx)) {
+                self.settings_idx = pos;
+                return;
+            }
+        } else {
+            if let Some(pos) = (0..=target).rev().find(|&idx| is_selectable(idx)) {
+                self.settings_idx = pos;
+                return;
+            }
+            if let Some(pos) = (target + 1..cur).find(|&idx| is_selectable(idx)) {
+                self.settings_idx = pos;
                 return;
             }
         }
-        if matches!(
-            self.settings_rows.get(self.settings_idx),
-            Some(SettingsRow::Header(_))
-        ) && delta != 0
-        {
-            self.move_settings(-delta.signum());
+        if !is_selectable(cur) {
+            if let Some(pos) = (0..len).find(|&idx| is_selectable(idx)) {
+                self.settings_idx = pos;
+            }
         }
     }
 
@@ -1863,7 +2002,9 @@ impl App {
 
     pub(super) fn run_action(&mut self, action: RowAction) {
         match action {
-            RowAction::Ops { kind, ops, msg } => self.mutate(kind, ops, msg),
+            RowAction::Ops { kind, ops, msg } => {
+                let _ = self.mutate(kind, ops, msg);
+            }
             RowAction::Explain { lang, prev, token } => {
                 let lines = self.explain(&lang, prev.as_deref(), &token);
                 self.modal = Some(Modal::Info {
@@ -1903,6 +2044,9 @@ impl App {
         if self.undersized.get() {
             self.dragging = None;
             return;
+        }
+        if matches!(ev.kind, MouseEventKind::Up(_)) {
+            self.dragging = None;
         }
         if let Some(modal) = &mut self.modal {
             let r = self.rects.get();
@@ -2333,61 +2477,4 @@ fn find_activity_anchor(
         }
     }
     first_match
-}
-
-fn op_target_keys(op: &StoreOp, out: &mut Vec<String>) {
-    match op {
-        StoreOp::AddWord { lang, word } | StoreOp::RemoveWord { lang, word, .. } => {
-            out.push(format!("word:{}:{}", lang.as_str(), word.to_lowercase()));
-        }
-        StoreOp::SetFix { lang, typed, .. } | StoreOp::RemoveFix { lang, typed, .. } => {
-            out.push(format!("fix:{}:{}", lang.as_str(), typed.to_lowercase()));
-        }
-        StoreOp::SetContext { prev, typed, .. }
-        | StoreOp::RemoveContext { prev, typed, .. } => {
-            out.push(format!(
-                "ctx:{}|{}",
-                prev.to_lowercase(),
-                typed.to_lowercase()
-            ));
-        }
-        StoreOp::SetSnippet { trigger, .. } | StoreOp::RemoveSnippet { trigger, .. } => {
-            out.push(format!("snip:{}", trigger.to_lowercase()));
-        }
-        StoreOp::AddBlock { typed, rejected } | StoreOp::RemoveBlock { typed, rejected } => {
-            out.push(format!(
-                "blk:{}->{}",
-                typed.to_lowercase(),
-                rejected.to_lowercase()
-            ));
-        }
-        StoreOp::AddPassthrough { raw } | StoreOp::RemovePassthrough { raw } => {
-            out.push(format!("pt:{}", raw.to_lowercase()));
-        }
-        StoreOp::SetSetting { key, .. } => {
-            out.push(format!("set:{key}"));
-        }
-        StoreOp::SetAppProfile { app, .. } => {
-            out.push(format!("app:{}", normalize_program_id(app)));
-        }
-        StoreOp::KeepRule { stat_key, inner } | StoreOp::DeleteRule { stat_key, inner } => {
-            if let Some(k) = stat_key {
-                out.push(format!("stat:{k}"));
-            }
-            op_target_keys(inner, out);
-        }
-        StoreOp::RestoreRuleStat { stat_key, .. } => {
-            out.push(format!("stat:{stat_key}"));
-        }
-        StoreOp::PromoteStaged { queue, key, .. }
-        | StoreOp::DismissStaged { queue, key }
-        | StoreOp::RestoreStaged { queue, key, .. } => {
-            out.push(format!("staged:{queue}:{key}"));
-        }
-        StoreOp::Batch(ops) => {
-            for inner in ops {
-                op_target_keys(inner, out);
-            }
-        }
-    }
 }

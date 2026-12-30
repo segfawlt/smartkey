@@ -484,20 +484,20 @@ impl App {
             Line::from(vec![Span::styled(" When    ", muted), Span::raw(age)]),
             Line::from(vec![
                 Span::styled(" Status  ", muted),
-                if entry.reverted {
+                if superseded {
+                    Span::styled("superseded by a newer change", muted)
+                } else if entry.reverted {
                     Span::styled(
                         "reverted (not currently active)",
                         Style::default().fg(Color::Yellow),
                     )
-                } else if superseded {
-                    Span::styled("superseded by a newer change", muted)
                 } else {
                     Span::styled("active on disk", Style::default().fg(Color::Green))
                 },
             ]),
             Line::from(""),
         ];
-        if entry.reverted && !entry.forward_ops.is_empty() {
+        if entry.reverted && !superseded && !entry.forward_ops.is_empty() {
             lines.push(Line::from(vec![
                 Span::styled(
                     " u / ⏎   ",

@@ -46,6 +46,21 @@ EOF
     shift
 done
 
+if [ -z "${ABIS}" ]; then
+    echo "error: --abi cannot be empty" >&2
+    exit 2
+fi
+IFS=',' read -r -a ABI_ARRAY <<< "${ABIS}"
+for abi in "${ABI_ARRAY[@]}"; do
+    case "${abi}" in
+        armeabi-v7a|arm64-v8a|x86|x86_64) ;;
+        *)
+            echo "error: unsupported Android ABI '${abi}' (expected armeabi-v7a, arm64-v8a, x86, or x86_64)" >&2
+            exit 2
+            ;;
+    esac
+done
+
 "${SCRIPT_DIR}/fetch-fcitx5-sdk.sh"
 
 if [ "${BUILD_MODE}" != "debug" ]; then
@@ -64,22 +79,22 @@ if [ "${BUILD_MODE}" != "debug" ]; then
         exit 1
     fi
 
+    export SIGN_KEY_PWD="${KEY_PWD}"
     if [ ! -f "${KEYSTORE_FILE}" ]; then
         mkdir -p "$(dirname "${KEYSTORE_FILE}")"
         keytool -genkeypair \
             -keystore "${KEYSTORE_FILE}" \
-            -storepass "${KEY_PWD}" \
-            -keypass "${KEY_PWD}" \
+            -storepass:env SIGN_KEY_PWD \
+            -keypass:env SIGN_KEY_PWD \
             -alias "${KEY_ALIAS}" \
             -keyalg RSA \
             -keysize 2048 \
             -validity 10000 \
             -dname "CN=SmartKey Plugin, O=SmartKey, C=US" \
-            >/dev/null 2>&1
+            >/dev/null
     fi
 
     export SIGN_KEY_FILE="${KEYSTORE_FILE}"
-    export SIGN_KEY_PWD="${KEY_PWD}"
     export SIGN_KEY_ALIAS="${KEY_ALIAS}"
 fi
 export BUILD_COMMIT_HASH="${BUILD_COMMIT_HASH:-$(git -C "${REPO_ROOT}" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)}"

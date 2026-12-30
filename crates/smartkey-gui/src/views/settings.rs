@@ -462,9 +462,15 @@ fn build_system_sections<'a>(
     }
 
     let (dot_color, engine_label) = if !s.fcitx5_running && !s.ibus_running {
-        (p.warning, "Fcitx5 stopped")
+        (p.warning, "Input daemon stopped")
+    } else if !s.enabled {
+        if s.ibus_running && !s.fcitx5_running {
+            (p.muted, "IBus · Paused")
+        } else {
+            (p.muted, "Fcitx5 · Paused")
+        }
     } else if s.ibus_running && !s.fcitx5_running {
-        (p.success, "IBus · English")
+        (p.success, "IBus · Active")
     } else if !s.lotus_installed {
         (p.success, "Fcitx5 · English")
     } else if s.vi_lotus {
@@ -588,12 +594,19 @@ fn render_setting_row<'a>(
             decimals,
             unit,
         } => {
-            let cur = value.parse::<f64>().unwrap_or(min);
-            let dec = (cur - step).clamp(min, max);
-            let inc = (cur + step).clamp(min, max);
+            let saved_cur = value.parse::<f64>().unwrap_or(min);
+            let step_base = app
+                .num_drafts
+                .get(spec.key)
+                .and_then(|d| d.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(min, max))
+                .unwrap_or(saved_cur);
+            let dec = (step_base - step).clamp(min, max);
+            let inc = (step_base + step).clamp(min, max);
             let dec_s = format_number(dec, decimals);
             let inc_s = format_number(inc, decimals);
-            let saved_s = format_number(cur, decimals);
+            let saved_s = format_number(saved_cur, decimals);
             let draft_val = app.num_drafts.get(spec.key).cloned();
             let dirty = draft_val.as_deref().is_some_and(|d| d.trim() != saved_s);
             let shown_num = draft_val.unwrap_or_else(|| saved_s.clone());
@@ -602,8 +615,8 @@ fn render_setting_row<'a>(
             let k_inc = key.clone();
             let k_input = key.clone();
             let k_submit = key;
-            let can_dec = !locked && cur > min;
-            let can_inc = !locked && cur < max;
+            let can_dec = !locked && step_base > min;
+            let can_inc = !locked && step_base < max;
 
             let mut num_input = bypass_text_input("", &shown_num)
                 .padding([5, 7])

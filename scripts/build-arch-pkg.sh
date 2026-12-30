@@ -20,7 +20,9 @@ echo "Packing clean source archive from workspace files..."
 git -C "${ROOT}" ls-files --cached --exclude-standard \
     | grep -vE '^(dist/|data/sources/|adapters/[^/]+/build|crates/smartkey-gui/target/)' \
     | while IFS= read -r relpath; do
-        [ -e "${ROOT}/${relpath}" ] && printf '%s\n' "${relpath}"
+        if [ -e "${ROOT}/${relpath}" ]; then
+            printf '%s\n' "${relpath}"
+        fi
       done \
     | tar -C "${ROOT}" --transform "s,^,${PKGBASE}-${PKGVER}/," -czf "${TARBALL}" -T -
 

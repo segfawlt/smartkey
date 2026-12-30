@@ -1,3 +1,5 @@
+#![cfg(feature = "bundled-vi")]
+
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};

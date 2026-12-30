@@ -397,8 +397,13 @@ pub fn verify_pre_cursor_utf16(
         return Some(0);
     }
     let need = delete_chars as usize;
-    let mut scalars: Vec<char> = Vec::with_capacity(pre_utf16.len());
-    for decoded in char::decode_utf16(pre_utf16.iter().copied()) {
+    let slice = if matches!(pre_utf16.first(), Some(&(0xDC00..=0xDFFF))) {
+        &pre_utf16[1..]
+    } else {
+        pre_utf16
+    };
+    let mut scalars: Vec<char> = Vec::with_capacity(slice.len());
+    for decoded in char::decode_utf16(slice.iter().copied()) {
         let ch = decoded.ok()?;
         scalars.push(ch);
     }
@@ -406,6 +411,12 @@ pub fn verify_pre_cursor_utf16(
         return None;
     }
     let tail = &scalars[scalars.len() - need..];
+    if scalars.len() > need
+        && expected_suffix.is_none()
+        && scalars[scalars.len() - need - 1].is_alphabetic()
+    {
+        return None;
+    }
     if tail.iter().any(|&c| matches!(c, '\r' | '\n' | '\t')) {
         return None;
     }
@@ -413,6 +424,12 @@ pub fn verify_pre_cursor_utf16(
         if !expected.is_empty() {
             let expected_chars: Vec<char> = expected.chars().collect();
             if tail != expected_chars.as_slice() {
+                return None;
+            }
+            if scalars.len() > need
+                && !expected_chars.first().is_some_and(|c| !c.is_alphabetic())
+                && scalars[scalars.len() - need - 1].is_alphabetic()
+            {
                 return None;
             }
         }
@@ -645,7 +662,10 @@ impl TsfKeyTracker {
                         let expected_suffix = if (key_kind == SMARTKEY_KEY_CHAR
                             && matches!(
                                 snap_before.mode.as_str(),
-                                "Composing" | "EditingRestored" | "EditingPrevious"
+                                "Composing"
+                                    | "EditingRestored"
+                                    | "EditingPrevious"
+                                    | "EditingPrevPair"
                             )
                             && delete_chars as usize == buf_chars)
                             || (key_kind == SMARTKEY_KEY_BACKSPACE
@@ -670,6 +690,41 @@ impl TsfKeyTracker {
             }
         }
     }
+}
+
+/// Expands Windows `%VAR%` environment placeholders using `lookup`, leaving unmatched or empty
+/// `%%` sequences intact.
+pub fn expand_percent_env_vars_with<F: Fn(&str) -> Option<String>>(
+    input: &str,
+    lookup: F,
+) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        let Some(end) = after_start.find('%') else {
+            out.push('%');
+            out.push_str(after_start);
+            return out;
+        };
+        if end == 0 {
+            out.push_str("%%");
+            rest = &after_start[1..];
+            continue;
+        }
+        let name = &after_start[..end];
+        if let Some(val) = lookup(name) {
+            out.push_str(&val);
+            rest = &after_start[end + 1..];
+        } else {
+            out.push('%');
+            out.push_str(name);
+            rest = &after_start[end..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
@@ -892,5 +947,77 @@ mod tests {
             classify_tsf_context(false, &[], || (SMARTKEY_PROFILE_BROWSER, "browser")),
             (SMARTKEY_PROFILE_BROWSER, "browser")
         );
+    }
+
+    #[test]
+    fn expand_percent_env_vars_handles_known_unknown_and_lone_percent() {
+        let lookup = |k: &str| match k {
+            "SystemRoot" => Some(r"C:\Windows".to_string()),
+            "ProgramFiles" => Some(r"C:\Program Files".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            expand_percent_env_vars_with(r"%ProgramFiles%\SmartKey\smartkey_tsf.dll", lookup),
+            r"C:\Program Files\SmartKey\smartkey_tsf.dll"
+        );
+        assert_eq!(
+            expand_percent_env_vars_with(r"%UNKNOWN%\a%%b%SystemRoot%%", lookup),
+            r"%UNKNOWN%\a%%bC:\Windows%"
+        );
+    }
+
+    #[test]
+    fn on_key_up_is_idempotent_across_test_and_commit_callbacks() {
+        struct NoopBridge;
+        impl SessionBridge for NoopBridge {
+            fn snapshot(&self) -> SnapshotInfo {
+                SnapshotInfo::default()
+            }
+            fn process_key(&mut self, _: u8, _: u32, _: u64) -> EngineAction {
+                EngineAction::PassThrough
+            }
+            fn is_english_word(&self, _: &str) -> bool {
+                false
+            }
+            fn is_vi_dict_word(&self, _: &str) -> bool {
+                false
+            }
+        }
+        let mut tracker = TsfKeyTracker::new();
+        let mut bridge = NoopBridge;
+        // Mark Ctrl+Shift chord clean while vi_mode_likely is active.
+        tracker.vi_mode_likely = true;
+        tracker.en_only_word_streak = 2;
+        tracker.on_test_key_down(
+            &mut bridge,
+            KeyEventInput {
+                vkey: VK_CONTROL,
+                scan_code: 0,
+                unicode_char: None,
+                ctrl: true,
+                alt: false,
+                shift: true,
+                win: false,
+                is_injected: false,
+                now_ms: 10,
+            },
+        );
+        assert!(tracker.ctrl_shift_chord_clean);
+        // First call (OnTestKeyUp) clears vi_mode_likely; second call (OnKeyUp) is a safe no-op.
+        tracker.on_key_up(VK_CONTROL, true, true, false, false);
+        assert!(!tracker.vi_mode_likely);
+        assert_eq!(tracker.en_only_word_streak, 0);
+        tracker.on_key_up(VK_CONTROL, true, true, false, false);
+        assert!(!tracker.vi_mode_likely);
+    }
+
+    #[test]
+    fn verify_pre_cursor_utf16_skips_leading_low_surrogate_and_rejects_midword() {
+        let mut split = vec![0xDE00u16]; // trailing half of surrogate pair at ShiftStart boundary
+        split.extend(" teh".encode_utf16());
+        assert_eq!(verify_pre_cursor_utf16(&split, 3, Some("teh")), Some(3));
+
+        let midword: Vec<u16> = "abcteh".encode_utf16().collect();
+        assert_eq!(verify_pre_cursor_utf16(&midword, 3, Some("teh")), None);
     }
 }

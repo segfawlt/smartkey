@@ -1,3 +1,5 @@
+#![cfg(all(feature = "bundled-en", feature = "bundled-vi"))]
+
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -959,9 +961,10 @@ fn test_vi_lotus_backspace_on_multikey_telex_pops_to_screen_boundary() {
     for ch in ['a', 's'] {
         let _ = session.process_key(&mut engine, KeyInput::Char(ch), 700);
     }
+    assert_eq!(session.debug_snapshot().active_buf, "cas");
     let out_sp = session.process_key(&mut engine, KeyInput::Char(' '), 740);
     assert_eq!(out_sp.action, SessionAction::PassThrough);
-    assert_eq!(session.debug_snapshot().active_buf, "cas");
+    assert_eq!(session.debug_snapshot().active_buf, "cá");
 
     // 3. `dduowjc` renders 4 screen chars (`được`). 4x BackSpace clears `buf`, so `dc `
     //    expands cleanly to `được `.
@@ -1343,4 +1346,38 @@ fn test_m3_weighted_vi_rescue_prev_bigram_shifts_ambiguous_winner() {
         rescue_telex_typo_ranked_with_dict("cuaj", opts, dict, Some(&vi_pack), Some("nói"))
             .expect("cuaj bigram rescue");
     assert_eq!(with_ctx.replacement, "cạu");
+}
+
+#[test]
+fn test_vi_lotus_midword_backspace_commits_composed_vietnamese_to_context_and_afterword() {
+    let (mut engine, mut session) = make_vi_engine_and_session();
+
+    let mut t = 100u64;
+    for ch in "tieengsk".chars() {
+        let _ = session.process_key(&mut engine, KeyInput::Char(ch), t);
+        t += 10;
+    }
+    let _ = session.process_key(&mut engine, KeyInput::BackSpace, t);
+    t += 10;
+
+    let out = session.process_key(&mut engine, KeyInput::Char(' '), t);
+    assert_eq!(out.action, SessionAction::PassThrough);
+    let snap = session.debug_snapshot();
+    assert_eq!(snap.mode, "AfterWord");
+    assert_eq!(snap.active_buf, "tiếng");
+    assert_eq!(
+        session
+            .context_ring()
+            .words()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["tiếng"]
+    );
+
+    let _ = session.process_key(&mut engine, KeyInput::BackSpace, t + 10);
+    let _ = session.process_key(&mut engine, KeyInput::BackSpace, t + 20);
+    let edit_snap = session.debug_snapshot();
+    assert_eq!(edit_snap.mode, "EditingPrevious");
+    assert_eq!(edit_snap.active_buf, "tiến");
 }

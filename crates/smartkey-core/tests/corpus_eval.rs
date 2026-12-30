@@ -181,7 +181,9 @@ fn shorthand_toggle_and_slang_zero_fuzzy_pollution() {
 
     // Pure slang & clipped words (`onl`, `obv`, `notif`, `bruh`) must have `freq == 0` in the FST
     // so they are shielded verbatim when typed, yet NEVER proposed as fuzzy candidates for typos:
-    for slang in ["onl", "offl", "obv", "notif", "collab", "priv"] {
+    for slang in [
+        "onl", "offl", "obv", "notif", "collab", "priv", "lol", "lmao", "wtf", "omg", "smh", "wth",
+    ] {
         let meta = scorer
             .lexicon()
             .lookup_word(slang)
@@ -192,6 +194,13 @@ fn shorthand_toggle_and_slang_zero_fuzzy_pollution() {
             "pure slang {slang:?} must have freq0 == 0 so it never pollutes fuzzy search"
         );
     }
+
+    // Typo `fatpak` was removed from `dev_terms.txt` so it autocorrects to `flatpak`:
+    assert!(scorer.lexicon().lookup_word("fatpak").is_none());
+    assert!(matches!(
+        scorer.evaluate("fatpak", &ctx, &ScorerConfig::default(), &EmptyUserRules),
+        EvalOutcome::Autocorrect { ref replacement, .. } if replacement == "flatpak"
+    ));
 }
 
 #[cfg(feature = "bundled-en")]

@@ -7,14 +7,14 @@ use std::time::Instant;
 
 use smartkey_core::{default_config_dir, default_state_log_dir, normalize_program_id};
 use smartkey_ffi::{
-    smartkey_engine_free, smartkey_engine_is_enabled, smartkey_engine_is_trace_enabled,
-    smartkey_engine_log_app_event, smartkey_engine_new, smartkey_engine_new_readonly,
-    smartkey_engine_set_log_dir, smartkey_session_free, smartkey_session_new,
-    smartkey_session_reconcile_surrounding, smartkey_session_reset,
-    smartkey_session_reset_for_lang_switch, smartkey_session_set_app, smartkey_session_set_lang,
-    smartkey_session_set_profile, SmartKeyEngineHandle, SmartKeySessionHandle,
-    SMARTKEY_KEY_FOCUS_LOST, SMARTKEY_PRESET_BALANCED, SMARTKEY_PROFILE_BYPASS,
-    SMARTKEY_PROFILE_PROSE,
+    smartkey_engine_free, smartkey_engine_get_settings, smartkey_engine_is_enabled,
+    smartkey_engine_is_trace_enabled, smartkey_engine_log_app_event, smartkey_engine_new,
+    smartkey_engine_new_readonly, smartkey_engine_set_log_dir, smartkey_session_free,
+    smartkey_session_new, smartkey_session_process_key, smartkey_session_reconcile_surrounding,
+    smartkey_session_reset, smartkey_session_reset_for_lang_switch, smartkey_session_set_app,
+    smartkey_session_set_lang, smartkey_session_set_profile, SmartKeyAction, SmartKeyEngineHandle,
+    SmartKeySessionHandle, SmartKeySettings, SMARTKEY_KEY_FOCUS_LOST, SMARTKEY_PRESET_BALANCED,
+    SMARTKEY_PROFILE_BYPASS, SMARTKEY_PROFILE_PROSE,
 };
 use windows::core::{implement, BOOL, IUnknownImpl, Interface, Ref, GUID};
 use windows::Win32::Foundation::{E_FAIL, LPARAM, WPARAM};
@@ -34,8 +34,9 @@ use windows::Win32::UI::TextServices::{
     ITfLanguageProfileNotifySink_Impl, ITfRange, ITfSource, ITfTextEditSink, ITfTextEditSink_Impl,
     ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl,
     ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, ITfThreadMgrEx,
-    GUID_PROP_INPUTSCOPE, TF_ANCHOR_END, TF_DEFAULT_SELECTION, TF_ES_READ, TF_ES_READWRITE,
-    TF_ES_SYNC, TF_HALTCOND, TF_SELECTION, TF_TMF_IMMERSIVEMODE, TF_TMF_SECUREMODE,
+    GUID_PROP_INPUTSCOPE, TF_AE_START, TF_ANCHOR_END, TF_ANCHOR_START, TF_DEFAULT_SELECTION,
+    TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC, TF_HALTCOND, TF_SELECTION, TF_TMF_IMMERSIVEMODE,
+    TF_TMF_SECUREMODE, TfAnchor,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetMessageExtraInfo, GetWindowThreadProcessId,
@@ -249,9 +250,14 @@ fn init_engine_for_process(immersive: bool) -> (*mut SmartKeyEngineHandle, bool,
     (eng, true, None)
 }
 
-fn read_utf16_before_caret(ec: u32, range: &ITfRange, max_units: usize) -> Option<Vec<u16>> {
+fn read_utf16_before_caret(
+    ec: u32,
+    range: &ITfRange,
+    max_units: usize,
+    anchor: TfAnchor,
+) -> Option<Vec<u16>> {
     let clone = unsafe { range.Clone().ok()? };
-    unsafe { clone.Collapse(ec, TF_ANCHOR_END).ok()? };
+    unsafe { clone.Collapse(ec, anchor).ok()? };
     let mut shifted: i32 = 0;
     let halt = TF_HALTCOND::default();
     unsafe {
@@ -272,9 +278,14 @@ fn read_utf16_before_caret(ec: u32, range: &ITfRange, max_units: usize) -> Optio
     Some(buf)
 }
 
-fn read_utf16_after_caret(ec: u32, range: &ITfRange, max_units: usize) -> Option<Vec<u16>> {
+fn read_utf16_after_caret(
+    ec: u32,
+    range: &ITfRange,
+    max_units: usize,
+    anchor: TfAnchor,
+) -> Option<Vec<u16>> {
     let clone = unsafe { range.Clone().ok()? };
-    unsafe { clone.Collapse(ec, TF_ANCHOR_END).ok()? };
+    unsafe { clone.Collapse(ec, anchor).ok()? };
     let mut shifted: i32 = 0;
     let halt = TF_HALTCOND::default();
     unsafe {
@@ -391,7 +402,8 @@ impl ITfEditSession_Impl for ReplaceEditSession_Impl {
 
             let utf16_units = if self.pending.delete_chars > 0 {
                 let max_scan = (self.pending.delete_chars as usize).saturating_mul(2).saturating_add(8);
-                let pre_utf16 = read_utf16_before_caret(ec, &range, max_scan).ok_or(E_FAIL)?;
+                let pre_utf16 =
+                    read_utf16_before_caret(ec, &range, max_scan, TF_ANCHOR_END).ok_or(E_FAIL)?;
                 let Some(units) = verify_pre_cursor_utf16(
                     &pre_utf16,
                     self.pending.delete_chars,
@@ -511,11 +523,24 @@ impl SmartKeyTextService {
         }
     }
 
+    fn observe_key_up(&self, wparam: WPARAM) {
+        let vkey = (wparam.0 & 0xFFFF) as u16;
+        let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+        let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+        let alt = unsafe { (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
+        let win = unsafe {
+            (GetKeyState(VK_LWIN as i32) as u16 & 0x8000) != 0
+                || (GetKeyState(VK_RWIN as i32) as u16 & 0x8000) != 0
+        };
+        if let Ok(mut g) = self.inner.lock() {
+            g.tracker.on_key_up(vkey, ctrl, shift, alt, win);
+        }
+    }
+
     fn unadvise_edit_sink(&self) {
-        let (old_ctx, old_cookie) = if let Ok(mut g) = self.inner.lock() {
+        let (old_ctx, old_cookie) = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             (g.edit_sink_context.take(), std::mem::take(&mut g.edit_sink_cookie))
-        } else {
-            return;
         };
         if old_cookie != 0 {
             if let Some(ctx) = old_ctx {
@@ -547,7 +572,34 @@ impl SmartKeyTextService {
             g.pending_high_surrogate = None;
             g.ctx_counter = g.ctx_counter.saturating_add(1);
             if !g.session.is_null() && !g.engine.is_null() {
-                unsafe { smartkey_session_reset(g.session, g.engine) };
+                if g.lang_switch_active {
+                    unsafe {
+                        smartkey_session_reset_for_lang_switch(g.session, g.engine);
+                    }
+                } else {
+                    let now_ms = g.start.elapsed().as_millis() as u64;
+                    let mut unused = SmartKeyAction::default();
+                    unsafe {
+                        smartkey_session_process_key(
+                            g.session,
+                            g.engine,
+                            SMARTKEY_KEY_FOCUS_LOST,
+                            0,
+                            now_ms,
+                            &mut unused,
+                        );
+                        smartkey_session_reset(g.session, g.engine);
+                    }
+                }
+            }
+            if doc_opt.is_some() {
+                g.lang_switch_active = false;
+                if !g.engine.is_null() {
+                    let mut dummy = std::mem::MaybeUninit::<SmartKeySettings>::zeroed();
+                    unsafe {
+                        smartkey_engine_get_settings(g.engine, dummy.as_mut_ptr());
+                    }
+                }
             }
         }
 
@@ -653,33 +705,31 @@ impl ITfTextInputProcessor_Impl for SmartKeyTextService_Impl {
     fn Deactivate(&self) -> windows_core::Result<()> {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             self.unadvise_edit_sink();
-            let (tm_opt, tm_cookie, lang_cookie, active_lang_cookie, tid, key_advised) =
-                if let Ok(mut g) = self.inner.lock() {
-                    g.tracker.reset();
-                    g.pending_high_surrogate = None;
-                    g.lang_switch_active = false;
-                    let tm = g.thread_mgr.take();
-                    let tc = std::mem::take(&mut g.thread_mgr_cookie);
-                    let lc = std::mem::take(&mut g.lang_profile_cookie);
-                    let alc = std::mem::take(&mut g.active_lang_profile_cookie);
-                    let tid = std::mem::take(&mut g.tid);
-                    let ka = std::mem::take(&mut g.key_sink_advised);
-                    if !g.session.is_null() && !g.engine.is_null() {
-                        unsafe { smartkey_session_reset_for_lang_switch(g.session, g.engine) };
-                    }
-                    if !g.session.is_null() {
-                        unsafe { smartkey_session_free(g.session) };
-                        g.session = std::ptr::null_mut();
-                    }
-                    if !g.engine.is_null() {
-                        unsafe { smartkey_engine_free(g.engine) };
-                        g.engine = std::ptr::null_mut();
-                    }
-                    g.trace = None;
-                    (tm, tc, lc, alc, tid, ka)
-                } else {
-                    return;
-                };
+            let (tm_opt, tm_cookie, lang_cookie, active_lang_cookie, tid, key_advised) = {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.tracker.reset();
+                g.pending_high_surrogate = None;
+                g.lang_switch_active = false;
+                let tm = g.thread_mgr.take();
+                let tc = std::mem::take(&mut g.thread_mgr_cookie);
+                let lc = std::mem::take(&mut g.lang_profile_cookie);
+                let alc = std::mem::take(&mut g.active_lang_profile_cookie);
+                let tid = std::mem::take(&mut g.tid);
+                let ka = std::mem::take(&mut g.key_sink_advised);
+                if !g.session.is_null() && !g.engine.is_null() {
+                    unsafe { smartkey_session_reset_for_lang_switch(g.session, g.engine) };
+                }
+                if !g.session.is_null() {
+                    unsafe { smartkey_session_free(g.session) };
+                    g.session = std::ptr::null_mut();
+                }
+                if !g.engine.is_null() {
+                    unsafe { smartkey_engine_free(g.engine) };
+                    g.engine = std::ptr::null_mut();
+                }
+                g.trace = None;
+                (tm, tc, lc, alc, tid, ka)
+            };
             self.tid_fast.store(0, Ordering::SeqCst);
             if let Some(tm) = tm_opt {
                 if key_advised {
@@ -712,6 +762,13 @@ impl ITfTextInputProcessorEx_Impl for SmartKeyTextService_Impl {
         _dwflags: u32,
     ) -> windows_core::Result<()> {
         catch_unwind(AssertUnwindSafe(|| -> windows_core::Result<()> {
+            let already_active = self.tid_fast.load(Ordering::SeqCst) != 0 || {
+                let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.thread_mgr.is_some() || !g.engine.is_null() || !g.session.is_null()
+            };
+            if already_active {
+                let _ = self.Deactivate();
+            }
             let tm = ptim.ok()?.clone();
             let (immersive, _secure) = is_immersive_or_secure(&tm);
             let (eng, readonly_mode, log_dir_opt) = init_engine_for_process(immersive);
@@ -830,8 +887,15 @@ impl ITfTextEditSink_Impl for SmartKeyTextService_Impl {
             let Some(range) = range_opt else {
                 return;
             };
-            let pre_u16 = read_utf16_before_caret(ecreadonly, &range, 64).unwrap_or_default();
-            let post_u16 = read_utf16_after_caret(ecreadonly, &range, 64).unwrap_or_default();
+            let caret_anchor = if sel[0].style.ase == TF_AE_START {
+                TF_ANCHOR_START
+            } else {
+                TF_ANCHOR_END
+            };
+            let pre_u16 =
+                read_utf16_before_caret(ecreadonly, &range, 64, caret_anchor).unwrap_or_default();
+            let post_u16 =
+                read_utf16_after_caret(ecreadonly, &range, 64, caret_anchor).unwrap_or_default();
             let pre_str = String::from_utf16_lossy(&pre_u16);
             let post_str = String::from_utf16_lossy(&post_u16);
             let cursor_chars = pre_str.chars().count() as u32;
@@ -888,6 +952,12 @@ impl ITfKeyEventSink_Impl for SmartKeyTextService_Impl {
                     .ok()
                     .and_then(|mut g| {
                         g.lang_switch_active = false;
+                        if !g.engine.is_null() {
+                            let mut dummy = std::mem::MaybeUninit::<SmartKeySettings>::zeroed();
+                            unsafe {
+                                smartkey_engine_get_settings(g.engine, dummy.as_mut_ptr());
+                            }
+                        }
                         g.thread_mgr.clone()
                     })
                     .and_then(|tm| unsafe { tm.GetFocus().ok() });
@@ -923,8 +993,21 @@ impl ITfKeyEventSink_Impl for SmartKeyTextService_Impl {
                 session: session_ptr,
                 engine: engine_ptr,
             };
+            let trace_on = unsafe { smartkey_engine_is_trace_enabled(engine_ptr) };
+            let s0 = if trace_on {
+                let snap = bridge.snapshot();
+                format_snapshot_compact(
+                    &snap.mode,
+                    &snap.buf,
+                    &snap.aux,
+                    &snap.prev,
+                    snap.trailing_count,
+                )
+            } else {
+                String::new()
+            };
             let result = g.tracker.on_test_key_down(&mut bridge, ev);
-            if unsafe { smartkey_engine_is_trace_enabled(engine_ptr) } {
+            if trace_on {
                 let snap = bridge.snapshot();
                 let s1 = format_snapshot_compact(
                     &snap.mode,
@@ -946,8 +1029,8 @@ impl ITfKeyEventSink_Impl for SmartKeyTextService_Impl {
                         ch.as_deref(),
                         None,
                         None,
-                        &s1,
-                        None,
+                        &s0,
+                        Some(&s1),
                     );
                 }
             }
@@ -960,9 +1043,12 @@ impl ITfKeyEventSink_Impl for SmartKeyTextService_Impl {
     fn OnTestKeyUp(
         &self,
         _pic: Ref<'_, ITfContext>,
-        _wparam: WPARAM,
+        wparam: WPARAM,
         _lparam: LPARAM,
     ) -> windows_core::Result<BOOL> {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            self.observe_key_up(wparam);
+        }));
         Ok(BOOL(0))
     }
 
@@ -1097,17 +1183,7 @@ impl ITfKeyEventSink_Impl for SmartKeyTextService_Impl {
         _lparam: LPARAM,
     ) -> windows_core::Result<BOOL> {
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            let vkey = (wparam.0 & 0xFFFF) as u16;
-            let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
-            let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
-            let alt = unsafe { (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
-            let win = unsafe {
-                (GetKeyState(VK_LWIN as i32) as u16 & 0x8000) != 0
-                    || (GetKeyState(VK_RWIN as i32) as u16 & 0x8000) != 0
-            };
-            if let Ok(mut g) = self.inner.lock() {
-                g.tracker.on_key_up(vkey, ctrl, shift, alt, win);
-            }
+            self.observe_key_up(wparam);
         }));
         Ok(BOOL(0))
     }
@@ -1219,6 +1295,7 @@ mod tests {
         let unk: windows_core::IUnknown = svc_inner.into();
         let lang_sink: ITfLanguageProfileNotifySink = unk.cast().unwrap();
         let active_sink: ITfActiveLanguageProfileNotifySink = unk.cast().unwrap();
+        let tm_sink: ITfThreadMgrEventSink = unk.cast().unwrap();
         let key_sink: ITfKeyEventSink = unk.cast().unwrap();
         let tip: ITfTextInputProcessor = unk.cast().unwrap();
         let _tip_ex: ITfTextInputProcessorEx = unk.cast().unwrap();
@@ -1228,6 +1305,13 @@ mod tests {
         unsafe { lang_sink.OnLanguageChanged() }.unwrap();
         // Focus-loss immediately following a language switch must use reset_for_lang_switch,
         // not SMARTKEY_KEY_FOCUS_LOST, so EditingRestored is not session-blocked.
+        unsafe {
+            tm_sink.OnSetFocus(
+                Option::<&ITfDocumentMgr>::None,
+                Option::<&ITfDocumentMgr>::None,
+            )
+        }
+        .unwrap();
         unsafe { key_sink.OnSetFocus(false) }.unwrap();
 
         let mut snap = SmartKeySessionSnapshot::default();
@@ -1240,6 +1324,89 @@ mod tests {
         assert!(!unsafe {
             smartkey_engine_is_pair_blocked(eng, c_typed.as_ptr(), c_cand.as_ptr())
         });
+
+        unsafe { tip.Deactivate() }.unwrap();
+    }
+
+    #[test]
+    fn thread_mgr_focus_loss_finalizes_restored_pair_with_monotonic_clock() {
+        let svc_inner = SmartKeyTextService::new();
+        let eng = unsafe {
+            smartkey_engine_new(std::ptr::null(), std::ptr::null(), SMARTKEY_PRESET_BALANCED)
+        };
+        assert!(!eng.is_null());
+        let sess = smartkey_session_new();
+        assert!(!sess.is_null());
+
+        {
+            let mut g = svc_inner.inner.lock().unwrap();
+            g.engine = eng;
+            g.session = sess;
+        }
+
+        let mut act = SmartKeyAction::default();
+        for (idx, cp) in ['h' as u32, 'o' as u32, 'k' as u32, ' ' as u32]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(unsafe {
+                smartkey_session_process_key(
+                    sess,
+                    eng,
+                    SMARTKEY_KEY_CHAR,
+                    cp,
+                    100 + idx as u64 * 10,
+                    &mut act,
+                )
+            });
+        }
+        assert_eq!(act.kind, SMARTKEY_ACTION_REPLACE);
+        assert!(unsafe {
+            smartkey_session_process_key(sess, eng, SMARTKEY_KEY_BACKSPACE, 0, 180, &mut act)
+        });
+        assert!(unsafe {
+            smartkey_session_process_key(sess, eng, SMARTKEY_KEY_BACKSPACE, 0, 200, &mut act)
+        });
+        assert_eq!(act.kind, SMARTKEY_ACTION_REPLACE);
+
+        let unk: windows_core::IUnknown = svc_inner.into();
+        let tm_sink: ITfThreadMgrEventSink = unk.cast().unwrap();
+        let tip: ITfTextInputProcessor = unk.cast().unwrap();
+
+        unsafe {
+            tm_sink.OnSetFocus(
+                Option::<&ITfDocumentMgr>::None,
+                Option::<&ITfDocumentMgr>::None,
+            )
+        }
+        .unwrap();
+
+        let c_typed = CString::new("hok").unwrap();
+        let c_cand = CString::new("hot").unwrap();
+        assert!(unsafe {
+            smartkey_engine_is_pair_blocked(eng, c_typed.as_ptr(), c_cand.as_ptr())
+        });
+
+        for (idx, cp) in ['t' as u32, 'e' as u32, 'h' as u32, ' ' as u32]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(unsafe {
+                smartkey_session_process_key(
+                    sess,
+                    eng,
+                    SMARTKEY_KEY_CHAR,
+                    cp,
+                    500 + idx as u64 * 10,
+                    &mut act,
+                )
+            });
+        }
+        assert_eq!(act.kind, SMARTKEY_ACTION_REPLACE);
+        assert!(unsafe {
+            smartkey_session_process_key(sess, eng, SMARTKEY_KEY_BACKSPACE, 0, 100_000, &mut act)
+        });
+        assert_ne!(act.kind, SMARTKEY_ACTION_REPLACE);
 
         unsafe { tip.Deactivate() }.unwrap();
     }

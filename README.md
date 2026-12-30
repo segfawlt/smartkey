@@ -1,8 +1,8 @@
 # SmartKey
 
-On-device, privacy-first autocorrect for physical PC keyboards — no cloud, no telemetry, no machine learning.
+On-device, privacy-first autocorrect for physical PC keyboards — 100% offline, no cloud, no telemetry.
 
-SmartKey fixes everyday typing slips (transpositions, doubled letters, pinky misses, Shift timing, clipped spaces) as you type, steps out of terminals, code editors, and password fields automatically, and learns from a single BackSpace in a plain-text config file you own.
+SmartKey fixes everyday typing slips (transpositions, doubled letters, pinky misses, Shift timing, clipped spaces) as you type, steps out of terminals, code editors, and password fields automatically, and learns from BackSpace undo in a plain-text config file you own.
 
 > [!WARNING]
 > **Alpha software.** Expect rough edges across desktop environments, distros, and edge-case apps:
@@ -98,7 +98,7 @@ Other build targets:
 SmartKey runs a pure-Rust engine inside your Linux `fcitx5` input method:
 
 1. **Autocorrect engine (Layer 1).** When you finish a word, a zero-copy `.skdict` lexicon checks it against real words and ~96,000 curated keyboard typos using Damerau–Levenshtein automata and a character-multiset rescue pass (~1 µs median, < 1 ms p99). Terminals, IDEs, URLs, inline code, mixed-case identifiers (`useState`, `iOS`), and ALL-CAPS tokens are shielded by design.
-2. **Deterministic learning (Layer 2).** One `BackSpace` within 5 s reverts an unwanted correction; fixing the same typo twice promotes it to your personal dictionary/rules in `rules.toml` (inspectable, editable, Git-friendly).
+2. **Deterministic learning (Layer 2).** Pressing `BackSpace` within 5 s reverts an unwanted correction (two-step after a space by default, or single-press in `immediate` mode); fixing the same typo twice promotes it to your personal dictionary/rules in `rules.toml` (inspectable, editable, Git-friendly).
 3. **Bilingual Vietnamese bridge.** Detects `fcitx5-lotus` input to rescue broken Telex sequences (`nuowcss` → `nước`) without interfering with English prose.
 
 Manage learning, review staged candidates, and configure settings via the interactive TUI (`smartkey tui` / `smartkey ui`) or CLI (`smartkey status | toggle | rules | config | plugin | dict | app | log | trace | explain | repl`).

@@ -11,7 +11,7 @@ date: 2026-11-18
 
 ## Context
 
-While building [`extractSurroundingSlice`](../../adapters/fcitx5-smartkey/src/smartkey-addon.h) to capture live cursor windows (`scr`) around Vietnamese text such as `"cần |sinh"`, Fcitx5's `InputContext::surroundingText()` contract creates a recurring offset mismatch trap.
+While building [`extractSurroundingSlice`](../../../adapters/fcitx5-smartkey/src/smartkey-addon.h) to capture live cursor windows (`scr`) around Vietnamese text such as `"cần |sinh"`, Fcitx5's `InputContext::surroundingText()` contract creates a recurring offset mismatch trap.
 
 ## Guidance
 

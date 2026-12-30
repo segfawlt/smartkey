@@ -493,12 +493,12 @@ impl App {
             ],
             Screen::Settings => vec![("j k", "move"), ("←→", "change"), ("{}", "section")],
         };
-        if !self.undo_stack.is_empty()
+        if self.has_actionable_undo()
             && !(self.screen == Screen::Review && self.review_tab == ReviewTab::Changes)
         {
             pairs.push(("u", "undo"));
         }
-        if !self.redo_stack.is_empty() {
+        if self.has_actionable_redo() {
             pairs.push(("C-r", "redo"));
         }
         pairs.extend([

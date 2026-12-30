@@ -1624,8 +1624,13 @@ fn apply_vietnamese_casing(raw_typed: &str, lower_vi: &str) -> String {
         return lower_vi.to_uppercase();
     }
 
-    // Title Case or Initial Double-Cap Shift Slip ("Ttieengs" or "TTieengs" -> "Tiếng"):
-    if first.is_uppercase() {
+    // Title Case, Initial Double-Cap Shift Slip ("Ttieengs" / "TTieengs" -> "Tiếng"),
+    // or CapsLock-inverted typing ("cHAOF" -> "Chào", "dDUOWCJ" -> "Được"):
+    let is_capslock_inverted = first.is_lowercase()
+        && rest.len() >= 2
+        && rest.iter().all(|c| !c.is_lowercase())
+        && rest.iter().any(|c| c.is_uppercase());
+    if first.is_uppercase() || is_capslock_inverted {
         let mut vi_chars = lower_vi.chars();
         let Some(vi_first) = vi_chars.next() else {
             return String::new();
@@ -2207,23 +2212,60 @@ pub fn backspace_telex_keys(raw_keys: &str, opts: LotusOptions, dict: &[Box<str>
         return raw_popped;
     };
 
-    let mut out = String::with_capacity(raw_keys.len());
-    for t in &eng.composition {
-        if t.id == last_app_id {
+    let before_has_tone = has_vietnamese_tone(&before_preedit);
+    let mut cleared_mark_up_to: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
+    let mut cleared_tone_up_to: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
+    let surviving: Vec<&Transformation> = eng
+        .composition
+        .iter()
+        .filter(|t| {
+            t.id != last_app_id
+                && t.target
+                    .map(|tid| find_root_target(&eng.composition, tid))
+                    != Some(last_app_id)
+        })
+        .collect();
+    for t in &surviving {
+        if t.rule.key != '\0' {
             continue;
         }
-        if let Some(tid) = t.target {
-            if find_root_target(&eng.composition, tid) == last_app_id {
-                continue;
+        let Some(tid) = t.target else {
+            continue;
+        };
+        let root_id = find_root_target(&eng.composition, tid);
+        match t.rule.effect_type {
+            EffectType::MarkTransformation(Mark::None) => {
+                cleared_mark_up_to.insert(root_id, t.id);
             }
+            EffectType::ToneTransformation(Tone::None) => {
+                let is_tone_shift = before_has_tone
+                    && eng.composition.iter().any(|later| {
+                        later.id == t.id + 1
+                            && later.rule.key == '\0'
+                            && matches!(
+                                later.rule.effect_type,
+                                EffectType::ToneTransformation(tone) if tone != Tone::None
+                            )
+                    });
+                if !is_tone_shift {
+                    cleared_tone_up_to.insert(root_id, t.id);
+                }
+            }
+            _ => {}
         }
+    }
+
+    let mut out = String::with_capacity(raw_keys.len());
+    for t in surviving {
         if t.rule.key == '\0' {
             if matches!(t.rule.effect_type, EffectType::MarkTransformation(Mark::Raw)) {
                 if let Some(tid) = t.target {
                     let root_id = find_root_target(&eng.composition, tid);
                     if let Some(root) = eng.composition.iter().find(|r| r.id == root_id) {
                         if root.rule.key != '\0' {
-                            out.push(if t.is_upper_case {
+                            out.push(if t.is_upper_case || root.is_upper_case {
                                 root.rule.key.to_ascii_uppercase()
                             } else {
                                 root.rule.key
@@ -2233,6 +2275,23 @@ pub fn backspace_telex_keys(raw_keys: &str, opts: LotusOptions, dict: &[Box<str>
                 }
             }
             continue;
+        }
+        if let Some(tid) = t.target {
+            let root_id = find_root_target(&eng.composition, tid);
+            if matches!(t.rule.effect_type, EffectType::MarkTransformation(_))
+                && cleared_mark_up_to
+                    .get(&root_id)
+                    .is_some_and(|&clear_id| t.id < clear_id)
+            {
+                continue;
+            }
+            if matches!(t.rule.effect_type, EffectType::ToneTransformation(_))
+                && cleared_tone_up_to
+                    .get(&root_id)
+                    .is_some_and(|&clear_id| t.id < clear_id)
+            {
+                continue;
+            }
         }
         if t.is_upper_case {
             out.push(t.rule.key.to_ascii_uppercase());
@@ -2424,6 +2483,7 @@ mod tests {
         assert_eq!(rescue_telex_typo("heloj"), None);
     }
 
+    #[cfg(feature = "bundled-vi")]
     #[test]
     fn test_rescue_omitted_ie_ye_circumflex_and_unique_mark_without_bare_ascii_fp() {
         // Strategy 5a: `tienf` previously hit Strategy 5 and mis-rescued to `tiẻn`; must rescue
@@ -2581,6 +2641,10 @@ mod tests {
         // đ and 3x d undo:
         assert_eq!(bs("dd"), "");
         assert_eq!(bs("ddi"), "dd");
+        assert_eq!(
+            backspace_telex_keys("ddWwa", LotusOptions::default(), &[]),
+            "ddWw"
+        );
         assert_eq!(pre("dd"), "đ");
         assert_eq!(bs("ddd"), "d");
 
@@ -2683,5 +2747,52 @@ mod tests {
         )
         .expect("high-freq single candidate clears VI_MIN_RESCUE_SCORE");
         assert_eq!(cold_high.replacement, "tiền");
+    }
+
+    #[test]
+    fn backspace_telex_drops_cancelled_mark_and_tone_keys() {
+        let bs_preedit = |raw: &str| {
+            let next = backspace_telex_word(raw);
+            simulate_lotus_word(&next).preedit_before_break
+        };
+        assert_eq!(bs_preedit("ddooo"), "đo");
+        assert_eq!(bs_preedit("thooof"), "thò");
+        let no_restore = LotusOptions {
+            auto_non_vn_restore: false,
+            ..LotusOptions::default()
+        };
+        let dict = resolve_default_vi_syllables();
+        let ddooss_next = backspace_telex_keys("ddooss", no_restore, &dict);
+        assert_eq!(
+            simulate_lotus_word_with_dict(&ddooss_next, no_restore, &dict).preedit_before_break,
+            "đô",
+            "ddooss (no_restore) -> {ddooss_next:?}"
+        );
+        assert_eq!(bs_preedit("hoas"), "ho");
+        assert_eq!(bs_preedit("tieengs"), "tiến");
+    }
+
+    #[test]
+    fn backspace_telex_preserves_tone_across_refresh_last_tone_target() {
+        let dict = resolve_default_vi_syllables();
+        let no_restore = LotusOptions {
+            auto_non_vn_restore: false,
+            ..LotusOptions::default()
+        };
+        assert_eq!(backspace_telex_keys("busy", no_restore, &dict), "bus");
+        assert_eq!(backspace_telex_keys("bosa", no_restore, &dict), "bos");
+        assert_eq!(backspace_telex_keys("tuyse", no_restore, &dict), "tuys");
+        assert_eq!(backspace_telex_keys("giso", no_restore, &dict), "gis");
+        assert_eq!(backspace_telex_keys("buss", no_restore, &dict), "bu");
+        assert_eq!(backspace_telex_keys("buys", no_restore, &dict), "bu");
+        assert_eq!(backspace_telex_keys("ddusyz", no_restore, &dict), "ddu");
+    }
+
+    #[test]
+    fn apply_vietnamese_casing_handles_capslock_inverted_words() {
+        assert_eq!(apply_vietnamese_casing("cHAOF", "chào"), "Chào");
+        assert_eq!(apply_vietnamese_casing("dDUOWCJ", "được"), "Được");
+        assert_eq!(apply_vietnamese_casing("tTIEENGS", "tiếng"), "Tiếng");
+        assert_eq!(apply_vietnamese_casing("oO", "ô"), "ô");
     }
 }

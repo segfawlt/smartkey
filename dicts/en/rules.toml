@@ -303,11 +303,6 @@ fix = "you'll"
 kind = "contraction"
 
 [[replacements]]
-typed = "they'll"
-fix = "they'll"
-kind = "contraction"
-
-[[replacements]]
 typed = "theyll"
 fix = "they'll"
 kind = "contraction"
@@ -431,6 +426,11 @@ kind = "transposed_apostrophe"
 [[replacements]]
 typed = "must'nt"
 fix = "mustn't"
+kind = "transposed_apostrophe"
+
+[[replacements]]
+typed = "need'nt"
+fix = "needn't"
 kind = "transposed_apostrophe"
 
 [[replacements]]

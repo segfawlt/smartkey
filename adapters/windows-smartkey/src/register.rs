@@ -15,8 +15,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, GetModuleFileNameW};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
-    REG_SZ,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ,
+    REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH};
 use windows::Win32::UI::Input::KeyboardAndMouse::HKL;
@@ -45,7 +45,18 @@ pub fn increment_dll_ref() {
 }
 
 pub fn decrement_dll_ref() {
-    DLL_REF_COUNT.fetch_sub(1, Ordering::SeqCst);
+    let mut cur = DLL_REF_COUNT.load(Ordering::SeqCst);
+    while cur > 0 {
+        match DLL_REF_COUNT.compare_exchange_weak(
+            cur,
+            cur - 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return,
+            Err(next) => cur = next,
+        }
+    }
 }
 
 fn to_wide_nul(s: &str) -> Vec<u16> {
@@ -154,10 +165,13 @@ fn write_clsid_registry(root: HKEY, dll_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn delete_clsid_registry(root: HKEY) {
+fn delete_clsid_registry(root: HKEY) -> Result<(), String> {
     let key = to_wide_nul(&clsid_subkey());
-    unsafe {
-        let _ = RegDeleteTreeW(root, PCWSTR(key.as_ptr()));
+    let status = unsafe { RegDeleteTreeW(root, PCWSTR(key.as_ptr())) };
+    if status == WIN32_ERROR(0) || status == WIN32_ERROR(2) {
+        Ok(())
+    } else {
+        Err(format!("RegDeleteTreeW failed: {}", status.0))
     }
 }
 
@@ -195,9 +209,15 @@ fn query_clsid_inproc(root: HKEY) -> Option<PathBuf> {
                 Some(&mut len_inout),
             )
         } == WIN32_ERROR(0)
+            && (reg_type == REG_SZ || reg_type == REG_EXPAND_SZ)
         {
             let wlen = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            let s = String::from_utf16_lossy(&buf[..wlen]);
+            let raw = String::from_utf16_lossy(&buf[..wlen]);
+            let s = if reg_type == REG_EXPAND_SZ {
+                crate::state::expand_percent_env_vars_with(&raw, |k| std::env::var(k).ok())
+            } else {
+                raw
+            };
             if !s.trim().is_empty() {
                 out = Some(PathBuf::from(s));
             }
@@ -252,59 +272,77 @@ pub fn register_server(dll_path: &Path, per_user_clsid: bool) -> Result<(), Stri
     write_clsid_registry(root, dll_path)?;
 
     let _com = ComApartmentGuard::enter();
+    let mut profiles_opt: Option<ITfInputProcessorProfiles> = None;
+    let mut profile_registered = false;
 
-    let profiles: ITfInputProcessorProfiles =
-        unsafe { CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|e| format!("CoCreateInstance(ITfInputProcessorProfiles) failed: {e}"))?;
+    let res = (|| -> Result<(), String> {
+        let profiles: ITfInputProcessorProfiles =
+            unsafe { CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|e| format!("CoCreateInstance(ITfInputProcessorProfiles) failed: {e}"))?;
 
-    unsafe { profiles.Register(&CLSID_SMARTKEY_TEXT_SERVICE) }
-        .map_err(|e| format!("ITfInputProcessorProfiles::Register failed: {e}"))?;
+        unsafe { profiles.Register(&CLSID_SMARTKEY_TEXT_SERVICE) }
+            .map_err(|e| format!("ITfInputProcessorProfiles::Register failed: {e}"))?;
+        profile_registered = true;
+        profiles_opt = Some(profiles.clone());
 
-    let profile_mgr: ITfInputProcessorProfileMgr = profiles
-        .cast()
-        .map_err(|e| format!("QI ITfInputProcessorProfileMgr failed: {e}"))?;
+        let profile_mgr: ITfInputProcessorProfileMgr = profiles
+            .cast()
+            .map_err(|e| format!("QI ITfInputProcessorProfileMgr failed: {e}"))?;
 
-    let desc_w = to_wide_nul(SMARTKEY_DISPLAY_NAME);
-    let icon_w = to_wide_nul(&dll_path.to_string_lossy());
-    unsafe {
-        profile_mgr.RegisterProfile(
-            &CLSID_SMARTKEY_TEXT_SERVICE,
-            LANGID_EN_US,
-            &GUID_SMARTKEY_PROFILE_EN_US,
-            &desc_w[..desc_w.len() - 1],
-            &icon_w[..icon_w.len() - 1],
-            0,
-            HKL::default(),
-            0,
-            true,
-            0,
-        )
-    }
-    .map_err(|e| format!("RegisterProfile failed: {e}"))?;
-
-    let _ = unsafe {
-        profile_mgr.ActivateProfile(
-            TF_PROFILETYPE_INPUTPROCESSOR,
-            LANGID_EN_US,
-            &CLSID_SMARTKEY_TEXT_SERVICE,
-            &GUID_SMARTKEY_PROFILE_EN_US,
-            HKL::default(),
-            TF_IPPMF_ENABLEPROFILE | TF_IPPMF_FORSESSION,
-        )
-    };
-
-    let cat_mgr: ITfCategoryMgr =
-        unsafe { CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|e| format!("CoCreateInstance(ITfCategoryMgr) failed: {e}"))?;
-    for cat in CATEGORIES {
+        let desc_w = to_wide_nul(SMARTKEY_DISPLAY_NAME);
+        let icon_w = to_wide_nul(&dll_path.to_string_lossy());
         unsafe {
-            cat_mgr.RegisterCategory(
+            profile_mgr.RegisterProfile(
                 &CLSID_SMARTKEY_TEXT_SERVICE,
-                cat,
-                &CLSID_SMARTKEY_TEXT_SERVICE,
+                LANGID_EN_US,
+                &GUID_SMARTKEY_PROFILE_EN_US,
+                &desc_w[..desc_w.len() - 1],
+                &icon_w[..icon_w.len() - 1],
+                0,
+                HKL::default(),
+                0,
+                true,
+                0,
             )
         }
-        .map_err(|e| format!("RegisterCategory failed: {e}"))?;
+        .map_err(|e| format!("RegisterProfile failed: {e}"))?;
+
+        let _ = unsafe {
+            profile_mgr.ActivateProfile(
+                TF_PROFILETYPE_INPUTPROCESSOR,
+                LANGID_EN_US,
+                &CLSID_SMARTKEY_TEXT_SERVICE,
+                &GUID_SMARTKEY_PROFILE_EN_US,
+                HKL::default(),
+                TF_IPPMF_ENABLEPROFILE | TF_IPPMF_FORSESSION,
+            )
+        };
+
+        let cat_mgr: ITfCategoryMgr =
+            unsafe { CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|e| format!("CoCreateInstance(ITfCategoryMgr) failed: {e}"))?;
+        for cat in CATEGORIES {
+            unsafe {
+                cat_mgr.RegisterCategory(
+                    &CLSID_SMARTKEY_TEXT_SERVICE,
+                    cat,
+                    &CLSID_SMARTKEY_TEXT_SERVICE,
+                )
+            }
+            .map_err(|e| format!("RegisterCategory failed: {e}"))?;
+        }
+
+        Ok(())
+    })();
+
+    if let Err(err) = res {
+        if profile_registered {
+            if let Some(profiles) = profiles_opt {
+                let _ = unsafe { profiles.Unregister(&CLSID_SMARTKEY_TEXT_SERVICE) };
+            }
+        }
+        let _ = delete_clsid_registry(root);
+        return Err(err);
     }
 
     Ok(())
@@ -359,16 +397,31 @@ pub fn unregister_server(per_user_clsid: bool) -> Result<(), String> {
     }
 
     if per_user_clsid {
-        delete_clsid_registry(HKEY_CURRENT_USER);
+        delete_clsid_registry(HKEY_CURRENT_USER)?;
     } else {
-        delete_clsid_registry(HKEY_LOCAL_MACHINE);
-        delete_clsid_registry(HKEY_CURRENT_USER);
+        let hklm_res = delete_clsid_registry(HKEY_LOCAL_MACHINE);
+        let hkcu_res = delete_clsid_registry(HKEY_CURRENT_USER);
+        hklm_res?;
+        hkcu_res?;
     }
     Ok(())
 }
 
 #[implement(IClassFactory)]
 struct SmartKeyClassFactory;
+
+impl SmartKeyClassFactory {
+    fn new() -> Self {
+        increment_dll_ref();
+        Self
+    }
+}
+
+impl Drop for SmartKeyClassFactory {
+    fn drop(&mut self) {
+        decrement_dll_ref();
+    }
+}
 
 impl IClassFactory_Impl for SmartKeyClassFactory_Impl {
     fn CreateInstance(
@@ -444,7 +497,7 @@ pub unsafe extern "system" fn DllGetClassObject(
         if *rclsid != CLSID_SMARTKEY_TEXT_SERVICE {
             return CLASS_E_CLASSNOTAVAILABLE;
         }
-        let factory: windows_core::IUnknown = SmartKeyClassFactory.into();
+        let factory: windows_core::IUnknown = SmartKeyClassFactory::new().into();
         factory.query(riid, ppv)
     }))
     .unwrap_or(E_FAIL)
@@ -491,8 +544,13 @@ pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
 #[no_mangle]
 pub unsafe extern "system" fn DllUnregisterServer() -> HRESULT {
     catch_unwind(AssertUnwindSafe(|| -> HRESULT {
-        let _ = unregister_server(false);
-        S_OK
+        if unregister_server(false).is_ok() {
+            return S_OK;
+        }
+        if unregister_server(true).is_ok() {
+            return S_OK;
+        }
+        SELFREG_E_CLASS
     }))
     .unwrap_or(E_FAIL)
 }
@@ -518,6 +576,10 @@ mod tests {
 
     #[test]
     fn class_factory_creates_service_and_guards_null_or_aggregation() {
+        static DLL_REF_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = DLL_REF_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base_refs = DLL_REF_COUNT.load(Ordering::SeqCst);
+
         let mut factory_ptr: *mut c_void = std::ptr::null_mut();
         let hr = unsafe {
             DllGetClassObject(
@@ -529,6 +591,8 @@ mod tests {
         assert_eq!(hr, S_OK);
         assert!(!factory_ptr.is_null());
         let factory: IClassFactory = unsafe { IClassFactory::from_raw(factory_ptr) };
+        assert!(DLL_REF_COUNT.load(Ordering::SeqCst) > base_refs);
+        assert_eq!(unsafe { DllCanUnloadNow() }, S_FALSE);
 
         let err_null = unsafe {
             (windows_core::Interface::vtable(&factory).CreateInstance)(
@@ -540,14 +604,25 @@ mod tests {
         };
         assert_eq!(err_null, E_NOINTERFACE);
 
-        let outer: windows_core::IUnknown = SmartKeyClassFactory.into();
+        let outer: windows_core::IUnknown = SmartKeyClassFactory::new().into();
         let err_agg = unsafe { factory.CreateInstance::<_, windows_core::IUnknown>(&outer) };
         assert_eq!(err_agg.unwrap_err().code(), CLASS_E_NOAGGREGATION);
+        drop(outer);
 
-        let _svc: windows_core::IUnknown = unsafe {
+        let svc: windows_core::IUnknown = unsafe {
             factory
                 .CreateInstance(None)
                 .expect("CreateInstance should succeed")
         };
+        drop(svc);
+        drop(factory);
+        assert_eq!(DLL_REF_COUNT.load(Ordering::SeqCst), base_refs);
+
+        // Unmatched LockServer(false) must saturate at 0 instead of wrapping to usize::MAX.
+        let prev = DLL_REF_COUNT.swap(0, Ordering::SeqCst);
+        decrement_dll_ref();
+        assert_eq!(DLL_REF_COUNT.load(Ordering::SeqCst), 0);
+        assert_eq!(unsafe { DllCanUnloadNow() }, S_OK);
+        DLL_REF_COUNT.store(prev, Ordering::SeqCst);
     }
 }

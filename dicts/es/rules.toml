@@ -3,9 +3,9 @@
 capitalize_standalone_i = false
 
 function_words = [
-  "a", "al", "con", "de", "del", "e", "el", "en", "es", "la", "las", "lo", "los",
-  "me", "mi", "no", "o", "para", "por", "que", "se", "sin", "su", "sus", "te",
-  "tu", "u", "un", "una", "y",
+  "a", "al", "como", "con", "de", "del", "e", "el", "en", "es", "la", "las", "le", "les",
+  "lo", "los", "me", "mi", "ni", "no", "nos", "o", "os", "para", "pero", "por", "que", "se",
+  "sin", "su", "sus", "sí", "te", "tu", "u", "un", "una", "y", "ya",
 ]
 
 bigram_boosts = []
@@ -18,7 +18,8 @@ prefixes = []
 [casing]
 leading_apostrophes = []
 abbreviations = [
-  "sr", "sra", "srta", "dr", "dra", "prof", "etc", "ej", "pág", "págs",
-  "tel", "núm", "aprox", "vol", "cap", "art", "ud", "uds", "vd", "vds",
+  "sr", "sra", "srta", "dr", "dra", "prof", "etc", "ej", "pág", "págs", "pag", "pags",
+  "tel", "núm", "num", "nro", "aprox", "vol", "cap", "art", "ud", "uds", "vd", "vds",
+  "d", "dña", "lic", "ing", "arq", "p", "pp", "fig", "cf", "av", "avda", "dpto", "depto", "cía",
 ]
 exclusions = []

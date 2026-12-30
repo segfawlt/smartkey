@@ -193,7 +193,18 @@ impl MonotonicGbdt {
             _ => return Err(format!("unsupported reranker version {version}")),
         };
         let num_trees = bytes[5] as usize;
+        if num_trees > MAX_TREES {
+            return Err(format!(
+                "reranker tree count {num_trees} exceeds MAX_TREES ({MAX_TREES})"
+            ));
+        }
         let max_depth = bytes[6];
+        if max_depth as usize > MAX_DEPTH {
+            return Err(format!(
+                "reranker max_depth {max_depth} exceeds MAX_DEPTH ({MAX_DEPTH})"
+            ));
+        }
+        let max_nodes_per_tree = (1usize << (max_depth as usize + 1)) - 1;
         let num_features = bytes[7];
         if num_features as usize != expected_features {
             return Err(format!(
@@ -219,6 +230,11 @@ impl MonotonicGbdt {
             }
             let node_count = u16::from_le_bytes(bytes[cursor..cursor + 2].try_into().unwrap()) as usize;
             cursor += 2;
+            if node_count == 0 || node_count > max_nodes_per_tree {
+                return Err(format!(
+                    "invalid node_count {node_count} for max_depth {max_depth} in tree {t_idx}"
+                ));
+            }
             let needed = node_count
                 .checked_mul(9)
                 .ok_or_else(|| "node byte count overflow".to_string())?;
@@ -270,6 +286,19 @@ impl MonotonicGbdt {
                     left_child,
                     right_child,
                 });
+            }
+            let mut stack = vec![(0usize, 0usize)];
+            while let Some((idx, depth)) = stack.pop() {
+                if depth > max_depth as usize {
+                    return Err(format!(
+                        "tree {t_idx} exceeds declared max_depth {max_depth}"
+                    ));
+                }
+                let node = nodes[idx];
+                if node.feature_idx >= 0 {
+                    stack.push((node.left_child as usize, depth + 1));
+                    stack.push((node.right_child as usize, depth + 1));
+                }
             }
             trees.push(MonotonicTree { nodes });
         }
@@ -469,7 +498,8 @@ pub mod train {
                 if gain > best_gain {
                     best_gain = gain;
                     best_feat = Some(f_idx);
-                    best_thresh = 0.5 * (v_curr + v_next);
+                    let mid = 0.5 * (v_curr + v_next);
+                    best_thresh = if mid < v_next { mid } else { v_curr };
                     best_left_leaf = l_leaf;
                     best_right_leaf = r_leaf;
                 }
@@ -556,6 +586,41 @@ pub mod train {
         if samples.is_empty() {
             return Err("cannot train monotonic GBDT with zero samples".to_string());
         }
+        if cfg.max_depth > MAX_DEPTH {
+            return Err(format!(
+                "max_depth {} exceeds MAX_DEPTH ({MAX_DEPTH})",
+                cfg.max_depth
+            ));
+        }
+        if !cfg.learning_rate.is_finite()
+            || !(0.0..=MAX_LEARNING_RATE).contains(&cfg.learning_rate)
+        {
+            return Err("learning_rate must be finite and within 0.0..=10.0".to_string());
+        }
+        if !cfg.max_leaf_abs.is_finite()
+            || cfg.max_leaf_abs <= 0.0
+            || cfg.max_leaf_abs > MAX_LEAF_ABS
+        {
+            return Err("max_leaf_abs must be finite and within (0.0, 100.0]".to_string());
+        }
+        if !cfg.l2_reg.is_finite()
+            || cfg.l2_reg < 0.0
+            || !cfg.min_child_hessian.is_finite()
+            || cfg.min_child_hessian < 0.0
+            || !cfg.min_split_gain.is_finite()
+            || cfg.min_split_gain < 0.0
+        {
+            return Err("regularization and split hyperparameters must be finite non-negative numbers".to_string());
+        }
+        if samples.iter().any(|(feats, _)| {
+            feats
+                .iter()
+                .any(|&v| !v.is_finite() || v.abs() > MAX_THRESHOLD_ABS)
+        }) {
+            return Err(format!(
+                "training sample features must be finite and within [-{MAX_THRESHOLD_ABS}, {MAX_THRESHOLD_ABS}]"
+            ));
+        }
         let mut pos = 0usize;
         let mut neg = 0usize;
         let mut pos_w = 0.0f64;
@@ -573,6 +638,9 @@ pub mod train {
             return Err(format!(
                 "training set needs both positives and negatives (pos={pos}, neg={neg})"
             ));
+        }
+        if !pos_w.is_finite() || !neg_w.is_finite() || pos_w <= 0.0 || neg_w <= 0.0 {
+            return Err("training weights w_fp and w_fn must be positive finite numbers".to_string());
         }
         let base_score = ((pos_w / neg_w).ln() as f32).clamp(-4.0, 4.0);
         let mut logits = vec![base_score; samples.len()];
@@ -982,5 +1050,148 @@ mod tests {
                 "expected rejection for base={base_score} lr={lr} thresh={thresh} leaf={leaf}"
             );
         }
+    }
+
+    #[test]
+    fn train_monotonic_gbdt_rejects_zero_or_negative_weights() {
+        let samples = vec![([0.0f32; NUM_FEATURES], true), ([1.0f32; NUM_FEATURES], false)];
+        let cfg = train::TrainConfig {
+            w_fp: 0.0,
+            ..Default::default()
+        };
+        assert!(train::train_monotonic_gbdt(&samples, &cfg).is_err());
+        let cfg = train::TrainConfig {
+            w_fn: -1.0,
+            ..Default::default()
+        };
+        assert!(train::train_monotonic_gbdt(&samples, &cfg).is_err());
+    }
+
+    #[test]
+    fn gbdt_rejects_excess_trees_depth_node_count_and_bad_train_cfg() {
+        let leaf = FlatNode {
+            feature_idx: -1,
+            threshold_or_leaf: 0.0,
+            left_child: 0,
+            right_child: 0,
+        };
+        let split_root = FlatNode {
+            feature_idx: 0,
+            threshold_or_leaf: 0.5,
+            left_child: 1,
+            right_child: 2,
+        };
+
+        // Neutral model (num_trees = 0) roundtrips cleanly.
+        let neutral = MonotonicGbdt::neutral();
+        assert_eq!(
+            MonotonicGbdt::from_bytes(&neutral.to_bytes().unwrap()).unwrap(),
+            neutral
+        );
+
+        // num_trees > MAX_TREES rejected.
+        let too_many_trees = MonotonicGbdt {
+            version: RERANKER_VERSION,
+            max_depth: 1,
+            num_features: NUM_FEATURES as u8,
+            base_score: 0.0,
+            learning_rate: 0.1,
+            trees: vec![MonotonicTree { nodes: vec![leaf] }; MAX_TREES + 1],
+        };
+        assert!(MonotonicGbdt::from_bytes(&too_many_trees.to_bytes().unwrap()).is_err());
+
+        // max_depth > MAX_DEPTH rejected.
+        let too_deep = MonotonicGbdt {
+            version: RERANKER_VERSION,
+            max_depth: (MAX_DEPTH + 1) as u8,
+            num_features: NUM_FEATURES as u8,
+            base_score: 0.0,
+            learning_rate: 0.1,
+            trees: vec![MonotonicTree { nodes: vec![leaf] }],
+        };
+        assert!(MonotonicGbdt::from_bytes(&too_deep.to_bytes().unwrap()).is_err());
+
+        // node_count == 0 rejected.
+        let empty_tree = MonotonicGbdt {
+            version: RERANKER_VERSION,
+            max_depth: 1,
+            num_features: NUM_FEATURES as u8,
+            base_score: 0.0,
+            learning_rate: 0.1,
+            trees: vec![MonotonicTree { nodes: Vec::new() }],
+        };
+        assert!(MonotonicGbdt::from_bytes(&empty_tree.to_bytes().unwrap()).is_err());
+
+        // node_count == 4 with max_depth == 1 (max 3 nodes) rejected.
+        let overfull_tree = MonotonicGbdt {
+            version: RERANKER_VERSION,
+            max_depth: 1,
+            num_features: NUM_FEATURES as u8,
+            base_score: 0.0,
+            learning_rate: 0.1,
+            trees: vec![MonotonicTree {
+                nodes: vec![split_root, leaf, leaf, leaf],
+            }],
+        };
+        assert!(MonotonicGbdt::from_bytes(&overfull_tree.to_bytes().unwrap()).is_err());
+
+        // Trainer rejects max_depth > MAX_DEPTH and NaN learning_rate.
+        let samples = vec![([0.0f32; NUM_FEATURES], true), ([1.0f32; NUM_FEATURES], false)];
+        let bad_depth = train::TrainConfig {
+            max_depth: MAX_DEPTH + 1,
+            ..Default::default()
+        };
+        assert!(train::train_monotonic_gbdt(&samples, &bad_depth).is_err());
+        let bad_lr = train::TrainConfig {
+            learning_rate: f32::NAN,
+            ..Default::default()
+        };
+        assert!(train::train_monotonic_gbdt(&samples, &bad_lr).is_err());
+
+        // Depth-2 linear chain claiming max_depth = 1 (3 nodes <= 3) must be rejected.
+        let deep_chain = MonotonicGbdt {
+            version: RERANKER_VERSION,
+            max_depth: 1,
+            num_features: NUM_FEATURES as u8,
+            base_score: 0.0,
+            learning_rate: 0.1,
+            trees: vec![MonotonicTree {
+                nodes: vec![
+                    FlatNode {
+                        feature_idx: 0,
+                        threshold_or_leaf: 0.5,
+                        left_child: 1,
+                        right_child: 1,
+                    },
+                    FlatNode {
+                        feature_idx: 0,
+                        threshold_or_leaf: 0.8,
+                        left_child: 2,
+                        right_child: 2,
+                    },
+                    leaf,
+                ],
+            }],
+        };
+        assert!(MonotonicGbdt::from_bytes(&deep_chain.to_bytes().unwrap()).is_err());
+
+        // Trainer rejects negative min_split_gain and NaN/out-of-bounds sample features.
+        let bad_gain = train::TrainConfig {
+            min_split_gain: -0.1,
+            ..Default::default()
+        };
+        assert!(train::train_monotonic_gbdt(&samples, &bad_gain).is_err());
+        let mut nan_feat = [0.0f32; NUM_FEATURES];
+        nan_feat[0] = f32::NAN;
+        assert!(
+            train::train_monotonic_gbdt(&[(nan_feat, true), ([1.0f32; NUM_FEATURES], false)], &Default::default())
+                .is_err()
+        );
+        let mut huge_feat = [0.0f32; NUM_FEATURES];
+        huge_feat[0] = 1e6;
+        assert!(
+            train::train_monotonic_gbdt(&[(huge_feat, true), ([1.0f32; NUM_FEATURES], false)], &Default::default())
+                .is_err()
+        );
     }
 }

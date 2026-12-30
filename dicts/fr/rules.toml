@@ -15,7 +15,7 @@ replacements = []
 
 [clitics]
 suffixes = []
-prefixes = ["l", "d", "j", "m", "t", "s", "c", "n", "qu", "jusqu", "lorsqu", "puisqu"]
+prefixes = ["l", "d", "j", "m", "t", "s", "c", "n", "qu", "jusqu", "lorsqu", "puisqu", "quoiqu", "presqu", "quelqu"]
 
 [casing]
 leading_apostrophes = []

@@ -433,6 +433,15 @@ impl<'a> PayloadReader<'a> {
     }
 }
 
+fn is_valid_pack_lang_tag(lang: &str) -> bool {
+    !lang.is_empty()
+        && lang.len() <= 64
+        && lang.as_bytes()[0].is_ascii_alphanumeric()
+        && lang
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn peek_skdict_header_internal(bytes: &[u8]) -> Result<(PackHeader, usize), LexiconError> {
     if bytes.len() < 8 {
         return Err(LexiconError::TruncatedData);
@@ -463,6 +472,9 @@ fn peek_skdict_header_internal(bytes: &[u8]) -> Result<(PackHeader, usize), Lexi
     let lang = std::str::from_utf8(lang_bytes)
         .map_err(LexiconError::Utf8)?
         .to_string();
+    if !is_valid_pack_lang_tag(&lang) {
+        return Err(LexiconError::CorruptSection("header"));
+    }
 
     let pack_version = [r.read_u8()?, r.read_u8()?, r.read_u8()?];
     let tier = match r.read_u8()? {
@@ -483,7 +495,7 @@ fn peek_skdict_header_internal(bytes: &[u8]) -> Result<(PackHeader, usize), Lexi
         }
         let vbytes = r.read_bytes(vlen)?;
         let vstr = std::str::from_utf8(vbytes).map_err(LexiconError::Utf8)?;
-        if !vstr.is_ascii() {
+        if !vstr.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(LexiconError::CorruptSection("header"));
         }
         variants.push(vstr.to_string());
@@ -493,9 +505,14 @@ fn peek_skdict_header_internal(bytes: &[u8]) -> Result<(PackHeader, usize), Lexi
     if freq_slot_count > 2 {
         return Err(LexiconError::CorruptSection("header"));
     }
+    let valid_variant_mask = ((1u16 << variant_count) - 1) as u8;
     let mut freq_slots = Vec::with_capacity(freq_slot_count);
     for _ in 0..freq_slot_count {
-        freq_slots.push(r.read_u8()?);
+        let slot = r.read_u8()?;
+        if (slot & !valid_variant_mask) != 0 {
+            return Err(LexiconError::CorruptSection("header"));
+        }
+        freq_slots.push(slot);
     }
 
     let default_variant_idx = r.read_u8()?;
@@ -884,6 +901,12 @@ impl PackLexicon {
                         let len = r.read_u8()?;
                         let freq = r.read_u8()?;
                         let word = r.read_len_u32_str()?;
+                        if word.is_empty()
+                            || !word.is_ascii()
+                            || word.len() != usize::from(len)
+                        {
+                            return Err(LexiconError::CorruptSection("SMASH_INDEX"));
+                        }
                         smash_entries.push(SmashEntry {
                             mask,
                             len,
@@ -1009,6 +1032,9 @@ impl PackLexicon {
                         crate::neural_ctx::NeuralContextModel::from_bytes(payload)
                             .map_err(|_| LexiconError::CorruptSection("NEURAL_MODEL"))?,
                     );
+                }
+                TAG_NEURAL_MODEL => {
+                    neural_model = None;
                 }
                 _ => {
                     // Forward compatibility: cleanly skip unknown TLV tags.
@@ -1230,10 +1256,20 @@ impl PackLexicon {
 
     #[inline]
     pub fn is_contraction_pair(&self, typed_lower: &str, expanded_lower: &str) -> bool {
+        let typed_norm: Cow<'_, str> = if typed_lower.contains(['’', '‘']) {
+            Cow::Owned(typed_lower.replace(['’', '‘'], "'"))
+        } else {
+            Cow::Borrowed(typed_lower)
+        };
+        let exp_norm: Cow<'_, str> = if expanded_lower.contains(['’', '‘']) {
+            Cow::Owned(expanded_lower.replace(['’', '‘'], "'"))
+        } else {
+            Cow::Borrowed(expanded_lower)
+        };
         self.rules.replacements.iter().any(|r| {
             r.kind == ReplacementKind::Contraction
-                && r.typed == typed_lower
-                && r.fix.to_lowercase() == expanded_lower.to_lowercase()
+                && r.typed == typed_norm.as_ref()
+                && r.fix.to_lowercase() == exp_norm.to_lowercase()
         })
     }
 
@@ -1281,6 +1317,7 @@ impl PackLexicon {
         let Some((prefix, stem)) = lower_word
             .split_once('\'')
             .or_else(|| lower_word.split_once('’'))
+            .or_else(|| lower_word.split_once('‘'))
         else {
             return false;
         };
@@ -1367,6 +1404,11 @@ impl PackLexicon {
             return 0.0;
         };
         self.bigram_score_ids(pm.word_id, cm.word_id)
+    }
+
+    #[inline]
+    pub fn has_bigrams(&self) -> bool {
+        !self.bigram_keys.is_empty()
     }
 
     #[inline]
@@ -1683,11 +1725,15 @@ pub fn lint_proper_nouns(wordlists: &[&str], proper_nouns_tsv: &str) -> ProperNo
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some((lower, proper)) = line.split_once('\t') else {
-            continue;
+        let (lower, proper) = match line.split_once('\t') {
+            Some((l, p)) => (l.trim(), p.trim()),
+            None => (line, line),
         };
-        let (lower, proper) = (lower.trim(), proper.trim());
-        let Some(&lower_f) = freq.get(lower) else {
+        let lower_key = lower.to_lowercase();
+        if lower_key.is_empty() || proper.is_empty() {
+            continue;
+        }
+        let Some(&lower_f) = freq.get(&lower_key) else {
             continue;
         };
         let proper_f = freq.get(proper).copied().unwrap_or(0);
@@ -1885,18 +1931,20 @@ impl Default for SkdictV3Payload<'_> {
 }
 
 fn write_u32_slice(buf: &mut Vec<u8>, data: &[u8]) {
-    buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    let len = u32::try_from(data.len()).expect("skdict slice exceeds u32::MAX bytes");
+    buf.extend_from_slice(&len.to_le_bytes());
     buf.extend_from_slice(data);
 }
 
 fn write_tlv_section(out: &mut Vec<u8>, tag: u16, payload: &[u8]) {
+    let len = u32::try_from(payload.len()).expect("skdict TLV payload exceeds u32::MAX bytes");
     out.extend_from_slice(&tag.to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(payload);
 }
 
 pub fn serialize_skdict_v3(p: &SkdictV3Payload<'_>) -> Vec<u8> {
-    assert!(!p.header.lang.is_empty() && p.header.lang.len() <= 255);
+    assert!(!p.header.lang.is_empty() && p.header.lang.len() <= 64);
     assert!((1..=8).contains(&p.header.variants.len()));
     assert!(p.header.freq_slots.len() <= 2);
     assert!((p.header.default_variant_idx as usize) < p.header.variants.len());
@@ -1918,13 +1966,13 @@ pub fn serialize_skdict_v3(p: &SkdictV3Payload<'_>) -> Vec<u8> {
     }
     hdr.push(p.header.default_variant_idx);
     hdr.extend_from_slice(&p.header.feature_flags.to_le_bytes());
-    assert!(hdr.len() <= u16::MAX as usize);
+    let hdr_len = u16::try_from(hdr.len()).expect("skdict header exceeds u16::MAX bytes");
 
     let mut out = Vec::with_capacity(
         10 + hdr.len() + p.words_fst.len() + p.typos_fst.len() + p.typo_pool.len() + 65536,
     );
     out.extend_from_slice(MAGIC_V3);
-    out.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+    out.extend_from_slice(&hdr_len.to_le_bytes());
     out.extend_from_slice(&hdr);
 
     if !p.words_fst.is_empty() {
@@ -2559,5 +2607,181 @@ dictionary=main:en_us,locale=en_US
         let lex_bad_typo = PackLexicon::from_owned_bytes(bad_typos_img).unwrap();
         let dumped = lex_bad_typo.dump_typos();
         assert_eq!(dumped, vec![("badtypo".to_string(), String::new())]);
+
+        // 6. Corrupt empty-word / mismatched-length / non-ASCII SMASH_INDEX must be rejected:
+        for (len_byte, word_bytes) in [(5u8, b"" as &[u8]), (5u8, b"hello!"), (2u8, b"\xc3\xa9")] {
+            let mut raw_smash = Vec::new();
+            raw_smash.extend_from_slice(&1u32.to_le_bytes());
+            raw_smash.extend_from_slice(&0u32.to_le_bytes());
+            raw_smash.push(len_byte);
+            raw_smash.push(150);
+            raw_smash.extend_from_slice(&(word_bytes.len() as u32).to_le_bytes());
+            raw_smash.extend_from_slice(word_bytes);
+            let mut bad_smash = serialize_skdict_v3(&SkdictV3Payload {
+                header: &hdr,
+                ..Default::default()
+            });
+            write_tlv_section(&mut bad_smash, TAG_SMASH_INDEX, &raw_smash);
+            assert!(matches!(
+                PackLexicon::from_owned_bytes(bad_smash),
+                Err(LexiconError::CorruptSection("SMASH_INDEX"))
+            ));
+        }
+    }
+
+    #[test]
+    fn peek_skdict_header_rejects_bad_lang_variant_and_freq_slots() {
+        let base_hdr = PackHeader {
+            lang: "en".to_string(),
+            pack_version: [0, 4, 2],
+            tier: PackTier::Data,
+            variants: vec!["en_US".to_string()],
+            freq_slots: vec![0x01],
+            default_variant_idx: 0,
+            feature_flags: 0,
+        };
+        assert_eq!(
+            peek_skdict_header(&serialize_skdict_v3(&SkdictV3Payload {
+                header: &base_hdr,
+                ..Default::default()
+            }))
+            .unwrap(),
+            base_hdr
+        );
+
+        for bad_lang in ["../en", "en\0", "en/us", " en"] {
+            let h = PackHeader {
+                lang: bad_lang.to_string(),
+                ..base_hdr.clone()
+            };
+            let bytes = serialize_skdict_v3(&SkdictV3Payload {
+                header: &h,
+                ..Default::default()
+            });
+            assert!(
+                matches!(
+                    peek_skdict_header(&bytes),
+                    Err(LexiconError::CorruptSection("header"))
+                ),
+                "expected rejection for lang={bad_lang:?}"
+            );
+        }
+
+        let bad_variant = PackHeader {
+            variants: vec!["en\x07US".to_string()],
+            ..base_hdr.clone()
+        };
+        let bad_variant_bytes = serialize_skdict_v3(&SkdictV3Payload {
+            header: &bad_variant,
+            ..Default::default()
+        });
+        assert!(matches!(
+            peek_skdict_header(&bad_variant_bytes),
+            Err(LexiconError::CorruptSection("header"))
+        ));
+
+        let bad_slot = PackHeader {
+            freq_slots: vec![0x02],
+            ..base_hdr.clone()
+        };
+        let bad_slot_bytes = serialize_skdict_v3(&SkdictV3Payload {
+            header: &bad_slot,
+            ..Default::default()
+        });
+        assert!(matches!(
+            peek_skdict_header(&bad_slot_bytes),
+            Err(LexiconError::CorruptSection("header"))
+        ));
+
+        // Empty trailing TAG_NEURAL_MODEL clears a previously parsed neural model.
+        let mut neural_bytes = serialize_skdict_v3(&SkdictV3Payload {
+            header: &base_hdr,
+            ..Default::default()
+        });
+        let corpus = "1\tThe quick brown fox jumps.\n2\tThe lazy dog sleeps.\n";
+        let (nm, _) = crate::neural_ctx::train::train_neural_context_model(
+            &[corpus],
+            None,
+            &crate::neural_ctx::train::NeuralTrainConfig {
+                vocab_size: 24,
+                epochs: 1,
+                num_negatives: 2,
+                batch_size: 4,
+                val_mod: 10,
+                run_syntactic_probes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let nm_bin = nm.to_bytes().unwrap();
+        write_tlv_section(&mut neural_bytes, TAG_NEURAL_MODEL, &nm_bin);
+        assert!(PackLexicon::from_owned_bytes(neural_bytes.clone())
+            .unwrap()
+            .neural_model()
+            .is_some());
+        write_tlv_section(&mut neural_bytes, TAG_NEURAL_MODEL, &[]);
+        assert!(PackLexicon::from_owned_bytes(neural_bytes)
+            .unwrap()
+            .neural_model()
+            .is_none());
+
+        // lint_proper_nouns handles single-column and uppercase-first-column entries.
+        let aosp = "word=march,f=120\nword=March,f=140\n";
+        assert!(!lint_proper_nouns(&[aosp], "March\n").errors.is_empty());
+        assert!(!lint_proper_nouns(&[aosp], "MARCH\tMarch\n").errors.is_empty());
+    }
+
+    #[test]
+    fn is_valid_elided_handles_extended_french_prefixes_and_left_curly_quote() {
+        let mut rules = LanguageRules::default();
+        rules.clitics.prefixes = [
+            "l", "d", "j", "m", "t", "s", "c", "n", "qu", "jusqu", "lorsqu", "puisqu", "quoiqu",
+            "presqu", "quelqu",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let mut words = vec!["a", "à", "y", "e", "s", "il", "île", "une", "arbre"];
+        words.sort_unstable();
+        let mut mb = fst::MapBuilder::memory();
+        for w in words {
+            mb.insert(
+                w,
+                WordMeta {
+                    freq0: 200,
+                    freq1: 0,
+                    variant_mask: 0x01,
+                    flags: 0,
+                    word_id: 0,
+                }
+                .pack(),
+            )
+            .unwrap();
+        }
+        let header = PackHeader {
+            lang: "fr".to_string(),
+            pack_version: [0, 4, 2],
+            tier: PackTier::Data,
+            variants: vec!["fr".to_string()],
+            freq_slots: vec![0x01],
+            default_variant_idx: 0,
+            feature_flags: 0,
+        };
+        let bytes = serialize_skdict_v3(&SkdictV3Payload {
+            header: &header,
+            words_fst: &mb.into_inner().unwrap(),
+            rules: Some(&rules),
+            ..Default::default()
+        });
+        let lex = PackLexicon::from_owned_bytes(bytes).unwrap();
+        for valid in ["quoiqu'il", "presqu'île", "quelqu'une", "l‘arbre"] {
+            assert!(lex.is_valid_elided(valid, Dialect::Mixed), "expected valid: {valid}");
+        }
+        for invalid in ["l'a", "j'y", "c's", "j'e"] {
+            assert!(
+                !lex.is_valid_elided(invalid, Dialect::Mixed),
+                "expected invalid: {invalid}"
+            );
+        }
     }
 }

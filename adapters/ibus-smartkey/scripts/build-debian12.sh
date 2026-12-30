@@ -27,10 +27,10 @@ echo "Building and testing ibus-smartkey inside ${IMAGE} via ${RUNTIME} (glibc <
         apt-get update -qq
         apt-get install -y -qq --no-install-recommends \
             build-essential cmake pkg-config libibus-1.0-dev dbus ca-certificates curl file binutils
+        export PATH="$HOME/.cargo/bin:$PATH"
         if ! command -v cargo >/dev/null 2>&1; then
             curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
         fi
-        export PATH="$HOME/.cargo/bin:$PATH"
         export CARGO_TARGET_DIR=/tmp/smartkey-ibus-target
         BUILD_DIR=/tmp/smartkey-ibus-cmake
 

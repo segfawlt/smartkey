@@ -194,6 +194,23 @@ inline uint8_t classifyProgramName(std::string_view rawProgram) {
     return SMARTKEY_PROFILE_PROSE;
 }
 
+inline bool isGeckoBrowserProgram(std::string_view rawProgram) {
+    const std::string prog = normalizeProgramId(rawProgram);
+    if (prog.empty()) {
+        return false;
+    }
+    return matchesExactOrAppSegment(prog, {
+            "firefox", "firefox-esr", "firefox-developer-edition",
+            "firefox-nightly", "librewolf", "waterfox", "zen", "zen-bin",
+            "zen-browser", "zen_browser", "floorp", "mullvad-browser",
+            "tor-browser", "icecat", "pale-moon", "palemoon", "seamonkey"
+        }) ||
+        matchesAnySubstring(prog, {
+            "firefox", "zen-browser", "zen_browser", "librewolf",
+            "waterfox", "floorp", "mullvad-browser"
+        });
+}
+
 inline bool isSmartKeyBoundaryChar(uint32_t cp) {
     return cp == ' ' || cp == '\t' || cp == ',' || cp == '.' || cp == '!' ||
            cp == '?' || cp == ';' || cp == ':' || cp == ')' || cp == ']' ||
@@ -376,6 +393,65 @@ enum class DeleteCheckVerdict : uint8_t {
     Inconclusive,
 };
 
+/// Extracts a bounded Unicode-scalar window around `cursorChars` (Fcitx5 SurroundingText uses
+/// Unicode scalar counts, not UTF-8 byte offsets), marking the cursor with `|`.
+inline std::string extractSurroundingSlice(std::string_view text,
+                                           uint32_t cursorChars,
+                                           uint32_t anchorChars,
+                                           uint32_t maxBefore = 24,
+                                           uint32_t maxAfter = 8) {
+    if (cursorChars > 16384) {
+        return "<cursor=" + std::to_string(cursorChars) +
+               " bytes=" + std::to_string(text.size()) + ">";
+    }
+
+    const std::size_t ringCap = static_cast<std::size_t>(maxBefore) + 1;
+    std::size_t stackRing[65]{};
+    std::vector<std::size_t> heapRing;
+    std::size_t *ring = stackRing;
+    if (ringCap > 65) {
+        heapRing.resize(ringCap, 0);
+        ring = heapRing.data();
+    }
+
+    std::size_t cursorByte = 0;
+    for (uint32_t cp = 0; cp < cursorChars; ++cp) {
+        if (cursorByte >= text.size()) {
+            return "<invalid-cursor>";
+        }
+        cursorByte = stepUtf8Codepoint(text, cursorByte);
+        ring[(cp + 1) % ringCap] = cursorByte;
+    }
+
+    const bool truncatedBefore = cursorChars > maxBefore;
+    const std::size_t beforeStartByte =
+        truncatedBefore ? ring[(cursorChars - maxBefore) % ringCap] : 0;
+
+    std::size_t afterEndByte = cursorByte;
+    for (uint32_t a = 0; a < maxAfter && afterEndByte < text.size(); ++a) {
+        afterEndByte = stepUtf8Codepoint(text, afterEndByte);
+    }
+    const bool truncatedAfter = afterEndByte < text.size();
+
+    std::string out;
+    out.reserve((cursorByte - beforeStartByte) + (afterEndByte - cursorByte) + 24);
+    if (truncatedBefore) {
+        out.append("\xE2\x80\xA6");
+    }
+    out.append(text.substr(beforeStartByte, cursorByte - beforeStartByte));
+    out.push_back('|');
+    out.append(text.substr(cursorByte, afterEndByte - cursorByte));
+    if (truncatedAfter) {
+        out.append("\xE2\x80\xA6");
+    }
+    if (anchorChars != cursorChars) {
+        out.append(" [sel=");
+        out.append(std::to_string(anchorChars));
+        out.push_back(']');
+    }
+    return out;
+}
+
 /// Tracks whether `InputContext::surroundingText()` has received a fresh
 /// client update since the last client-mutating key/commit event, verifies
 /// that `deleteSurroundingText` deletions actually landed, and latches a
@@ -384,40 +460,86 @@ enum class DeleteCheckVerdict : uint8_t {
 struct SurroundingSyncTracker {
     static constexpr uint32_t kPrefixTailCap = 16;
     static constexpr uint32_t kMaxUnansweredDeletes = 3;
+    static constexpr uint32_t kSnapshotBeforeChars = 32;
+    static constexpr uint32_t kSnapshotAfterChars = 16;
 
     struct PendingDeleteCheck {
         bool active = false;
         bool atBufferStart = false;
         uint32_t preCursorChars = 0;
+        uint32_t delStartCp = 0;
         uint32_t deleteChars = 0;
+        uint32_t insertedChars = 0;
         uint32_t prefixTailChars = 0;
         uint32_t expectedSuccessCursor = 0;
-        uint32_t expectedDroppedCursor = 0;
         std::string prefixTailUtf8;
+        std::string deletedUtf8;
+        std::string insertedUtf8;
         std::string preTailUtf8;
         std::string expectedSuccessSuffix;
-        std::string expectedDroppedSuffix;
 
         void clear() {
             active = false;
             atBufferStart = false;
             preCursorChars = 0;
+            delStartCp = 0;
             deleteChars = 0;
+            insertedChars = 0;
             prefixTailChars = 0;
             expectedSuccessCursor = 0;
-            expectedDroppedCursor = 0;
             prefixTailUtf8.clear();
+            deletedUtf8.clear();
+            insertedUtf8.clear();
             preTailUtf8.clear();
             expectedSuccessSuffix.clear();
-            expectedDroppedSuffix.clear();
         }
     };
 
     bool surroundingSynced = false;
     bool surroundingUntrusted = false;
     bool awaitingUpdateSinceDelete = false;
+    bool hasLastSnapshot = false;
+    std::size_t lastTextBytes = 0;
+    uint32_t lastCursorChars = 0;
+    uint32_t lastAnchorChars = 0;
+    std::string lastWindowSlice;
     uint32_t unansweredDeletes = 0;
     PendingDeleteCheck pendingCheck_{};
+
+    void recordSnapshot(std::string_view text, uint32_t cursorChars,
+                        uint32_t anchorChars) {
+        hasLastSnapshot = true;
+        lastTextBytes = text.size();
+        lastCursorChars = cursorChars;
+        lastAnchorChars = anchorChars;
+        lastWindowSlice = extractSurroundingSlice(
+            text, cursorChars, anchorChars, kSnapshotBeforeChars,
+            kSnapshotAfterChars);
+    }
+    void seedPreMutationSnapshot(std::string_view text, uint32_t cursorChars,
+                                 uint32_t anchorChars) {
+        if (!hasLastSnapshot) {
+            recordSnapshot(text, cursorChars, anchorChars);
+        }
+    }
+    bool onSurroundingUpdated(std::string_view text, uint32_t cursorChars,
+                              uint32_t anchorChars) {
+        std::string slice = extractSurroundingSlice(
+            text, cursorChars, anchorChars, kSnapshotBeforeChars,
+            kSnapshotAfterChars);
+        if (hasLastSnapshot && lastTextBytes == text.size() &&
+            lastCursorChars == cursorChars && lastAnchorChars == anchorChars &&
+            lastWindowSlice == slice) {
+            return false;
+        }
+        hasLastSnapshot = true;
+        lastTextBytes = text.size();
+        lastCursorChars = cursorChars;
+        lastAnchorChars = anchorChars;
+        lastWindowSlice = std::move(slice);
+        markSurroundingUpdated();
+        return true;
+    }
 
     void markClientMutated() {
         surroundingSynced = false;
@@ -437,12 +559,29 @@ struct SurroundingSyncTracker {
         reset();
         surroundingUntrusted = false;
         unansweredDeletes = 0;
+        hasLastSnapshot = false;
+        lastTextBytes = 0;
+        lastCursorChars = 0;
+        lastAnchorChars = 0;
+        lastWindowSlice.clear();
+    }
+
+    bool canInspectSurrounding(bool hasSurroundingCap,
+                               bool isSurroundingValid, uint32_t cursor,
+                               uint32_t deleteChars,
+                               std::string_view /*frontend*/) const {
+        return hasSurroundingCap && isSurroundingValid &&
+               cursor >= deleteChars && surroundingSynced;
     }
 
     bool canUseDeleteSurrounding(bool hasSurroundingCap,
                                  bool isSurroundingValid, uint32_t cursor,
                                  uint32_t deleteChars,
-                                 std::string_view frontend) const {
+                                 std::string_view frontend,
+                                 std::string_view appProgram = {}) const {
+        if (isWaylandFrontend(frontend) && isGeckoBrowserProgram(appProgram)) {
+            return false;
+        }
         return !surroundingUntrusted && hasSurroundingCap &&
                isSurroundingValid && cursor >= deleteChars &&
                (!isWaylandFrontend(frontend) || surroundingSynced);
@@ -460,11 +599,12 @@ struct SurroundingSyncTracker {
     }
 
     void armDeleteCheck(std::string_view preText, uint32_t preCursorChars,
-                        uint32_t deleteChars, std::string_view insertedUtf8) {
+                        uint32_t deleteChars, std::string_view insertedUtf8,
+                        bool preSynced = true) {
         surroundingSynced = false;
         awaitingUpdateSinceDelete = true;
         pendingCheck_.clear();
-        if (deleteChars == 0 || insertedUtf8.empty() ||
+        if (!preSynced || deleteChars == 0 || insertedUtf8.empty() ||
             preCursorChars < deleteChars || preCursorChars > 16384) {
             return;
         }
@@ -492,22 +632,23 @@ struct SurroundingSyncTracker {
         pendingCheck_.active = true;
         pendingCheck_.atBufferStart = (delStartCp == 0);
         pendingCheck_.preCursorChars = preCursorChars;
+        pendingCheck_.delStartCp = delStartCp;
         pendingCheck_.deleteChars = deleteChars;
         pendingCheck_.prefixTailChars = delStartCp - prefixTailStartCp;
         pendingCheck_.prefixTailUtf8 = std::string(preText.substr(
             prefixTailStartByte, delStartByte - prefixTailStartByte));
         const std::string_view deletedUtf8 =
             preText.substr(delStartByte, preCursorByte - delStartByte);
+        pendingCheck_.deletedUtf8 = std::string(deletedUtf8);
+        pendingCheck_.insertedUtf8 = std::string(insertedUtf8);
         pendingCheck_.preTailUtf8 = pendingCheck_.prefixTailUtf8;
         pendingCheck_.preTailUtf8.append(deletedUtf8);
         pendingCheck_.expectedSuccessSuffix = pendingCheck_.prefixTailUtf8;
         pendingCheck_.expectedSuccessSuffix.append(insertedUtf8);
-        pendingCheck_.expectedDroppedSuffix = pendingCheck_.preTailUtf8;
-        pendingCheck_.expectedDroppedSuffix.append(insertedUtf8);
 
         const uint32_t insertedChars = countUtf8Chars(insertedUtf8);
+        pendingCheck_.insertedChars = insertedChars;
         pendingCheck_.expectedSuccessCursor = delStartCp + insertedChars;
-        pendingCheck_.expectedDroppedCursor = preCursorChars + insertedChars;
     }
 
     DeleteCheckVerdict verifyPendingDelete(std::string_view text,
@@ -530,15 +671,56 @@ struct SurroundingSyncTracker {
         }
         const std::string_view before = text.substr(0, cursorByte);
 
-        if (anchorChars == cursorChars) {
-            const bool droppedMatch =
-                pendingCheck_.atBufferStart
-                    ? (cursorChars == pendingCheck_.expectedDroppedCursor &&
-                       before == pendingCheck_.expectedDroppedSuffix)
-                    : (before.ends_with(pendingCheck_.expectedDroppedSuffix) &&
-                       (cursorChars == pendingCheck_.expectedDroppedCursor ||
-                        pendingCheck_.prefixTailChars >= 4));
+        const bool confirmedMatch =
+            cursorChars == pendingCheck_.expectedSuccessCursor &&
+            before.ends_with(pendingCheck_.expectedSuccessSuffix);
+        if (confirmedMatch) {
+            pendingCheck_.clear();
+            awaitingUpdateSinceDelete = false;
+            unansweredDeletes = 0;
+            surroundingSynced = true;
+            return DeleteCheckVerdict::Confirmed;
+        }
+
+        if (anchorChars == cursorChars && !pendingCheck_.insertedUtf8.empty() &&
+            before.ends_with(pendingCheck_.insertedUtf8)) {
+            const std::string_view beforeWithoutInsert = before.substr(
+                0, before.size() - pendingCheck_.insertedUtf8.size());
+            bool droppedMatch = false;
+            std::size_t remByte = 0;
+            for (uint32_t remChars = 1; remChars <= pendingCheck_.deleteChars;
+                 ++remChars) {
+                if (remByte >= pendingCheck_.deletedUtf8.size()) {
+                    break;
+                }
+                remByte = stepUtf8Codepoint(pendingCheck_.deletedUtf8, remByte);
+                const std::string_view remPrefix =
+                    std::string_view(pendingCheck_.deletedUtf8)
+                        .substr(0, remByte);
+                const uint32_t expectedCursor =
+                    pendingCheck_.delStartCp + remChars +
+                    pendingCheck_.insertedChars;
+                bool suffixMatches = false;
+                if (pendingCheck_.atBufferStart) {
+                    suffixMatches =
+                        cursorChars == expectedCursor &&
+                        beforeWithoutInsert == remPrefix;
+                } else if (beforeWithoutInsert.ends_with(remPrefix)) {
+                    const std::string_view beforeRem =
+                        beforeWithoutInsert.substr(
+                            0, beforeWithoutInsert.size() - remPrefix.size());
+                    suffixMatches =
+                        beforeRem.ends_with(pendingCheck_.prefixTailUtf8) &&
+                        (cursorChars == expectedCursor ||
+                         pendingCheck_.prefixTailChars >= 4);
+                }
+                if (suffixMatches) {
+                    droppedMatch = true;
+                    break;
+                }
+            }
             if (droppedMatch) {
+                recordSnapshot(text, cursorChars, anchorChars);
                 pendingCheck_.clear();
                 surroundingUntrusted = true;
                 surroundingSynced = false;
@@ -548,18 +730,38 @@ struct SurroundingSyncTracker {
             }
         }
 
-        const bool confirmedMatch =
-            cursorChars == pendingCheck_.expectedSuccessCursor &&
-            before.ends_with(pendingCheck_.expectedSuccessSuffix);
-
-        if (!confirmedMatch &&
-            cursorChars == pendingCheck_.preCursorChars &&
+        if (cursorChars == pendingCheck_.preCursorChars &&
             before.ends_with(pendingCheck_.preTailUtf8)) {
             return DeleteCheckVerdict::StalePreCommit;
         }
 
         const uint32_t deletedCursor =
             pendingCheck_.preCursorChars - pendingCheck_.deleteChars;
+        if (cursorChars > deletedCursor &&
+            cursorChars < pendingCheck_.preCursorChars) {
+            const uint32_t remChars = cursorChars - deletedCursor;
+            std::size_t remByte = 0;
+            for (uint32_t k = 0; k < remChars &&
+                                 remByte < pendingCheck_.deletedUtf8.size();
+                 ++k) {
+                remByte = stepUtf8Codepoint(pendingCheck_.deletedUtf8, remByte);
+            }
+            const std::string_view remPrefix =
+                std::string_view(pendingCheck_.deletedUtf8).substr(0, remByte);
+            bool partialPreCommitMatch = false;
+            if (pendingCheck_.atBufferStart) {
+                partialPreCommitMatch = (before == remPrefix);
+            } else if (before.ends_with(remPrefix)) {
+                const std::string_view beforeRem =
+                    before.substr(0, before.size() - remPrefix.size());
+                partialPreCommitMatch =
+                    beforeRem.ends_with(pendingCheck_.prefixTailUtf8);
+            }
+            if (partialPreCommitMatch) {
+                return DeleteCheckVerdict::StalePreCommit;
+            }
+        }
+
         if (cursorChars == deletedCursor &&
             pendingCheck_.expectedSuccessCursor != cursorChars &&
             before.ends_with(pendingCheck_.prefixTailUtf8)) {
@@ -567,14 +769,6 @@ struct SurroundingSyncTracker {
             awaitingUpdateSinceDelete = false;
             unansweredDeletes = 0;
             return DeleteCheckVerdict::StalePreCommit;
-        }
-
-        if (confirmedMatch) {
-            pendingCheck_.clear();
-            awaitingUpdateSinceDelete = false;
-            unansweredDeletes = 0;
-            surroundingSynced = true;
-            return DeleteCheckVerdict::Confirmed;
         }
 
         pendingCheck_.clear();
@@ -799,6 +993,7 @@ struct LotusSameBatchPacer {
     }
 
     bool hasQueued() const { return !queue.empty(); }
+    bool isFull() const { return queue.size() >= kMaxQueueLen; }
 
     bool popFront(QueuedKey &out) {
         if (queue.empty()) {
@@ -911,65 +1106,6 @@ inline void appendJsonString(std::string &out, std::string_view sv) {
     out.push_back('"');
 }
 
-/// Extracts a bounded Unicode-scalar window around `cursorChars` (Fcitx5 SurroundingText uses
-/// Unicode scalar counts, not UTF-8 byte offsets), marking the cursor with `|`.
-inline std::string extractSurroundingSlice(std::string_view text,
-                                           uint32_t cursorChars,
-                                           uint32_t anchorChars,
-                                           uint32_t maxBefore = 24,
-                                           uint32_t maxAfter = 8) {
-    if (cursorChars > 16384) {
-        return "<cursor=" + std::to_string(cursorChars) +
-               " bytes=" + std::to_string(text.size()) + ">";
-    }
-
-    const std::size_t ringCap = static_cast<std::size_t>(maxBefore) + 1;
-    std::size_t stackRing[65]{};
-    std::vector<std::size_t> heapRing;
-    std::size_t *ring = stackRing;
-    if (ringCap > 65) {
-        heapRing.resize(ringCap, 0);
-        ring = heapRing.data();
-    }
-
-    std::size_t cursorByte = 0;
-    for (uint32_t cp = 0; cp < cursorChars; ++cp) {
-        if (cursorByte >= text.size()) {
-            return "<invalid-cursor>";
-        }
-        cursorByte = stepUtf8Codepoint(text, cursorByte);
-        ring[(cp + 1) % ringCap] = cursorByte;
-    }
-
-    const bool truncatedBefore = cursorChars > maxBefore;
-    const std::size_t beforeStartByte =
-        truncatedBefore ? ring[(cursorChars - maxBefore) % ringCap] : 0;
-
-    std::size_t afterEndByte = cursorByte;
-    for (uint32_t a = 0; a < maxAfter && afterEndByte < text.size(); ++a) {
-        afterEndByte = stepUtf8Codepoint(text, afterEndByte);
-    }
-    const bool truncatedAfter = afterEndByte < text.size();
-
-    std::string out;
-    out.reserve((cursorByte - beforeStartByte) + (afterEndByte - cursorByte) + 24);
-    if (truncatedBefore) {
-        out.append("\xE2\x80\xA6");
-    }
-    out.append(text.substr(beforeStartByte, cursorByte - beforeStartByte));
-    out.push_back('|');
-    out.append(text.substr(cursorByte, afterEndByte - cursorByte));
-    if (truncatedAfter) {
-        out.append("\xE2\x80\xA6");
-    }
-    if (anchorChars != cursorChars) {
-        out.append(" [sel=");
-        out.append(std::to_string(anchorChars));
-        out.push_back(']');
-    }
-    return out;
-}
-
 inline std::string formatSessionCompact(const SmartKeySessionSnapshot &snap) {
     const std::string_view mode =
         snap.mode_utf8 != nullptr ? std::string_view(snap.mode_utf8) : "Unknown";
@@ -1017,7 +1153,8 @@ inline std::string formatSessionCompact(const SmartKeySessionSnapshot &snap) {
         out.append(",tb=");
         out.append(std::to_string(snap.trailing_count));
         out.push_back(')');
-    } else if (mode == "EditingRestored" || mode == "EditingPrevious") {
+    } else if (mode == "EditingRestored" || mode == "EditingPrevious" ||
+               mode == "EditingPrevPair") {
         out.append(mode);
         out.push_back('(');
         out.append(buf);
@@ -1062,6 +1199,34 @@ struct SurroundingTraceDedup {
         slice.clear();
     }
 };
+
+inline std::filesystem::path
+ensureUidTempHome(const std::filesystem::path &baseTmp, uid_t uid) {
+    if (baseTmp.empty()) {
+        return {};
+    }
+    const auto candidate = baseTmp / ("smartkey-uid-" + std::to_string(uid));
+    struct stat st{};
+    if (::lstat(candidate.c_str(), &st) == 0) {
+        if (!S_ISDIR(st.st_mode) || st.st_uid != uid) {
+            return {};
+        }
+        (void)::chmod(candidate.c_str(), 0700);
+        return candidate;
+    }
+    if (errno != ENOENT) {
+        return {};
+    }
+    if (::mkdir(candidate.c_str(), 0700) != 0 && errno != EEXIST) {
+        return {};
+    }
+    if (::lstat(candidate.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) ||
+        st.st_uid != uid) {
+        return {};
+    }
+    (void)::chmod(candidate.c_str(), 0700);
+    return candidate;
+}
 
 class TraceLogger {
 public:
@@ -1157,19 +1322,70 @@ private:
         return logDir_ / name;
     }
 
+    bool ensureSafeLogDir() const {
+        std::error_code ec;
+        std::filesystem::create_directories(logDir_, ec);
+        struct stat dirSt{};
+        if (::lstat(logDir_.c_str(), &dirSt) != 0 ||
+            !S_ISDIR(dirSt.st_mode) || dirSt.st_uid != ::getuid()) {
+            return false;
+        }
+        (void)::chmod(logDir_.c_str(), 0700);
+        return true;
+    }
+
+    static int openSafeTraceFd(const std::filesystem::path &p, int extraFlags) {
+        const int fd =
+            ::open(p.c_str(),
+                   O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW |
+                       extraFlags,
+                   0600);
+        if (fd < 0) {
+            return -1;
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+            st.st_uid != ::getuid()) {
+            ::close(fd);
+            return -1;
+        }
+        (void)::fchmod(fd, 0600);
+        return fd;
+    }
+
     void rotateActiveFile(int64_t utcDay) {
         closeIfOpen();
+        if (!ensureSafeLogDir()) {
+            return;
+        }
         const auto activePath = pathForDay(utcDay, false);
         const auto rotatedPath = pathForDay(utcDay, true);
+        struct stat actSt{};
+        if (::lstat(activePath.c_str(), &actSt) == 0 &&
+            !S_ISREG(actSt.st_mode)) {
+            return;
+        }
+        struct stat rotSt{};
+        if (::lstat(rotatedPath.c_str(), &rotSt) == 0 &&
+            !S_ISREG(rotSt.st_mode)) {
+            return;
+        }
         std::error_code ec;
         std::filesystem::rename(activePath, rotatedPath, ec);
-        fd_ = ::open(activePath.c_str(),
-                     O_CREAT | O_WRONLY | O_TRUNC | O_APPEND | O_CLOEXEC,
-                     0600);
-        if (fd_ >= 0) {
-            (void)::fchmod(fd_, 0600);
-            openUtcDay_ = utcDay;
+        const bool renamedOrAbsent =
+            !ec || ec == std::errc::no_such_file_or_directory;
+        fd_ = openSafeTraceFd(activePath, renamedOrAbsent ? O_TRUNC : 0);
+        if (fd_ < 0) {
+            return;
+        }
+        openUtcDay_ = utcDay;
+        if (renamedOrAbsent) {
             bytesWritten_ = 0;
+        } else {
+            struct stat st{};
+            bytesWritten_ = (::fstat(fd_, &st) == 0 && st.st_size > 0)
+                                ? static_cast<uint64_t>(st.st_size)
+                                : 0;
         }
     }
 
@@ -1188,16 +1404,14 @@ private:
             return;
         }
 
-        std::error_code ec;
-        std::filesystem::create_directories(logDir_, ec);
-        (void)::chmod(logDir_.c_str(), 0700);
+        if (!ensureSafeLogDir()) {
+            return;
+        }
         const auto activePath = pathForDay(utcDay, false);
-        fd_ = ::open(activePath.c_str(),
-                     O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0600);
+        fd_ = openSafeTraceFd(activePath, 0);
         if (fd_ < 0) {
             return;
         }
-        (void)::fchmod(fd_, 0600);
         struct stat st{};
         if (::fstat(fd_, &st) == 0 && st.st_size > 0) {
             bytesWritten_ = static_cast<uint64_t>(st.st_size);
@@ -1309,6 +1523,7 @@ public:
         return lotusPacer_.interceptRelease(rawKey, time);
     }
     bool hasPacedKeys() const { return lotusPacer_.hasQueued(); }
+    bool isLotusPacedQueueFull() const { return lotusPacer_.isFull(); }
     bool popPacedKey(LotusSameBatchPacer::QueuedKey &out) {
         return lotusPacer_.popFront(out);
     }
@@ -1319,6 +1534,16 @@ public:
     bool isReplayingPacedKey() const { return lotusPacer_.replaying; }
     void setReplayingPacedKey(bool v) { lotusPacer_.replaying = v; }
 
+    void seedPreMutationSnapshot(std::string_view text, uint32_t cursorChars,
+                                 uint32_t anchorChars) {
+        surroundingSync_.seedPreMutationSnapshot(text, cursorChars,
+                                                 anchorChars);
+    }
+    bool onSurroundingUpdated(std::string_view text, uint32_t cursorChars,
+                              uint32_t anchorChars) {
+        return surroundingSync_.onSurroundingUpdated(text, cursorChars,
+                                                     anchorChars);
+    }
     void markClientMutated() { surroundingSync_.markClientMutated(); }
     void markSurroundingUpdated() { surroundingSync_.markSurroundingUpdated(); }
     void resetSurroundingSync() {
@@ -1341,9 +1566,10 @@ public:
     void armSurroundingDeleteCheck(std::string_view preText,
                                    uint32_t preCursorChars,
                                    uint32_t deleteChars,
-                                   std::string_view insertedUtf8) {
+                                   std::string_view insertedUtf8,
+                                   bool preSynced = true) {
         surroundingSync_.armDeleteCheck(preText, preCursorChars, deleteChars,
-                                        insertedUtf8);
+                                        insertedUtf8, preSynced);
     }
     DeleteCheckVerdict verifyPendingSurroundingDelete(std::string_view text,
                                                       uint32_t cursorChars,
@@ -1355,13 +1581,22 @@ public:
                                  std::string_view sl) {
         return surroundDedup_.shouldEmit(c, a, sy, sl);
     }
+    bool canInspectSurrounding(bool hasSurroundingCap,
+                               bool isSurroundingValid, uint32_t cursor,
+                               uint32_t deleteChars,
+                               std::string_view frontend) const {
+        return surroundingSync_.canInspectSurrounding(
+            hasSurroundingCap, isSurroundingValid, cursor, deleteChars,
+            frontend);
+    }
     bool canUseDeleteSurrounding(bool hasSurroundingCap,
                                  bool isSurroundingValid, uint32_t cursor,
                                  uint32_t deleteChars,
-                                 std::string_view frontend) const {
+                                 std::string_view frontend,
+                                 std::string_view appProgram = {}) const {
         return surroundingSync_.canUseDeleteSurrounding(
             hasSurroundingCap, isSurroundingValid, cursor, deleteChars,
-            frontend);
+            frontend, appProgram);
     }
 
     void setPendingDelayedCommit(std::string text,

@@ -10,7 +10,9 @@ use super::theme::{
     display_setting, format_number, input_line, selected_style, split_lang_prefix, step,
     unit_hint, ACCENT, MUTED,
 };
-use super::types::{ChangeKind, Control, Modal, RowAction, Screen, StoreOp, APP_CHOICES};
+use super::types::{
+    ChangeKind, Control, DictSection, Modal, RowAction, Screen, StoreOp, APP_CHOICES,
+};
 
 impl App {
     pub(super) fn handle_modal_key(&mut self, key: KeyEvent) {
@@ -182,15 +184,19 @@ impl App {
                 KeyCode::Esc => {}
                 KeyCode::Enter => {
                     let (lang, rest) = split_lang_prefix(input.trim());
-                    let rest = rest.trim();
-                    let (prev, token) = match rest.rsplit_once(char::is_whitespace) {
-                        Some((p, t)) => (Some(p.trim().to_string()), t.trim().to_string()),
-                        None => (None, rest.to_string()),
-                    };
-                    if token.is_empty() {
-                        self.modal = Some(Modal::ExplainInput { input });
-                    } else {
-                        self.run_action(RowAction::Explain { lang, prev, token });
+                    let words: Vec<&str> = rest.split_whitespace().collect();
+                    match words.as_slice() {
+                        [] => self.modal = Some(Modal::ExplainInput { input }),
+                        [w] => self.run_action(RowAction::Explain {
+                            lang,
+                            prev: None,
+                            token: (*w).to_string(),
+                        }),
+                        [.., p, w] => self.run_action(RowAction::Explain {
+                            lang,
+                            prev: Some((*p).to_string()),
+                            token: (*w).to_string(),
+                        }),
                     }
                 }
                 KeyCode::Backspace => {
@@ -337,6 +343,22 @@ impl App {
                         self.modal = Some(Modal::Form(form));
                     }
                     None => {
+                        let lang_idx = match form.section {
+                            DictSection::Words => Some(1),
+                            DictSection::Fixes => Some(3),
+                            _ => None,
+                        };
+                        if let Some(i) = lang_idx {
+                            let raw_lang = form.value(i).to_string();
+                            if !smartkey_ui::is_valid_lang_code(&raw_lang) {
+                                form.focus = i;
+                                self.set_status(format!(
+                                    "Invalid language code \"{raw_lang}\" — use an ISO code like en, vi, de, or zh-Hans"
+                                ));
+                                self.modal = Some(Modal::Form(form));
+                                return;
+                            }
+                        }
                         let (kind, ops, msg) = form.to_ops();
                         self.mutate(kind, ops, msg);
                     }
@@ -361,10 +383,9 @@ impl App {
                 clear_marks,
             } => match key.code {
                 KeyCode::Char('y') | KeyCode::Enter => {
-                    if clear_marks {
+                    if self.mutate(kind, ops, msg) && clear_marks {
                         self.review_marked.clear();
                     }
-                    self.mutate(kind, ops, msg);
                 }
                 KeyCode::Char('n') | KeyCode::Esc => self.set_status("Cancelled"),
                 _ => {

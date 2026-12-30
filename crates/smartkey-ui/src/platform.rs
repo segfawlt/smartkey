@@ -463,17 +463,24 @@ pub fn collect_staged_entries_with_config(
             continue;
         }
         if let Some(rest) = k.strip_prefix("case:") {
-            let display = rest
-                .split_once(':')
-                .map(|(l, w)| format!("[{l}] {w}"))
-                .unwrap_or_else(|| rest.to_string());
+            let canon = st
+                .staged_personal_canonical
+                .get(k)
+                .or_else(|| st.staged_personal_canonical.get(rest))
+                .cloned();
+            let display = match (rest.split_once(':'), canon.as_deref()) {
+                (Some((l, _)), Some(c)) => format!("[{l}] {c}"),
+                (Some((l, w)), None) => format!("[{l}] {w}"),
+                (None, Some(c)) => c.to_string(),
+                (None, None) => rest.to_string(),
+            };
             staged.push(StagedEntryJson {
                 queue: "case_fix",
                 key: k.clone(),
                 display,
                 count,
                 threshold: fix_thresh,
-                canonical: None,
+                canonical: canon,
             });
         } else {
             let display = k
@@ -508,17 +515,20 @@ pub fn collect_staged_entries_with_config(
             continue;
         }
         if let Some(rest) = k.strip_prefix("case_upgrade:") {
-            let display = rest
-                .split_once(':')
-                .map(|(l, w)| format!("[{l}] {w}"))
-                .unwrap_or_else(|| rest.to_string());
+            let canon = st.staged_personal_canonical.get(k).cloned();
+            let display = match (rest.split_once(':'), canon.as_deref()) {
+                (Some((l, _)), Some(c)) => format!("[{l}] {c}"),
+                (Some((l, w)), None) => format!("[{l}] {w}"),
+                (None, Some(c)) => c.to_string(),
+                (None, None) => rest.to_string(),
+            };
             staged.push(StagedEntryJson {
                 queue: "case_upgrade",
                 key: k.clone(),
                 display,
                 count,
                 threshold: fix_thresh,
-                canonical: None,
+                canonical: canon,
             });
         } else if let Some((l, w)) = k.split_once(':') {
             if cfg.mode != LearningMode::Full || cfg.unknown_threshold == 0 {

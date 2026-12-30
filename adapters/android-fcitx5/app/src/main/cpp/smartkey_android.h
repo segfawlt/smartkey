@@ -135,7 +135,7 @@ public:
     static constexpr const char *ConfPath = "conf/smartkey.conf";
 
 private:
-    uint8_t classifyContextProfile(const InputContext *ic) const;
+    uint8_t classifyContextProfile(const InputContext *ic, const char **outReason = nullptr) const;
     void syncSessionContext(InputContext *ic, SmartKeyAndroidState *state,
                             const std::string &langCode);
     void updatePreeditAndCandidates(InputContext *ic, SmartKeyAndroidState *state);

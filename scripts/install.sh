@@ -354,9 +354,18 @@ fi
 
 PACMAN_VER=""
 PACMAN_SEMVER=""
+PACMAN_SPLIT_PKGS=()
 if [ "${HAS_PACMAN}" -eq 1 ]; then
     PACMAN_VER="$(pacman -Q "${PKGNAME}" 2>/dev/null | awk '{print $2}' || true)"
+    if [ -z "${PACMAN_VER}" ]; then
+        PACMAN_VER="$(pacman -Q ibus-smartkey 2>/dev/null | awk '{print $2}' || true)"
+    fi
     PACMAN_SEMVER="${PACMAN_VER%%-*}"
+    for _cand in fcitx5-smartkey ibus-smartkey smartkey smartkey-dict-vi smartkey-dict-en; do
+        if pacman -Q "${_cand}" >/dev/null 2>&1; then
+            PACMAN_SPLIT_PKGS+=("${_cand}")
+        fi
+    done
 fi
 
 LOCAL_INSTALLED=0
@@ -536,10 +545,10 @@ fetch_release_metadata() {
     LATEST_VER="${TAG#v}"
 
     local line_pacman line_cli line_dict_en line_dict_vi line_portable
-    line_pacman="$(parse_release_asset "${RELEASE_JSON}" "${ASSET_ARCH}.pkg.tar.zst" "${PKGNAME}-" || true)"
-    line_cli="$(parse_release_asset "${RELEASE_JSON}" "${ASSET_ARCH}.pkg.tar.zst" "smartkey-" || true)"
-    line_dict_en="$(parse_release_asset "${RELEASE_JSON}" "any.pkg.tar.zst" "smartkey-dict-en-" || true)"
-    line_dict_vi="$(parse_release_asset "${RELEASE_JSON}" "any.pkg.tar.zst" "smartkey-dict-vi-" || true)"
+    line_pacman="$(parse_release_asset "${RELEASE_JSON}" "${ASSET_ARCH}.pkg.tar.zst" "${PKGNAME}-${LATEST_VER}-" || true)"
+    line_cli="$(parse_release_asset "${RELEASE_JSON}" "${ASSET_ARCH}.pkg.tar.zst" "smartkey-${LATEST_VER}-" || true)"
+    line_dict_en="$(parse_release_asset "${RELEASE_JSON}" "any.pkg.tar.zst" "smartkey-dict-en-${LATEST_VER}-" || true)"
+    line_dict_vi="$(parse_release_asset "${RELEASE_JSON}" "any.pkg.tar.zst" "smartkey-dict-vi-${LATEST_VER}-" || true)"
     line_portable="$(parse_release_asset "${RELEASE_JSON}" "linux-${ASSET_ARCH}.tar.zst" || true)"
 
     if [ -n "${line_pacman}" ]; then
@@ -567,6 +576,19 @@ print_header() {
     printf '%s──────────────────────────────────────────────────────%s\n' "${C_DIM}" "${C_RESET}"
 }
 
+compute_pacman_total_bytes() {
+    local total="${PACMAN_SIZE:-0}"
+    if [ -n "${PACMAN_CLI_URL}" ] && [ -n "${PACMAN_DICT_EN_URL}" ]; then
+        total=$(( ${PACMAN_CLI_SIZE:-0} + ${PACMAN_SIZE:-0} + ${PACMAN_DICT_EN_SIZE:-0} ))
+        if pacman -Q fcitx5-lotus >/dev/null 2>&1 || pacman -Q smartkey-dict-vi >/dev/null 2>&1 || [ -f /usr/share/fcitx5/lotus/vietnamese.cm.dict ]; then
+            if [ -n "${PACMAN_DICT_VI_URL}" ]; then
+                total=$(( total + ${PACMAN_DICT_VI_SIZE:-0} ))
+            fi
+        fi
+    fi
+    printf '%s' "${total}"
+}
+
 print_summary() {
     printf '  %-11s %s (%s, %s)\n' "System:" "${DISTRO_NAME}" "${HOST_ARCH}" "${LIBC_LABEL}"
     printf '  %-11s %s\n' "Fcitx5:" "${FCITX_STATE}"
@@ -577,7 +599,7 @@ print_summary() {
         printf '  %-11s %s%s\n' "Latest:" "${TAG}" "${pub_note}"
         local pkg_parts=()
         if [ -n "${PACMAN_FILE}" ]; then
-            pkg_parts+=("pacman: ${PACMAN_FILE} ($(format_bytes "${PACMAN_SIZE}"))")
+            pkg_parts+=("pacman: ${PACMAN_FILE} ($(format_bytes "$(compute_pacman_total_bytes)"))")
         fi
         if [ -n "${PORTABLE_FILE}" ]; then
             pkg_parts+=("portable: ${PORTABLE_FILE} ($(format_bytes "${PORTABLE_SIZE}"))")
@@ -626,7 +648,10 @@ remove_local_files() {
     rm -f "${DICT_DIR}/en.skdict" "${DICT_DIR}/vi.skdict"
     rmdir "${DICT_DIR}" 2>/dev/null || true
     if [ -d "${CACHEDIR}" ]; then
-        rm -f "${CACHEDIR}/${PKGNAME}"-*.pkg.tar.zst "${CACHEDIR}/${PKGNAME}"-*.pkg.tar.zst.sha256
+        local pkg_prefix
+        for pkg_prefix in "${PKGNAME}" ibus-smartkey smartkey smartkey-dict-en smartkey-dict-vi; do
+            rm -f "${CACHEDIR}/${pkg_prefix}"-*.pkg.tar.zst "${CACHEDIR}/${pkg_prefix}"-*.pkg.tar.zst.sha256
+        done
     fi
 }
 
@@ -771,22 +796,27 @@ handle_dual_install_conflict() {
 # --- Uninstall flow ---------------------------------------------------------
 
 do_uninstall() {
-    if [ -z "${PACMAN_VER}" ] && [ "${LOCAL_INSTALLED}" -ne 1 ] && [ ! -f "${CONF_DIR}/smartkey.conf" ]; then
+    if [ "${#PACMAN_SPLIT_PKGS[@]}" -eq 0 ] && [ "${LOCAL_INSTALLED}" -ne 1 ] && [ ! -f "${CONF_DIR}/smartkey.conf" ]; then
         info "SmartKey is not installed."
         exit 0
     fi
 
     if [ "${DRY_RUN}" -eq 1 ]; then
         info "Dry run — would remove:"
-        [ -n "${PACMAN_VER}" ] && printf '  - pacman package: %s (%s)\n' "${PKGNAME}" "${PACMAN_VER}"
+        [ "${#PACMAN_SPLIT_PKGS[@]}" -gt 0 ] && printf '  - pacman package(s): %s\n' "${PACMAN_SPLIT_PKGS[*]}"
         [ "${LOCAL_INSTALLED}" -eq 1 ] && printf '  - user-local files in %s, %s, %s, %s\n' "${BIN_DIR}" "${LIB_DIR}" "${CONF_DIR}" "${DICT_DIR}"
         [ "${OPT_PURGE}" -eq 1 ] && printf '  - personal config & state: %s, %s\n' "${CONFIG_DIR}" "${STATE_DIR}"
         exit 0
     fi
 
+    local uninstall_summary="${INSTALLED_SUMMARY}"
+    if [ "${uninstall_summary}" = "not installed" ] && [ "${#PACMAN_SPLIT_PKGS[@]}" -gt 0 ]; then
+        uninstall_summary="pacman: ${PACMAN_SPLIT_PKGS[*]}"
+    fi
+
     if [ "${ASSUME_YES}" -ne 1 ] && [ "${HAS_TTY}" -eq 1 ]; then
         local ans=""
-        prompt_tty "  Remove SmartKey (${INSTALLED_SUMMARY})? [y/N] " ans "n"
+        prompt_tty "  Remove SmartKey (${uninstall_summary})? [y/N] " ans "n"
         case "${ans}" in
             y|Y|yes|YES) ;;
             *)
@@ -796,10 +826,10 @@ do_uninstall() {
         esac
     fi
 
-    if [ -n "${PACMAN_VER}" ]; then
-        info "Removing pacman package ${PKGNAME}..."
+    if [ "${#PACMAN_SPLIT_PKGS[@]}" -gt 0 ]; then
+        info "Removing pacman package(s) ${PACMAN_SPLIT_PKGS[*]}..."
         remove_pacman_pkg
-        ok "Removed ${PKGNAME} via pacman."
+        ok "Removed ${PACMAN_SPLIT_PKGS[*]} via pacman."
     fi
 
     if [ "${LOCAL_INSTALLED}" -eq 1 ] || [ -f "${CONF_DIR}/smartkey.conf" ]; then
@@ -851,7 +881,7 @@ resolve_method() {
     if [ "${HAS_PACMAN}" -eq 1 ]; then
         if [ "${HAS_TTY}" -eq 1 ] && [ "${ASSUME_YES}" -ne 1 ] && [ -n "${PORTABLE_URL}" ] && [ -n "${PACMAN_URL}" ]; then
             printf '  Choose install method:\n'
-            printf '    [1] Arch pacman (/usr, tracked by pacman, %s) %s[default]%s\n' "$(format_bytes "${PACMAN_SIZE}")" "${C_DIM}" "${C_RESET}"
+            printf '    [1] Arch pacman (/usr, tracked by pacman, %s) %s[default]%s\n' "$(format_bytes "$(compute_pacman_total_bytes)")" "${C_DIM}" "${C_RESET}"
             printf '    [2] Portable (~/.local, no root needed, %s)\n' "$(format_bytes "${PORTABLE_SIZE}")"
             local m_choice=""
             prompt_tty "  Method [1]: " m_choice "1"
@@ -1127,7 +1157,7 @@ resolve_method
 
 if [ "${ASSUME_YES}" -ne 1 ] && [ "${HAS_TTY}" -eq 1 ] && [ "${ACTION}" = "install" ]; then
     local_size_bytes=0
-    [ "${METHOD}" = "pacman" ] && local_size_bytes="${PACMAN_SIZE}" || local_size_bytes="${PORTABLE_SIZE}"
+    [ "${METHOD}" = "pacman" ] && local_size_bytes="$(compute_pacman_total_bytes)" || local_size_bytes="${PORTABLE_SIZE}"
     confirm=""
     prompt_tty "  Install SmartKey ${TAG} via ${METHOD} ($(format_bytes "${local_size_bytes}"))? [Y/n] " confirm "y"
     case "${confirm}" in

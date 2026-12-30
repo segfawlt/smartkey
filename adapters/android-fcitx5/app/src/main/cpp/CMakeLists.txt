@@ -13,7 +13,7 @@ add_link_options("LINKER:--hash-style=gnu,--build-id=none")
 # Prefab fcitx5 dependency from :lib:fcitx5
 find_package(fcitx5 REQUIRED CONFIG)
 get_target_property(FCITX5_CMAKE_MODULES fcitx5::cmake INTERFACE_INCLUDE_DIRECTORIES)
-set(CMAKE_MODULE_PATH ${FCITX5_CMAKE_MODULES} ${CMAKE_MODULE_PATH})
+set(CMAKE_MODULE_PATH "${FCITX5_CMAKE_MODULES}" ${CMAKE_MODULE_PATH})
 
 find_package(ECM MODULE)
 find_package(Fcitx5Core MODULE REQUIRED)
@@ -35,7 +35,7 @@ else()
 endif()
 
 if(DEFINED ENV{CARGO_TARGET_DIR} AND NOT "$ENV{CARGO_TARGET_DIR}" STREQUAL "")
-    set(SMARTKEY_CARGO_TARGET_DIR "$ENV{CARGO_TARGET_DIR}")
+    get_filename_component(SMARTKEY_CARGO_TARGET_DIR "$ENV{CARGO_TARGET_DIR}" ABSOLUTE BASE_DIR "${SMARTKEY_ROOT}")
 else()
     set(SMARTKEY_CARGO_TARGET_DIR "${SMARTKEY_ROOT}/target")
 endif()
@@ -44,6 +44,10 @@ set(SMARTKEY_FFI_LIB "${SMARTKEY_CARGO_TARGET_DIR}/${SMARTKEY_RUST_TARGET}/relea
 set(SMARTKEY_NDK_DIR "${CMAKE_ANDROID_NDK}")
 if(NOT SMARTKEY_NDK_DIR AND DEFINED ENV{ANDROID_NDK_HOME})
     set(SMARTKEY_NDK_DIR "$ENV{ANDROID_NDK_HOME}")
+endif()
+
+if(NOT SMARTKEY_NDK_DIR)
+    message(FATAL_ERROR "Android NDK path not set (set CMAKE_ANDROID_NDK or ANDROID_NDK_HOME)")
 endif()
 
 find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin")
@@ -56,10 +60,14 @@ if(NOT CARGO_NDK_EXECUTABLE)
     message(FATAL_ERROR "cargo-ndk not found; install cargo-ndk to build smartkey-ffi for Android")
 endif()
 
+get_filename_component(CARGO_BIN_DIR "${CARGO_EXECUTABLE}" DIRECTORY)
+get_filename_component(CARGO_NDK_DIR "${CARGO_NDK_EXECUTABLE}" DIRECTORY)
+
 add_custom_target(smartkey_ffi_android ALL
     COMMAND "${CMAKE_COMMAND}" -E env
         "ANDROID_NDK_HOME=${SMARTKEY_NDK_DIR}"
-        "PATH=$ENV{HOME}/.cargo/bin:$ENV{PATH}"
+        "CARGO_TARGET_DIR=${SMARTKEY_CARGO_TARGET_DIR}"
+        "PATH=${CARGO_BIN_DIR}:${CARGO_NDK_DIR}:$ENV{PATH}"
         "${CARGO_EXECUTABLE}" ndk --platform 23 -t "${ANDROID_ABI}" build --release --locked --no-default-features --manifest-path "${SMARTKEY_ROOT}/Cargo.toml" -p smartkey-ffi
     BYPRODUCTS "${SMARTKEY_FFI_LIB}"
     WORKING_DIRECTORY "${SMARTKEY_ROOT}"

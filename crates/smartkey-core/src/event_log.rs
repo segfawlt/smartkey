@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -318,13 +318,32 @@ fn parse_ymd_days(ymd: &str) -> Option<i64> {
     let y_str = parts.next()?;
     let m_str = parts.next()?;
     let d_str = parts.next()?;
-    if parts.next().is_some() || y_str.len() != 4 || m_str.len() != 2 || d_str.len() != 2 {
+    if parts.next().is_some()
+        || y_str.len() != 4
+        || m_str.len() != 2
+        || d_str.len() != 2
+        || !y_str.bytes().all(|b| b.is_ascii_digit())
+        || !m_str.bytes().all(|b| b.is_ascii_digit())
+        || !d_str.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let y: i32 = y_str.parse().ok()?;
     let m: u32 = m_str.parse().ok()?;
     let d: u32 = d_str.parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    let max_d = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if !(1..=max_d).contains(&d) {
         return None;
     }
     Some(days_from_civil(y, m, d))
@@ -352,7 +371,7 @@ pub fn parse_trace_filename_days(file_name: &str) -> Option<i64> {
 pub struct EventLog {
     dir: Option<PathBuf>,
     app: Option<String>,
-    last_pruned_date: Option<String>,
+    last_pruned_key: Option<(String, u32)>,
 }
 
 impl EventLog {
@@ -362,7 +381,7 @@ impl EventLog {
 
     pub fn set_dir(&mut self, dir: Option<PathBuf>) {
         self.dir = dir;
-        self.last_pruned_date = None;
+        self.last_pruned_key = None;
     }
 
     pub fn dir(&self) -> Option<&Path> {
@@ -432,9 +451,14 @@ impl EventLog {
             return;
         }
 
-        if self.last_pruned_date.as_deref() != Some(date.as_str()) {
+        if self
+            .last_pruned_key
+            .as_ref()
+            .map(|(d, k)| (d.as_str(), *k))
+            != Some((date.as_str(), diag.keep_days))
+        {
             Self::prune_old_files(&dir, ts_ms, diag.keep_days);
-            self.last_pruned_date = Some(date.clone());
+            self.last_pruned_key = Some((date.clone(), diag.keep_days));
         }
 
         let Ok(Value::Object(mut obj)) = serde_json::to_value(ev) else {
@@ -442,9 +466,10 @@ impl EventLog {
         };
         Self::stamp_envelope(&mut obj, ts_ms, self.app.as_deref(), lang);
 
-        let Ok(line) = serde_json::to_string(&Value::Object(obj)) else {
+        let Ok(mut line) = serde_json::to_string(&Value::Object(obj)) else {
             return;
         };
+        line.push('\n');
 
         let path = dir.join(format!("events-{date}.jsonl"));
         #[cfg(unix)]
@@ -466,7 +491,7 @@ impl EventLog {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
             }
-            let _ = writeln!(file, "{line}");
+            let _ = file.write_all(line.as_bytes());
         }
     }
 
@@ -500,6 +525,9 @@ impl EventLog {
             return;
         };
         for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
@@ -521,6 +549,9 @@ impl EventLog {
         let mut removed = 0usize;
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
@@ -541,6 +572,9 @@ impl EventLog {
         let mut removed = 0usize;
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
@@ -574,6 +608,9 @@ impl EventLog {
         let mut files: Vec<(i64, PathBuf)> = Vec::new();
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
@@ -590,12 +627,70 @@ impl EventLog {
         }
         files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
+        const MAX_EVENT_LINE_BYTES: usize = 64 * 1024;
+        fn read_bounded_line<R: BufRead>(
+            reader: &mut R,
+            buf: &mut Vec<u8>,
+            max_bytes: usize,
+        ) -> io::Result<Option<bool>> {
+            buf.clear();
+            let mut oversized = false;
+            let mut saw_any = false;
+            loop {
+                let chunk = reader.fill_buf()?;
+                if chunk.is_empty() {
+                    return Ok(if saw_any { Some(!oversized) } else { None });
+                }
+                saw_any = true;
+                if let Some(nl_pos) = chunk.iter().position(|&b| b == b'\n') {
+                    let take = &chunk[..nl_pos];
+                    if !oversized {
+                        if buf.len().saturating_add(take.len()) <= max_bytes {
+                            buf.extend_from_slice(take);
+                        } else {
+                            oversized = true;
+                            buf.clear();
+                        }
+                    }
+                    reader.consume(nl_pos + 1);
+                    return Ok(Some(!oversized));
+                }
+                let len = chunk.len();
+                if !oversized {
+                    if buf.len().saturating_add(len) <= max_bytes {
+                        buf.extend_from_slice(chunk);
+                    } else {
+                        oversized = true;
+                        buf.clear();
+                    }
+                }
+                reader.consume(len);
+            }
+        }
+
         let mut records = Vec::new();
+        let mut line_buf = Vec::new();
         for (_, path) in files {
-            let Ok(content) = fs::read_to_string(&path) else {
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(unix_o_nofollow());
+            }
+            let Ok(file) = opts.open(&path) else {
                 continue;
             };
-            for line in content.lines() {
+            let mut reader = BufReader::new(file);
+            while let Ok(Some(within_limit)) =
+                read_bounded_line(&mut reader, &mut line_buf, MAX_EVENT_LINE_BYTES)
+            {
+                if !within_limit {
+                    continue;
+                }
+                let Ok(line) = std::str::from_utf8(&line_buf) else {
+                    continue;
+                };
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -613,7 +708,7 @@ impl EventLog {
                 let v = val
                     .get("v")
                     .and_then(Value::as_u64)
-                    .map(|n| n as u8)
+                    .map(|n| u8::try_from(n).unwrap_or(u8::MAX))
                     .unwrap_or(1);
                 let app = val
                     .get("app")
@@ -872,5 +967,139 @@ mod tests {
         assert_eq!(fs::read_to_string(&decoy).unwrap(), "untouched\n");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_records_in_range_skips_corrupt_non_utf8_line_without_dropping_day_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "smartkey_evlog_utf8_{}_{}",
+            std::process::id(),
+            current_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let ts1 = 1_700_000_000_000u64;
+        let ts2 = ts1 + 1_000;
+        let date = date_string(ts1);
+        let path = dir.join(format!("events-{date}.jsonl"));
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(
+            format!(
+                "{{\"v\":2,\"ts_ms\":{ts1},\"app\":\"kitty\",\"lang\":\"en\",\"event\":\"autocorrect_applied\",\"typed\":\"teh\",\"applied\":\"the\",\"kind\":\"known_typo_dict\",\"total_count\":1}}\n"
+            )
+            .as_bytes(),
+        );
+        bytes.extend_from_slice(b"{\"corrupt\":\xff}\n");
+        bytes.extend_from_slice(
+            format!(
+                "{{\"v\":2,\"ts_ms\":{ts2},\"app\":\"kitty\",\"lang\":\"en\",\"event\":\"autocorrect_applied\",\"typed\":\"hte\",\"applied\":\"the\",\"kind\":\"known_typo_dict\",\"total_count\":2}}\n"
+            )
+            .as_bytes(),
+        );
+        fs::write(&path, bytes).unwrap();
+
+        let records = EventLog::read_records_in_range(&dir, Some(ts1), Some(ts2 + 1)).unwrap();
+        assert_eq!(records.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_records_in_range_skips_oversized_line_and_saturates_version() {
+        let dir = std::env::temp_dir().join(format!(
+            "smartkey_evlog_bounds_{}_{}",
+            std::process::id(),
+            current_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let ts1 = 1_700_000_000_000u64;
+        let date = date_string(ts1);
+        let path = dir.join(format!("events-{date}.jsonl"));
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&vec![b'x'; 70 * 1024]);
+        bytes.push(b'\n');
+        bytes.extend_from_slice(
+            format!(
+                "{{\"v\":257,\"ts_ms\":{ts1},\"app\":\"kitty\",\"lang\":\"en\",\"event\":\"autocorrect_applied\",\"typed\":\"teh\",\"applied\":\"the\",\"kind\":\"known_typo_dict\",\"total_count\":1}}\n"
+            )
+            .as_bytes(),
+        );
+        fs::write(&path, bytes).unwrap();
+
+        let records = EventLog::read_records_in_range(&dir, Some(ts1), Some(ts1 + 1)).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].v, u8::MAX);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_ymd_days_enforces_ascii_digits_and_calendar_bounds() {
+        assert_eq!(parse_ymd_days("-001-01-01"), None);
+        assert_eq!(parse_ymd_days("+026-01-01"), None);
+        assert_eq!(parse_ymd_days("2026-02-29"), None);
+        assert_eq!(parse_ymd_days("2026-04-31"), None);
+        assert_eq!(parse_ymd_days("2024-02-29"), Some(days_from_civil(2024, 2, 29)));
+    }
+
+    #[test]
+    fn keep_days_change_re_prunes_same_day_and_skips_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "smartkey_evlog_prune_key_{}_{}",
+            std::process::id(),
+            current_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let now_ms = (days_from_civil(2026, 11, 20) as u64) * 86_400_000 + 1000;
+        let old_path = dir.join("events-2026-11-01.jsonl");
+        fs::write(&old_path, "{}\n").unwrap();
+
+        #[cfg(unix)]
+        let sym_path = {
+            let target = dir.join("real.jsonl");
+            fs::write(
+                &target,
+                format!(
+                    "{{\"v\":1,\"ts_ms\":{now_ms},\"app\":\"kitty\",\"lang\":\"en\",\"event\":\"autocorrect_applied\",\"typed\":\"teh\",\"applied\":\"the\",\"kind\":\"known_typo_dict\",\"total_count\":1}}\n"
+                ),
+            )
+            .unwrap();
+            let sp = dir.join("events-2026-10-01.jsonl");
+            std::os::unix::fs::symlink(&target, &sp).unwrap();
+            sp
+        };
+
+        let mut log = EventLog::new();
+        log.set_dir(Some(dir.clone()));
+        let ev = DiagnosticEvent::WordUnchanged {
+            word: "hello".to_string(),
+            reason: MatchKind::ValidWord,
+        };
+        let mut cfg = DiagnosticsConfig {
+            event_log: true,
+            log_level: EventLogLevel::All,
+            keep_days: 0,
+            ..DiagnosticsConfig::default()
+        };
+        log.record_at(&cfg, "en", &ev, now_ms);
+        assert!(old_path.exists());
+
+        cfg.keep_days = 7;
+        log.record_at(&cfg, "en", &ev, now_ms + 1);
+        assert!(!old_path.exists());
+
+        #[cfg(unix)]
+        {
+            assert!(sym_path.symlink_metadata().is_ok());
+            let read_back = EventLog::read_records_in_range(&dir, None, None).unwrap();
+            assert!(read_back.iter().all(|r| r.ts_ms >= now_ms));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

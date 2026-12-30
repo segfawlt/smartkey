@@ -50,17 +50,11 @@ pub(crate) fn cmd_tui(args: &[String]) -> CliResult {
             }
             "--dir" => {
                 idx += 1;
-                let Some(val) = args.get(idx) else {
-                    return Err(CliError::Usage("--dir requires a path".to_string()));
-                };
-                dir = Some(PathBuf::from(val));
+                dir = Some(crate::parse_non_empty_path_arg("--dir", args.get(idx))?);
             }
             "--log-dir" => {
                 idx += 1;
-                let Some(val) = args.get(idx) else {
-                    return Err(CliError::Usage("--log-dir requires a path".to_string()));
-                };
-                log_dir = Some(PathBuf::from(val));
+                log_dir = Some(crate::parse_non_empty_path_arg("--log-dir", args.get(idx))?);
             }
             other => {
                 return Err(CliError::Usage(format!(
@@ -359,6 +353,7 @@ mod tests {
         assert!(store(&d).compiled().personal_dict.contains("coule"));
     }
 
+    #[cfg(feature = "bundled-en")]
     #[test]
     fn activity_explain_toggle_search_and_filter() {
         let d = dirs("explain");
@@ -1628,5 +1623,220 @@ mod tests {
         assert_eq!(LOCAL_RELOADS.load(Ordering::SeqCst), reloads_before);
         assert!(app.history.is_empty());
         assert!(app.toast.as_ref().is_some_and(|t| t.text.contains("Already set")));
+    }
+
+    #[test]
+    fn failed_undo_retains_undo_stack_entry() {
+        let d = dirs("undo_fail_retain");
+        let mut app = App::new(d.cfg.clone(), d.logs.clone(), test_reload);
+        press(&mut app, 'e');
+        assert_eq!(app.undo_stack.len(), 1);
+
+        // Lock rules.toml with invalid TOML so undo fails transiently.
+        fs::write(d.cfg.join("rules.toml"), "[settings\nenabled = false\n").unwrap();
+        app.refresh();
+        assert!(app.parse_locked);
+        press(&mut app, 'u');
+        assert_eq!(
+            app.undo_stack.len(),
+            1,
+            "failed undo must keep entry on undo_stack"
+        );
+        assert!(app.toast.as_ref().is_some_and(|t| t.error));
+    }
+
+    #[cfg(feature = "bundled-en")]
+    #[test]
+    fn explain_modal_extracts_immediate_prev_word_and_form_rejects_invalid_lang() {
+        let d = dirs("explain_prev_and_lang_val");
+        let mut app = App::new(d.cfg.clone(), d.logs.clone(), test_reload);
+
+        // 1. 3+ word explain input uses only the immediate predecessor ("out"), not "fill out".
+        app.modal = Some(Modal::ExplainInput {
+            input: "fill out teh".to_string(),
+        });
+        app.handle_key(key(KeyCode::Enter));
+        let rendered = match &app.modal {
+            Some(Modal::Info { lines, .. }) => lines.join("\n"),
+            other => panic!("expected Info modal, got {:?}", other.is_some()),
+        };
+        assert!(
+            rendered.contains("“teh”") && rendered.contains("“the”"),
+            "unexpected explain output: {rendered}"
+        );
+        app.handle_key(key(KeyCode::Esc));
+
+        // 2. Modal::Form rejects invalid language code and keeps rules.toml untouched.
+        let mut form = smartkey_ui::types::Form::new(DictSection::Words);
+        form.fields[0].value = "hyprland".to_string();
+        form.fields[1].value = "english foo".to_string();
+        app.modal = Some(Modal::Form(form));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::Form(ref f)) if f.focus == 1));
+        assert!(app
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text.contains("Invalid language code")));
+        let rules_after = fs::read_to_string(d.cfg.join("rules.toml")).unwrap_or_default();
+        assert!(!rules_after.contains("hyprland"));
+    }
+
+    #[test]
+    fn settings_page_up_and_page_down_clamp_to_first_and_last_selectable_rows() {
+        let d = dirs("settings_page_clamp");
+        let mut app = App::new(d.cfg.clone(), d.logs.clone(), test_reload);
+        app.switch_screen(Screen::Settings);
+
+        let first_sel = app
+            .settings_rows
+            .iter()
+            .position(|r| !matches!(r, SettingsRow::Header(_)))
+            .unwrap();
+        let last_sel = app
+            .settings_rows
+            .iter()
+            .rposition(|r| !matches!(r, SettingsRow::Header(_)))
+            .unwrap();
+
+        for _ in 0..10 {
+            app.handle_key(key(KeyCode::PageDown));
+        }
+        assert_eq!(app.settings_idx, last_sel);
+
+        // Move to row 3 (within 20 rows of top), then PageUp must clamp to first non-Header row.
+        app.settings_idx = first_sel + 2;
+        app.handle_key(key(KeyCode::PageUp));
+        assert_eq!(app.settings_idx, first_sel);
+    }
+
+    #[test]
+    fn cycle11_tui_guards_marks_drag_visual_anchor_and_dict_selection() {
+        use crate::tui::types::DragTarget;
+        let d = dirs("cycle11_tui_guards");
+        std::fs::write(
+            d.cfg.join("rules.toml"),
+            "personal_dict = [\"alpha\", \"beta\"]\n[settings]\nenabled = true\n",
+        )
+        .unwrap();
+        let mut app = App::new(d.cfg.clone(), d.logs.clone(), test_reload);
+        app.switch_screen(Screen::Dictionary);
+        app.dict_idx = 1;
+        app.visual_anchor = Some(1);
+        app.handle_key(key(KeyCode::Char('r')));
+        assert_eq!(app.visual_anchor, None);
+
+        // Simulate hit count change on selected dictionary word across refresh.
+        let mut store = RuleStore::load_or_init(
+            d.cfg.join("rules.toml"),
+            d.cfg.join("learner_state.json"),
+            Preset::Balanced,
+        )
+        .unwrap();
+        let sk = RuleStore::stat_key_word("en", "beta");
+        store.state_mut().rule_stats.insert(
+            sk,
+            smartkey_core::RuleStat {
+                origin: smartkey_core::RuleOrigin::Manual,
+                created_epoch_ms: 1000,
+                last_hit_epoch_ms: Some(2000),
+                hits: 9,
+            },
+        );
+        store
+            .state_mut()
+            .untouched_unknowns
+            .insert("en:domixi".to_string(), 2);
+        store.flush_state().unwrap();
+        app.refresh();
+        assert_eq!(app.dict_idx, 1);
+
+        // MouseEventKind::Up while modal open clears dragging.
+        app.dragging = Some(DragTarget::Sidebar);
+        app.modal = Some(Modal::Help { scroll: 0 });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::empty(),
+        });
+        assert!(app.dragging.is_none());
+        app.modal = None;
+
+        // parse_locked keeps review_marked on A and D+y.
+        std::fs::write(d.cfg.join("rules.toml"), "[settings\nbroken = true\n").unwrap();
+        app.refresh();
+        assert!(app.parse_locked);
+        app.switch_screen(Screen::Review);
+        let staged_id = "staged:untouched_word:en:domixi";
+        assert!(app.review.iter().any(|i| i.id == staged_id));
+        app.review_marked.insert(staged_id.to_string());
+        app.handle_key(key(KeyCode::Char('A')));
+        assert!(app.review_marked.contains(staged_id));
+        app.handle_key(key(KeyCode::Char('D')));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(app.review_marked.contains(staged_id));
+    }
+
+    #[test]
+    fn tui_rejects_empty_dir_and_log_dir_flags() {
+        assert!(matches!(
+            cmd_tui(&["--dir".to_string(), "".to_string()]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            cmd_tui(&["--log-dir".to_string(), "   ".to_string()]),
+            Err(CliError::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn tui_redo_last_blocks_superseded_entry_until_newer_fix_reverted() {
+        use smartkey_ui::types::{ChangeKind, StoreOp};
+        let d = dirs("superseded_redo");
+        let mut app = App::new(d.cfg.clone(), d.logs.clone(), test_reload);
+        let en = LangId::en();
+        assert!(app.mutate(
+            ChangeKind::Added,
+            vec![StoreOp::SetFix {
+                lang: en.clone(),
+                typed: "teh".to_string(),
+                fixed: "the".to_string(),
+            }],
+            "fix teh -> the".to_string(),
+        ));
+        assert!(app.mutate(
+            ChangeKind::Added,
+            vec![StoreOp::SetFix {
+                lang: en,
+                typed: "teh".to_string(),
+                fixed: "tea".to_string(),
+            }],
+            "fix teh -> tea".to_string(),
+        ));
+        // Revert newer (index 0 newest-first), revert older (index 1), reapply newer (index 0).
+        app.switch_screen(Screen::Review);
+        app.review_tab = ReviewTab::Changes;
+        app.changes_idx = 0;
+        app.toggle_selected_change();
+        app.changes_idx = 1;
+        app.toggle_selected_change();
+        app.changes_idx = 0;
+        app.toggle_selected_change();
+
+        assert!(!app.has_actionable_redo());
+        app.redo_last();
+        assert_eq!(
+            store(&d).compiled().corrections.get("teh").map(String::as_str),
+            Some("tea")
+        );
+
+        // Once newer change is undone, older reverted fix unlocks cleanly.
+        app.undo_last();
+        assert!(app.has_actionable_redo());
+        app.redo_last();
+        assert_eq!(
+            store(&d).compiled().corrections.get("teh").map(String::as_str),
+            Some("tea")
+        );
     }
 }

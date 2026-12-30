@@ -13,7 +13,7 @@ SmartKey for Windows ships the English autocorrect engine, embedded `en` and `vi
    - Current user only (no Administrator prompt):
      `.\install.ps1 -User`
 2. Press `Win+Space` and pick **English (United States) — SmartKey Autocorrect**.
-3. Check status any time with `smartkey status`.
+3. Check status any time with `.\smartkey.exe status` (or `smartkey status` after adding the install folder to `PATH`).
 
 To remove the TSF registration later, run `.\uninstall.ps1` (or `.\uninstall.ps1 -User`).
 
@@ -31,4 +31,4 @@ SmartKey targets English autocorrect on Windows and steps out of Vietnamese inpu
 
 - Injected characters (`VK_PACKET`, non-ASCII runes, and synthetic `BackSpace` bursts) pass straight through without editing.
 - When Vietnamese input is detected, valid unaccented Vietnamese syllables (`anh`, `thanh`, `trong`) are protected until `Ctrl+Shift`, `Alt+Z`, or two consecutive English-only words signal English mode again.
-- `smartkey.exe` runs `status`, `enable`, `disable`, `toggle`, `reload`, `rules`, `config`, `explain`, `app`, `log`, `trace`, and `dict` from PowerShell or Windows Terminal.
+- `smartkey.exe` runs `status`, `tui` (`ui`), `enable`, `disable`, `toggle`, `reload`, `plugin`, `init`, `rules`, `config`, `explain`, `repl`, `app`, `log`, `trace`, `dict`, and `setup` from PowerShell or Windows Terminal.

@@ -208,8 +208,7 @@ std::filesystem::path resolveHomeDir() {
         result != nullptr && pwd.pw_dir != nullptr && pwd.pw_dir[0] != '\0') {
         return std::filesystem::path(pwd.pw_dir);
     }
-    return std::filesystem::temp_directory_path() /
-           ("smartkey-uid-" + std::to_string(uid));
+    return ensureUidTempHome(std::filesystem::temp_directory_path(), uid);
 }
 
 std::filesystem::path resolveConfigDir() {
@@ -217,7 +216,11 @@ std::filesystem::path resolveConfigDir() {
         xdg != nullptr && xdg[0] != '\0') {
         return std::filesystem::path(xdg) / "smartkey";
     }
-    return resolveHomeDir() / ".config" / "smartkey";
+    const auto home = resolveHomeDir();
+    if (home.empty()) {
+        return {};
+    }
+    return home / ".config" / "smartkey";
 }
 
 std::filesystem::path resolveStateLogDir() {
@@ -225,7 +228,11 @@ std::filesystem::path resolveStateLogDir() {
         xdg != nullptr && xdg[0] != '\0') {
         return std::filesystem::path(xdg) / "smartkey" / "logs";
     }
-    return resolveHomeDir() / ".local" / "state" / "smartkey" / "logs";
+    const auto home = resolveHomeDir();
+    if (home.empty()) {
+        return {};
+    }
+    return home / ".local" / "state" / "smartkey" / "logs";
 }
 
 struct ScopedSelfCommit {
@@ -523,22 +530,33 @@ SmartKeyAddon::SmartKeyAddon(Instance *instance)
     }
 
     const auto cfgDir = resolveConfigDir();
-    const auto rulesPath = (cfgDir / "rules.toml").string();
-    const auto statePath = (cfgDir / "learner_state.json").string();
-    const auto logDir = resolveStateLogDir().string();
+    const auto rulesPath =
+        cfgDir.empty() ? std::string{} : (cfgDir / "rules.toml").string();
+    const auto statePath =
+        cfgDir.empty() ? std::string{} : (cfgDir / "learner_state.json").string();
+    const auto stateLogDir = resolveStateLogDir();
+    const auto logDir = stateLogDir.string();
 
-    engine_ = smartkey_engine_new(rulesPath.c_str(), statePath.c_str(),
-                                  SMARTKEY_PRESET_BALANCED);
+    engine_ = cfgDir.empty()
+                  ? smartkey_engine_new(nullptr, nullptr,
+                                        SMARTKEY_PRESET_BALANCED)
+                  : smartkey_engine_new(rulesPath.c_str(), statePath.c_str(),
+                                        SMARTKEY_PRESET_BALANCED);
     if (engine_ == nullptr) {
-        FCITX_ERROR() << "SmartKey failed to initialize engine at " << rulesPath;
+        FCITX_ERROR() << "SmartKey failed to initialize engine at "
+                      << (cfgDir.empty() ? "<in-memory>" : rulesPath);
         return;
     }
-    smartkey_engine_set_log_dir(engine_, logDir.c_str());
-    trace_.setLogDir(resolveStateLogDir());
+    if (!stateLogDir.empty()) {
+        smartkey_engine_set_log_dir(engine_, logDir.c_str());
+    }
+    trace_.setLogDir(stateLogDir);
     syncConfigFromEngine();
 
-    FCITX_INFO() << "SmartKey loaded (rules: " << rulesPath
-                 << ", state: " << statePath << ")";
+    FCITX_INFO() << "SmartKey loaded (rules: "
+                 << (cfgDir.empty() ? "<in-memory>" : rulesPath)
+                 << ", state: "
+                 << (cfgDir.empty() ? "<in-memory>" : statePath) << ")";
 
     if (instance_ == nullptr) {
         return;
@@ -664,6 +682,9 @@ void SmartKeyAddon::setConfig(const RawConfig &config) {
         }
         if (prevEnabled != *config_.enabled && instance_ != nullptr) {
             instance_->inputContextManager().foreach([this](InputContext *ic) {
+                if (ic != nullptr && ic->hasFocus() && factory_.registered()) {
+                    flushPendingDelayedCommit(ic, ic->propertyFor(&factory_));
+                }
                 resetContext(ic);
                 return true;
             });
@@ -690,6 +711,9 @@ void SmartKeyAddon::reloadConfig() {
     instance_->inputContextManager().foreach([this, &reloadedViaContext](InputContext *ic) {
         if (ic != nullptr && factory_.registered()) {
             if (auto *state = ic->propertyFor(&factory_)) {
+                if (ic->hasFocus()) {
+                    flushPendingDelayedCommit(ic, state);
+                }
                 state->resetSurroundingTrust();
             }
         }
@@ -853,6 +877,9 @@ void SmartKeyAddon::onSwitchInputMethod(InputContext *ic) {
         shouldTrace && instance_ != nullptr ? instance_->inputMethod(ic) : "";
 
     if (state != nullptr) {
+        if (ic->hasFocus()) {
+            flushPendingDelayedCommit(ic, state);
+        }
         state->resetSurroundingTrust();
     }
     resetContext(ic, /*forLangSwitch=*/true);
@@ -1098,6 +1125,19 @@ bool decodeKeyEvent(const KeyEvent &keyEvent, bool &isShortcutReset,
     return true;
 }
 
+void markContextMutated(InputContext *ic, SmartKeyState *state) {
+    if (state == nullptr) {
+        return;
+    }
+    if (ic != nullptr &&
+        ic->capabilityFlags().test(CapabilityFlag::SurroundingText) &&
+        ic->surroundingText().isValid()) {
+        const auto &st = ic->surroundingText();
+        state->seedPreMutationSnapshot(st.text(), st.cursor(), st.anchor());
+    }
+    state->markClientMutated();
+}
+
 } // namespace
 
 void SmartKeyAddon::flushPendingDelayedCommit(InputContext *ic,
@@ -1111,7 +1151,7 @@ void SmartKeyAddon::flushPendingDelayedCommit(InputContext *ic,
         const uint64_t nowMs = monotonicNowMs();
         state->markSelfReplace(nowMs);
         ScopedSelfCommit guard(state);
-        state->markClientMutated();
+        markContextMutated(ic, state);
         ic->commitString(text);
         if (isTraceActive()) {
             const std::string appName = normalizeProgramId(ic->program());
@@ -1256,26 +1296,29 @@ void SmartKeyAddon::applyDeleteAndCommit(InputContext *ic, SmartKeyState *state,
         if (state->canUseDeleteSurrounding(
                 ic->capabilityFlags().test(CapabilityFlag::SurroundingText),
                 ic->surroundingText().isValid(),
-                ic->surroundingText().cursor(), act.delete_chars, feName)) {
+                ic->surroundingText().cursor(), act.delete_chars, feName,
+                ic->program())) {
             replaceOut = "delete_surround";
             const std::string preTextCopy = ic->surroundingText().text();
             const uint32_t preCursor = ic->surroundingText().cursor();
+            const bool preSynced = state->isSurroundingSynced();
+            markContextMutated(ic, state);
+            state->armSurroundingDeleteCheck(preTextCopy, preCursor,
+                                             act.delete_chars, insertStr,
+                                             preSynced);
             ic->deleteSurroundingText(-static_cast<int>(act.delete_chars),
                                       act.delete_chars);
-            state->markClientMutated();
-            state->armSurroundingDeleteCheck(preTextCopy, preCursor,
-                                             act.delete_chars, insertStr);
             if (!insertStr.empty()) {
                 ScopedSelfCommit guard(state);
                 ic->commitString(insertStr);
             }
         } else if (fallbackAvailable) {
+            markContextMutated(ic, state);
             const Key bsKey(FcitxKey_BackSpace);
             for (uint32_t i = 0; i < act.delete_chars; ++i) {
                 ic->forwardKey(bsKey, false);
                 ic->forwardKey(bsKey, true);
             }
-            state->markClientMutated();
             if (!insertStr.empty()) {
                 if (isWaylandFrontend(feName) && instance_ != nullptr) {
                     constexpr uint64_t kWaylandPostBackspaceDelayUsec = 15000;
@@ -1303,20 +1346,18 @@ void SmartKeyAddon::applyDeleteAndCommit(InputContext *ic, SmartKeyState *state,
                     } else {
                         replaceOut = "forward_bs_sync";
                         ScopedSelfCommit guard(state);
-                        state->markClientMutated();
                         ic->commitString(insertStr);
                     }
                 } else {
                     replaceOut = "forward_bs_sync";
                     ScopedSelfCommit guard(state);
-                    state->markClientMutated();
                     ic->commitString(insertStr);
                 }
             } else {
                 replaceOut = "forward_bs_sync";
             }
         } else {
-            state->markClientMutated();
+            markContextMutated(ic, state);
             disarmSessionJustAutocorrected(state, monotonicNowMs());
             replaceOut = "aborted_no_delete";
         }
@@ -1324,7 +1365,7 @@ void SmartKeyAddon::applyDeleteAndCommit(InputContext *ic, SmartKeyState *state,
         replaceOut = "insert_only";
         state->markSelfReplace(monotonicNowMs());
         ScopedSelfCommit guard(state);
-        state->markClientMutated();
+        markContextMutated(ic, state);
         ic->commitString(insertStr);
     } else {
         return;
@@ -1340,14 +1381,20 @@ void SmartKeyAddon::applyReplaceAction(InputContext *ic, SmartKeyState *state,
         const std::string_view feName = contextFrontendName(ic);
         const bool fallbackAvailable =
             canForwardBackspace(feName, ic->capabilityFlags());
-        state->checkUnansweredBeforeDelete(fallbackAvailable);
+        const bool hasSurroundCap =
+            ic->capabilityFlags().test(CapabilityFlag::SurroundingText);
+        const bool isSurroundValid = ic->surroundingText().isValid();
+        const uint32_t surroundCursor =
+            isSurroundValid ? ic->surroundingText().cursor() : 0;
+        const bool surroundInspectable = state->canInspectSurrounding(
+            hasSurroundCap, isSurroundValid, surroundCursor, act.delete_chars,
+            feName);
         const bool surroundUsable = state->canUseDeleteSurrounding(
-            ic->capabilityFlags().test(CapabilityFlag::SurroundingText),
-            ic->surroundingText().isValid(), ic->surroundingText().cursor(),
-            act.delete_chars, feName);
+            hasSurroundCap, isSurroundValid, surroundCursor, act.delete_chars,
+            feName, ic->program());
         auto abortReplace = [&](std::string_view traceOut) {
             flushPendingDelayedCommit(ic, state);
-            state->markClientMutated();
+            markContextMutated(ic, state);
             disarmSessionJustAutocorrected(state, monotonicNowMs());
             if (canTraceContext(ic, normalizeProgramId(ic->program()))) {
                 TraceEventFields f{};
@@ -1367,9 +1414,15 @@ void SmartKeyAddon::applyReplaceAction(InputContext *ic, SmartKeyState *state,
                                 monotonicNowMs(), f);
             }
         };
-        if (surroundUsable &&
-            hasPrecedingWordChar(ic->surroundingText().text(),
-                                 ic->surroundingText().cursor(),
+        const bool hasSelection =
+            surroundInspectable &&
+            ic->surroundingText().cursor() != ic->surroundingText().anchor();
+        if (hasSelection) {
+            abortReplace("aborted_selection");
+            return;
+        }
+        if (surroundInspectable &&
+            hasPrecedingWordChar(ic->surroundingText().text(), surroundCursor,
                                  act.delete_chars)) {
             abortReplace("aborted_midword_prefix");
             return;
@@ -1408,6 +1461,9 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
         const bool ok = smartkey_engine_toggle_enabled(engine_, &newEnabled);
         if (ok && instance_ != nullptr) {
             instance_->inputContextManager().foreach([this](InputContext *ctx) {
+                if (ctx != nullptr && ctx->hasFocus() && factory_.registered()) {
+                    flushPendingDelayedCommit(ctx, ctx->propertyFor(&factory_));
+                }
                 resetContext(ctx);
                 return true;
             });
@@ -1489,7 +1545,7 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
         if (rawKey.sym() == FcitxKey_Pause) {
             const bool lateEchoSuspect = state->takeLotusLateEchoSuspect(nowMs);
             state->markLotusActivity();
-            state->markClientMutated();
+            markContextMutated(ic, state);
             state->rearmLotusBurstEcho(nowMs);
             state->setSuppressPostKey(true);
             if (trace) {
@@ -1507,12 +1563,15 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
         // from mistaking synthetic echoes for user BackSpaces!
         // Uses the NARROW echo window (`kEchoBsFirstWindowMs` / `kEchoBsChainGapMs`), not the broad
         // 350 ms burst window: human BackSpaces inside the broad window must reach the session.
-        if (state->expectsLotusEchoBackspace(nowMs) &&
+        const bool hasActionMod = rawKey.states().testAny(KeyStates{
+            KeyState::Ctrl, KeyState::Alt, KeyState::Super, KeyState::Super2,
+            KeyState::Hyper, KeyState::Hyper2, KeyState::Meta});
+        if (!hasActionMod && state->expectsLotusEchoBackspace(nowMs) &&
             (rawKey.sym() == FcitxKey_BackSpace ||
              rawKey.sym() == FcitxKey_Left ||
              rawKey.sym() == FcitxKey_Delete)) {
             state->markLotusActivity();
-            state->markClientMutated();
+            markContextMutated(ic, state);
             state->rearmLotusBurstEcho(nowMs);
             state->setSuppressPostKey(true);
             if (trace) {
@@ -1550,7 +1609,7 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
         // fast `<250ms` user `BackSpace` undo on a completed word is preserved.
         if (!isShortcutReset && keyKind == SMARTKEY_KEY_CHAR &&
             isSyntheticVkKey(static_cast<uint32_t>(rawKey.code()), codepoint)) {
-            state->markClientMutated();
+            markContextMutated(ic, state);
             if (codepoint >= 0x80 || state->isInLotusBurst(nowMs) ||
                 state->hasPendingBoundary()) {
                 state->markLotusActivity();
@@ -1577,7 +1636,7 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
 
         if (!isModKey && isInputMethodSwitchKey(keyEvent.key())) {
             flushPendingDelayedCommit(ic, state);
-            state->markClientMutated();
+            markContextMutated(ic, state);
             resetContext(ic, /*forLangSwitch=*/true);
             state->setSuppressPostKey(true);
             if (trace) {
@@ -1590,6 +1649,9 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
         if (isWaylandFrontend(contextFrontendName(ic)) && !isShortcutReset &&
             !isModKey && !state->isReplayingPacedKey()) {
             const bool isCharOrBoundary = (keyKind == SMARTKEY_KEY_CHAR);
+            if (state->isLotusPacedQueueFull()) {
+                replayNextPacedKey(ic, state);
+            }
             if (state->shouldPaceLotusPress(nowMs, isCharOrBoundary)) {
                 const bool wasEmpty = !state->hasPacedKeys();
                 state->enqueuePacedKey(rawKey, keyEvent.time());
@@ -1608,7 +1670,7 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
         flushPendingDelayedCommit(ic, state);
 
         if (isShortcutReset) {
-            state->markClientMutated();
+            markContextMutated(ic, state);
             state->cancelPacedKeys();
             state->resetLotusTracking();
             SmartKeyAction unused{};
@@ -1636,7 +1698,7 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
                     state->hasLotusActivityInWord()) {
                     state->armLotusBurst(nowMs);
                 }
-                state->markClientMutated();
+                markContextMutated(ic, state);
                 state->setSuppressPostKey(true);
                 if (trace) {
                     emitPreKey("queued_post_boundary", s0,
@@ -1649,12 +1711,13 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
             orphanPostChars = state->takePostBoundaryChars();
             state->clearPendingBoundary();
             state->takeLotusActivityInWord();
-            state->markClientMutated();
+            markContextMutated(ic, state);
             SmartKeyAction unused{};
             smartkey_session_process_key(state->session(), engine_,
                                          SMARTKEY_KEY_NAV_OR_CLICK, 0, nowMs,
                                          &unused);
-            if (keyKind == SMARTKEY_KEY_CHAR && !orphanPostChars.empty()) {
+            if (keyKind != SMARTKEY_KEY_NAV_OR_CLICK &&
+                !orphanPostChars.empty()) {
                 replayPostBoundaryChars(state, engine_, orphanPostChars, nowMs);
             }
         }
@@ -1670,7 +1733,7 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
                 state->hasLotusActivityInWord()) {
                 state->armLotusBurst(nowMs);
             }
-            state->markClientMutated();
+            markContextMutated(ic, state);
             SmartKeyAction unused{};
             smartkey_session_process_key(state->session(), engine_,
                                          SMARTKEY_KEY_CHAR, codepoint, nowMs,
@@ -1707,8 +1770,15 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
                                    chUtf8);
                     }
                     applyReplaceAction(ic, state, keyEvent, act);
+                    if (!keyEvent.filtered()) {
+                        SmartKeyAction unused{};
+                        smartkey_session_process_key(
+                            state->session(), engine_,
+                            SMARTKEY_KEY_NAV_OR_CLICK, 0, nowMs, &unused);
+                        state->setSuppressPostKey(false);
+                    }
                 } else {
-                    state->markClientMutated();
+                    markContextMutated(ic, state);
                     if (trace) {
                         emitPreKey("lotus_step_undo_pass", s0,
                                    snapshotSessionCompact(state->session()),
@@ -1731,7 +1801,7 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
                            ? "boundary_aborted_nav+lotus_defer_boundary"
                            : "lotus_defer_boundary";
         } else {
-            state->markClientMutated();
+            markContextMutated(ic, state);
             state->clearPendingBoundary();
             outLabel = boundaryAbortedNav
                            ? "boundary_aborted_nav+lotus_defer_other"
@@ -1748,7 +1818,7 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
     const std::string s0 =
         trace ? snapshotSessionCompact(state->session()) : std::string{};
     if (instance_->isComposing(ic)) {
-        state->markClientMutated();
+        markContextMutated(ic, state);
         if (trace && !isModKey) {
             const uint32_t rawCp = Key::keySymToUnicode(rawKey.sym());
             const std::string rawCh =
@@ -1778,7 +1848,7 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
     flushPendingDelayedCommit(ic, state);
 
     if (!isModKey && isInputMethodSwitchKey(keyEvent.key())) {
-        state->markClientMutated();
+        markContextMutated(ic, state);
         resetContext(ic, /*forLangSwitch=*/true);
         if (trace) {
             emitPreKey("im_switch_key_reset", s0,
@@ -1788,7 +1858,7 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
     }
 
     if (isShortcutReset) {
-        state->markClientMutated();
+        markContextMutated(ic, state);
         SmartKeyAction unused{};
         smartkey_session_process_key(state->session(), engine_,
                                      SMARTKEY_KEY_NAV_OR_CLICK, 0, nowMs,
@@ -1803,7 +1873,7 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
     SmartKeyAction act{};
     if (!smartkey_session_process_key(state->session(), engine_, keyKind,
                                       codepoint, nowMs, &act)) {
-        state->markClientMutated();
+        markContextMutated(ic, state);
         if (trace) {
             emitPreKey("direct_pass", s0,
                        snapshotSessionCompact(state->session()), chUtf8);
@@ -1818,7 +1888,7 @@ void SmartKeyAddon::onKeyEvent(KeyEvent &keyEvent) {
         }
         applyReplaceAction(ic, state, keyEvent, act);
     } else {
-        state->markClientMutated();
+        markContextMutated(ic, state);
         if (trace) {
             emitPreKey("direct_pass", s0,
                        snapshotSessionCompact(state->session()), chUtf8);
@@ -1938,7 +2008,7 @@ void SmartKeyAddon::onPostKeyEvent(KeyEvent &keyEvent) {
             }
             applyReplaceAction(ic, state, keyEvent, act);
         } else {
-            state->markClientMutated();
+            markContextMutated(ic, state);
         }
         replayPostBoundaryChars(state, engine_, queuedChars, nowMs);
         if (trace) {
@@ -1983,7 +2053,7 @@ void SmartKeyAddon::onPostKeyEvent(KeyEvent &keyEvent) {
         }
         applyReplaceAction(ic, state, keyEvent, act);
     } else {
-        state->markClientMutated();
+        markContextMutated(ic, state);
         if (trace) {
             TraceEventFields f{};
             f.ev = "post_key";
@@ -2029,7 +2099,7 @@ void SmartKeyAddon::onCommitString(CommitStringEvent &commitEvent) {
         }
         return;
     }
-    state->markClientMutated();
+    markContextMutated(ic, state);
     if (!isLotusActive(ic)) {
         return;
     }
@@ -2174,19 +2244,31 @@ void SmartKeyAddon::onSurroundingTextUpdated(Event &event) {
     if (state == nullptr || state->session() == nullptr) {
         return;
     }
+    if (!smartkey_engine_is_enabled(engine_)) {
+        state->resetSurroundingSync();
+        return;
+    }
+    const std::string appName = normalizeProgramId(ic->program());
+    const char *profileReason = "prose";
+    const uint8_t profile = classifyProfile(ic, appName, &profileReason);
+    smartkey_session_set_profile(state->session(), profile);
+    if (state->shouldLogProfileTransition(profile, profileReason)) {
+        smartkey_engine_log_app_event(engine_, appName.c_str(), profile,
+                                      profileReason);
+    }
+    if (profile == SMARTKEY_PROFILE_BYPASS) {
+        state->resetSurroundingSync();
+        return;
+    }
     if (!ic->capabilityFlags().test(CapabilityFlag::SurroundingText) ||
         !ic->surroundingText().isValid()) {
-        state->markClientMutated();
+        markContextMutated(ic, state);
         return;
     }
     const uint64_t nowMs = monotonicNowMs();
     const auto &st = ic->surroundingText();
     const bool trace = isTraceActive();
-    const std::string appName =
-        trace ? normalizeProgramId(ic->program()) : std::string{};
-    const bool traceAllowed =
-        trace &&
-        classifyProfile(ic, appName, nullptr) != SMARTKEY_PROFILE_BYPASS;
+    const bool traceAllowed = trace;
     const std::string imName =
         (traceAllowed && instance_ != nullptr) ? instance_->inputMethod(ic) : "";
 
@@ -2242,7 +2324,7 @@ void SmartKeyAddon::onSurroundingTextUpdated(Event &event) {
         return;
     }
 
-    if (state->isSelfCommitting() ||
+    if (state->isSelfCommitting() || state->hasPendingDelayedCommit() ||
         (lotusActive &&
          (state->isInLotusBurst(nowMs) || state->hasPendingBoundary()))) {
         if (traceAllowed) {
@@ -2262,7 +2344,9 @@ void SmartKeyAddon::onSurroundingTextUpdated(Event &event) {
         }
         return;
     }
-    state->markSurroundingUpdated();
+    if (!state->onSurroundingUpdated(st.text(), st.cursor(), st.anchor())) {
+        return;
+    }
     const std::string s0 =
         traceAllowed ? snapshotSessionCompact(state->session()) : std::string{};
     smartkey_session_reconcile_surrounding(state->session(), engine_,

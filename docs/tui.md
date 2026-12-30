@@ -31,10 +31,10 @@ The TUI adapts its layout to your terminal width and zoom state (`z`):
 
 - **Left sidebar (`width >= 70`, enough vertical rows for navigation and status, and unzoomed):**
   - **Navigation box (top):** Lists `1 Activity`, `2 Review`, `3 Dictionary`, and `4 Settings`, with a yellow badge showing how many items await review.
-  - **Status panel (bottom):** Displays `Fcitx5` (`running` / `stopped`), `Lotus` (`vi off` / `vi on` / `vi missing`), `Updated` age, `Mode` (strength + spelling dialect), `Undo` mode and window, `Last app`, `Last 24 hours` fix/undo counts and acceptance rate, `Brain` totals (`<words>w <fixes>f <blocks>b`), `Watching` staged count, and unsaved/session `Changes` (using a compact layout when vertical space is tight).
+  - **Status panel (bottom):** On Fcitx5 sessions displays `Fcitx5` (`running` / `stopped`) and `Lotus` (`vi off` / `vi on` / `vi missing`); on IBus-primary sessions displays `IBus` (`running` / `stopped`) and omits `Lotus`. Also shows `Updated` age, `Mode` (strength + spelling dialect), `Undo` mode and window, `Last app`, `Last 24 hours` fix/undo counts and acceptance rate, `Brain` totals (`<words>w <fixes>f <blocks>b`), `Watching` staged count, and unsaved/session `Changes` (using a compact layout when vertical space is tight).
 - **Compact header (`width < 70`, short terminals, or zoomed):** Replaces the left sidebar with a single top bar showing engine status (`● on` / `● off`), numbered screen tabs, pending review count, and `[zoom]` when zoomed.
 - **Side-by-side detail pane (`width >= 84` and unzoomed):** Splits the main workspace between the list on the left (default `58%`) and a contextual detail, inspect, or help pane on the right.
-- **Bottom bars:** Reserves up to 2 lines for critical status banners (read-only parse lock, stopped Fcitx5, or missing `fcitx5-lotus`), 1 line for action toasts (`· u undo`) or environment warnings, and 1 line for context-sensitive key hints.
+- **Bottom bars:** Reserves up to 2 lines for critical status banners (read-only parse lock, stopped Fcitx5/IBus daemon, or missing `fcitx5-lotus` on Fcitx5 sessions), 1 line for action toasts (`· u undo`) or environment warnings, and 1 line for context-sensitive key hints.
 
 ---
 
@@ -104,9 +104,9 @@ Activity shows up to 400 events from the last 3 days of `events-*.jsonl` logs. C
 
 | Key | Action |
 |---|---|
-| `b` | Block this correction permanently (`[blocked_pairs]` / `[lang.vi.blocked_pairs]`). |
+| `b` | Block this correction permanently (`blocklist`). |
 | `a` | Save as a permanent fix (`[corrections]`) or phrase fix (`[context_corrections]`). |
-| `w` | Add the word to your personal dictionary (`[personal_dict]`). |
+| `w` | Add the word to your personal dictionary (`personal_dict` / `[lang.<id>].personal_dict`). |
 | `p` | Open the **App profile** picker (`Built-in`, `Off`, `Browser`, `Chat`, `Prose`) for that event's app. |
 | `v` | Jump straight to the `Review` screen (shown on newly learned rules). |
 
@@ -124,7 +124,7 @@ SmartKey assigns learned items confidence tiers (`Suspect`, `Provisional`, `Conf
 
 1. **Learned rules to check:** Auto-learned words, fixes, and Telex passthroughs marked `Suspect` or `Provisional`, sorted with `Suspect` items and highest undo strikes first.
 2. **Fixes blocked after you undid them:** Auto-created blocklist pairs that are still `Suspect` or `Provisional`.
-3. **Almost learned (most repeated first):** Up to 20 staged candidates observed at least twice (`>= 2×`) before graduation. Any additional staged candidates appear in the sidebar under `Watching`.
+3. **Almost learned (most repeated first):** Up to 20 staged candidates observed at least twice (`>= 2×`) before graduation. Single-observation (`1×`) staged candidates are counted in the sidebar under `Watching`.
 
 The right side splits into **`Inspect`** (type badge, rule details, diagnosis, source, usage hits/strikes, and apps seen over the last 3 days) and **`Actions`**.
 
@@ -155,7 +155,7 @@ Dictionary manages every personal list stored in `rules.toml` across five tabs, 
 | **Words** | `Word`, `Language`, `Added by`, `Used`, `Last used` | Personal words shielded from autocorrect and eligible as targets. |
 | **Fixes** | `Typed`, `Becomes`, `Only after`, `Language`, `Added by`, `Used` | Direct word replacements and context-only phrase fixes (`Only after`). |
 | **Snippets** | `Trigger`, `Expands to` | Text shortcuts expanded on word boundaries (`[snippets]`). |
-| **Never fix** | `Typed`, `Never change to`, `Added by` | Blocked correction pairs (`[blocked_pairs]`). |
+| **Never fix** | `Typed`, `Never change to`, `Added by` | Blocked correction pairs (`blocklist`). |
 | **Telex keep** | `Keys typed`, `Added by` | Raw ASCII words preserved untouched in `vi-lotus` mode. |
 
 ### Keys and adding entries
@@ -170,7 +170,7 @@ Dictionary manages every personal list stored in `rules.toml` across five tabs, 
 
 ## Screen 4 — Settings (`4`)
 
-Settings edits `[settings]`, `[plugins]`, `[app_profiles]`, and `[logging]` directly in `rules.toml`, with live descriptions in the right (or bottom on narrow terminals) **`About this setting`** pane. Jump between groups with `{` and `}`.
+Settings edits `[settings]`, `[learning]`, `[plugins]`, `[app_profiles]`, and `[diagnostics]` directly in `rules.toml`, with live descriptions in the right (or bottom on narrow terminals) **`About this setting`** pane. Jump between groups with `{` and `}`.
 
 | Group | Setting | Values / Range |
 |---|---|---|
@@ -185,6 +185,12 @@ Settings edits `[settings]`, `[plugins]`, `[app_profiles]`, and `[logging]` dire
 | | `Capitalise sentences` | `on` / `off` |
 | **Undo** | `Backspace undo` | `stepwise`, `instant`, `off` |
 | | `Undo window` | `100–60000 ms` (`0.1s–60.0s`, step `500 ms`) |
+| **Learning** | `Learning mode` | `full`, `fixes only` (`fixes_only`), `off` |
+| | `Learn new words in` | `everywhere`, `skip browsers` (`skip_browsers`), `prose only` (`prose_only`) |
+| | `Fixes before learning` | `1–5 x` (step `1`) |
+| | `Uses before saving word` | `0–10 x` (step `1`, `0` disables) |
+| | `Undos before blocking` | `1–5 x` (step `1`) |
+| | `Forget pending counts` | `0–365 days` (step `1`, `0` keeps forever) |
 | **Vietnamese** | `Work with fcitx5-lotus` | `on` / `off` (`plugins.vi_lotus`) |
 | **Apps you typed in recently** | Recent apps (up to 15) + overridden apps | `Built-in`, `Off` (bypass), `Browser`, `Chat`, `Prose` |
 | | `Unlisted apps` | `built-in` (auto-classify), `prose`, `off` (strict bypass), `browser`, `chat` |

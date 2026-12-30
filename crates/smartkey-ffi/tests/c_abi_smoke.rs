@@ -1,3 +1,5 @@
+#![cfg(feature = "bundled-en")]
+
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -11,9 +11,13 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 #include <ibus.h>
@@ -27,6 +31,34 @@ inline constexpr uint8_t kKeyCtrlBackSpace = 2;
 inline constexpr uint8_t kKeyEnter = 3;
 inline constexpr uint8_t kKeyTab = 4;
 inline constexpr uint8_t kKeyNavOrClick = 5;
+
+inline std::filesystem::path
+ensureUidTempHome(const std::filesystem::path &baseTmp, uid_t uid) {
+    if (baseTmp.empty()) {
+        return {};
+    }
+    const auto candidate = baseTmp / ("smartkey-uid-" + std::to_string(uid));
+    struct stat st {};
+    if (::lstat(candidate.c_str(), &st) == 0) {
+        if (!S_ISDIR(st.st_mode) || st.st_uid != uid) {
+            return {};
+        }
+        (void)::chmod(candidate.c_str(), 0700);
+        return candidate;
+    }
+    if (errno != ENOENT) {
+        return {};
+    }
+    if (::mkdir(candidate.c_str(), 0700) != 0 && errno != EEXIST) {
+        return {};
+    }
+    if (::lstat(candidate.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) ||
+        st.st_uid != uid) {
+        return {};
+    }
+    (void)::chmod(candidate.c_str(), 0700);
+    return candidate;
+}
 
 inline std::string toAsciiLower(std::string_view s) {
     std::string out;
@@ -517,6 +549,7 @@ inline bool hasPrecedingWordChar(std::string_view textUtf8,
 
 enum class DeleteCheckVerdict : uint8_t {
     NoCheck,
+    StalePreCommit,
     Stale,
     Confirmed,
     DroppedDeletion,
@@ -530,27 +563,31 @@ struct SurroundingDeleteTracker {
         bool active = false;
         bool atBufferStart = false;
         uint32_t preCursorChars = 0;
+        uint32_t delStartCp = 0;
         uint32_t deleteChars = 0;
         uint32_t prefixTailChars = 0;
+        uint32_t insertedChars = 0;
         uint32_t expectedSuccessCursor = 0;
-        uint32_t expectedDroppedCursor = 0;
         std::string prefixTailUtf8;
+        std::string deletedUtf8;
+        std::string insertedUtf8;
         std::string preTailUtf8;
         std::string expectedSuccessSuffix;
-        std::string expectedDroppedSuffix;
 
         void clear() {
             active = false;
             atBufferStart = false;
             preCursorChars = 0;
+            delStartCp = 0;
             deleteChars = 0;
             prefixTailChars = 0;
+            insertedChars = 0;
             expectedSuccessCursor = 0;
-            expectedDroppedCursor = 0;
             prefixTailUtf8.clear();
+            deletedUtf8.clear();
+            insertedUtf8.clear();
             preTailUtf8.clear();
             expectedSuccessSuffix.clear();
-            expectedDroppedSuffix.clear();
         }
     };
 
@@ -626,22 +663,23 @@ struct SurroundingDeleteTracker {
         pendingCheck_.active = true;
         pendingCheck_.atBufferStart = (delStartCp == 0);
         pendingCheck_.preCursorChars = preCursorChars;
+        pendingCheck_.delStartCp = delStartCp;
         pendingCheck_.deleteChars = deleteChars;
         pendingCheck_.prefixTailChars = delStartCp - prefixTailStartCp;
         pendingCheck_.prefixTailUtf8 = std::string(preText.substr(
             prefixTailStartByte, delStartByte - prefixTailStartByte));
         const std::string_view deletedUtf8 =
             preText.substr(delStartByte, preCursorByte - delStartByte);
+        pendingCheck_.deletedUtf8 = std::string(deletedUtf8);
+        pendingCheck_.insertedUtf8 = std::string(insertedUtf8);
         pendingCheck_.preTailUtf8 = pendingCheck_.prefixTailUtf8;
         pendingCheck_.preTailUtf8.append(deletedUtf8);
         pendingCheck_.expectedSuccessSuffix = pendingCheck_.prefixTailUtf8;
         pendingCheck_.expectedSuccessSuffix.append(insertedUtf8);
-        pendingCheck_.expectedDroppedSuffix = pendingCheck_.preTailUtf8;
-        pendingCheck_.expectedDroppedSuffix.append(insertedUtf8);
 
         const uint32_t insertedChars = countUtf8Chars(insertedUtf8);
+        pendingCheck_.insertedChars = insertedChars;
         pendingCheck_.expectedSuccessCursor = delStartCp + insertedChars;
-        pendingCheck_.expectedDroppedCursor = preCursorChars + insertedChars;
     }
 
     DeleteCheckVerdict onSurroundingUpdate(std::string_view text,
@@ -671,14 +709,55 @@ struct SurroundingDeleteTracker {
         }
         const std::string_view before = text.substr(0, cursorByte);
 
-        if (anchorChars == cursorChars) {
-            const bool droppedMatch =
-                pendingCheck_.atBufferStart
-                    ? (cursorChars == pendingCheck_.expectedDroppedCursor &&
-                       before == pendingCheck_.expectedDroppedSuffix)
-                    : (before.ends_with(pendingCheck_.expectedDroppedSuffix) &&
-                       (cursorChars == pendingCheck_.expectedDroppedCursor ||
-                        pendingCheck_.prefixTailChars >= 4));
+        const bool confirmedMatch =
+            cursorChars == pendingCheck_.expectedSuccessCursor &&
+            before.ends_with(pendingCheck_.expectedSuccessSuffix);
+
+        if (confirmedMatch) {
+            pendingCheck_.clear();
+            awaitingUpdateSinceDelete = false;
+            unansweredDeletes = 0;
+            surroundingSynced = true;
+            return DeleteCheckVerdict::Confirmed;
+        }
+
+        if (anchorChars == cursorChars && !pendingCheck_.insertedUtf8.empty() &&
+            before.ends_with(pendingCheck_.insertedUtf8)) {
+            const std::string_view beforeWithoutInsert = before.substr(
+                0, before.size() - pendingCheck_.insertedUtf8.size());
+            bool droppedMatch = false;
+            std::size_t remByte = 0;
+            for (uint32_t remChars = 1; remChars <= pendingCheck_.deleteChars;
+                 ++remChars) {
+                if (remByte >= pendingCheck_.deletedUtf8.size()) {
+                    break;
+                }
+                remByte = stepUtf8Codepoint(pendingCheck_.deletedUtf8, remByte);
+                const std::string_view remPrefix =
+                    std::string_view(pendingCheck_.deletedUtf8)
+                        .substr(0, remByte);
+                const uint32_t expectedCursor =
+                    pendingCheck_.delStartCp + remChars +
+                    pendingCheck_.insertedChars;
+                bool suffixMatches = false;
+                if (pendingCheck_.atBufferStart) {
+                    suffixMatches =
+                        cursorChars == expectedCursor &&
+                        beforeWithoutInsert == remPrefix;
+                } else if (beforeWithoutInsert.ends_with(remPrefix)) {
+                    const std::string_view beforeRem =
+                        beforeWithoutInsert.substr(
+                            0, beforeWithoutInsert.size() - remPrefix.size());
+                    suffixMatches =
+                        beforeRem.ends_with(pendingCheck_.prefixTailUtf8) &&
+                        (cursorChars == expectedCursor ||
+                         pendingCheck_.prefixTailChars >= 4);
+                }
+                if (suffixMatches) {
+                    droppedMatch = true;
+                    break;
+                }
+            }
             if (droppedMatch) {
                 pendingCheck_.clear();
                 surroundingUntrusted = true;
@@ -689,33 +768,51 @@ struct SurroundingDeleteTracker {
             }
         }
 
-        const bool confirmedMatch =
-            cursorChars == pendingCheck_.expectedSuccessCursor &&
-            before.ends_with(pendingCheck_.expectedSuccessSuffix);
-
-        if (!confirmedMatch &&
-            cursorChars == pendingCheck_.preCursorChars &&
+        if (cursorChars == pendingCheck_.preCursorChars &&
             before.ends_with(pendingCheck_.preTailUtf8)) {
-            return DeleteCheckVerdict::Stale;
+            return DeleteCheckVerdict::StalePreCommit;
         }
 
         const uint32_t deletedCursor =
             pendingCheck_.preCursorChars - pendingCheck_.deleteChars;
+        if (cursorChars > deletedCursor &&
+            cursorChars < pendingCheck_.preCursorChars) {
+            const uint32_t remChars = cursorChars - deletedCursor;
+            std::size_t remByte = 0;
+            for (uint32_t k = 0; k < remChars &&
+                                 remByte < pendingCheck_.deletedUtf8.size();
+                 ++k) {
+                remByte = stepUtf8Codepoint(pendingCheck_.deletedUtf8, remByte);
+            }
+            const std::string_view remPrefix =
+                std::string_view(pendingCheck_.deletedUtf8).substr(0, remByte);
+            bool partialPreCommitMatch = false;
+            if (pendingCheck_.atBufferStart) {
+                partialPreCommitMatch = (before == remPrefix);
+            } else if (before.ends_with(remPrefix)) {
+                const std::string_view beforeRem =
+                    before.substr(0, before.size() - remPrefix.size());
+                partialPreCommitMatch =
+                    beforeRem.ends_with(pendingCheck_.prefixTailUtf8);
+            }
+            if (partialPreCommitMatch) {
+                return DeleteCheckVerdict::StalePreCommit;
+            }
+        }
         if (cursorChars == deletedCursor &&
             pendingCheck_.expectedSuccessCursor != cursorChars &&
             before.ends_with(pendingCheck_.prefixTailUtf8)) {
             pendingCheck_.clear();
             awaitingUpdateSinceDelete = false;
             unansweredDeletes = 0;
-            return DeleteCheckVerdict::Stale;
+            return DeleteCheckVerdict::StalePreCommit;
         }
 
         pendingCheck_.clear();
         awaitingUpdateSinceDelete = false;
         unansweredDeletes = 0;
         surroundingSynced = true;
-        return confirmedMatch ? DeleteCheckVerdict::Confirmed
-                              : DeleteCheckVerdict::Stale;
+        return DeleteCheckVerdict::Stale;
     }
 };
 

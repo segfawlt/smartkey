@@ -90,7 +90,8 @@ fn build_single_pack(
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    fs::write(out_path, &built.bytes).map_err(|e| e.to_string())?;
+    smartkey_core::store::atomic_write_public_bytes(out_path, &built.bytes)
+        .map_err(|e| e.to_string())?;
 
     println!(
         "Built {} ({:.2} MiB, tier={:?}, words={}, typos={}, bigrams={}, trigrams={}, smash={}, proper={}, shorthand={}, slang={}, syllables={}, syl_freqs={}, syl_bigrams={}) in {:.2}s",
@@ -147,6 +148,20 @@ fn discover_pack_langs(dicts_dir: &Path) -> Result<Vec<String>, String> {
     Ok(langs)
 }
 
+fn validate_dev_lang(raw: &str) -> Result<String, String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.len() > 64
+        || !lower.as_bytes()[0].is_ascii_alphanumeric()
+        || !lower
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!("invalid language pack id {raw:?}"));
+    }
+    Ok(lower)
+}
+
 fn cmd_build_pack(args: &[String]) -> Result<(), String> {
     let root = workspace_root();
     let mut target_lang: Option<String> = None;
@@ -191,8 +206,13 @@ fn cmd_build_pack(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let Some(lang) = target_lang else {
+    let Some(raw_lang) = target_lang else {
         return Err("usage: smartkey-dev build-pack <lang|all> [--dicts-dir <path>] [--out <path>] [--fetch] [--verify] [--without-count2w] [--allow-ambiguous]".to_string());
+    };
+    let lang = if raw_lang.eq_ignore_ascii_case("all") {
+        "all".to_string()
+    } else {
+        validate_dev_lang(&raw_lang)?
     };
 
     let cache_dir = root.join("data/sources");
@@ -731,7 +751,8 @@ fn cmd_train_neural(args: &[String]) -> Result<(), String> {
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    fs::write(&out_path, &bytes).map_err(|e| e.to_string())?;
+    smartkey_core::store::atomic_write_public_bytes(&out_path, &bytes)
+        .map_err(|e| e.to_string())?;
 
     let reloaded = NeuralContextModel::from_bytes(&bytes)
         .map_err(|e| format!("failed to reload {}: {e}", out_path.display()))?;
@@ -1549,32 +1570,13 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
     let bytes = model.to_bytes()?;
-    fs::write(&out_path, &bytes).map_err(|e| e.to_string())?;
+    let model_version = model.version;
+    let model_num_features = model.num_features;
+    let model_trees_len = model.trees.len();
 
-    println!(
-        "Trained {} (v{}, feats={}, {} B, trees={}, samples={} [pos={}, neg={}], logs={}, synth={}, valid_neg={}, rare_ctx={}, loss: {:.4} -> {:.4}) in {:.2}s",
-        out_path.display(),
-        model.version,
-        model.num_features,
-        metrics.model_bytes,
-        model.trees.len(),
-        metrics.samples,
-        metrics.positives,
-        metrics.negatives,
-        log_rows,
-        synth_rows,
-        valid_neg_rows,
-        rare_count + focus_count,
-        metrics.initial_loss,
-        metrics.final_loss,
-        t0.elapsed().as_secs_f64(),
-    );
-
-    // Immediately verify trained model against the golden corpus gate + Phase 2 syntactic/stem-dominance checks:
+    // Verify trained model against the golden corpus gate + Phase 2 syntactic/stem-dominance checks
+    // before overwriting `out_path` on disk.
     let verified_scorer = scorer.with_reranker(model);
     eval_with_scorer(&verified_scorer, "en", false, &must_fix_path, &must_not_path)?;
     for aggr in [
@@ -1665,6 +1667,29 @@ fn cmd_train_reranker(args: &[String]) -> Result<(), String> {
             ));
         }
     }
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    smartkey_core::store::atomic_write_public_bytes(&out_path, &bytes)
+        .map_err(|e| e.to_string())?;
+    println!(
+        "Trained {} (v{}, feats={}, {} B, trees={}, samples={} [pos={}, neg={}], logs={}, synth={}, valid_neg={}, rare_ctx={}, loss: {:.4} -> {:.4}) in {:.2}s",
+        out_path.display(),
+        model_version,
+        model_num_features,
+        metrics.model_bytes,
+        model_trees_len,
+        metrics.samples,
+        metrics.positives,
+        metrics.negatives,
+        log_rows,
+        synth_rows,
+        valid_neg_rows,
+        rare_count + focus_count,
+        metrics.initial_loss,
+        metrics.final_loss,
+        t0.elapsed().as_secs_f64(),
+    );
     match verified_scorer.evaluate("intration", &EvalContext::default(), &config, &EmptyUserRules) {
         EvalOutcome::Unchanged { .. } => {}
         other => {
@@ -1687,10 +1712,8 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "--lang" => {
                 i += 1;
-                lang = args
-                    .get(i)
-                    .ok_or("--lang requires a language code")?
-                    .to_ascii_lowercase();
+                let raw = args.get(i).ok_or("--lang requires a language code")?;
+                lang = validate_dev_lang(raw)?;
             }
             "--without-count2w" => without_count2w = true,
             "--help" | "-h" => {
@@ -1721,9 +1744,15 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
             &PackBuildOptions {
                 sources_cache_dir: Some(&cache_dir),
                 skip_sources,
+                strict_gpl_licenses: lang == "en" || lang == "vi",
                 ..PackBuildOptions::default()
             },
         )?;
+        if built.header.tier == smartkey_core::PackTier::ImeBridge {
+            return Err(format!(
+                "eval targets PackTier::Data packs (e.g. en, es, fr); {lang:?} is ime_bridge (use vi_lotus_eval)"
+            ));
+        }
         let lex = PackLexicon::from_owned_bytes(built.bytes).map_err(|e| e.to_string())?;
         LatinScorer::new(lex)
     };
@@ -2474,5 +2503,14 @@ rules = []
         );
 
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn validate_dev_lang_normalizes_and_rejects_traversal() {
+        assert_eq!(validate_dev_lang("EN").unwrap(), "en");
+        assert_eq!(validate_dev_lang("es").unwrap(), "es");
+        assert!(validate_dev_lang("").is_err());
+        assert!(validate_dev_lang("../en").is_err());
+        assert!(validate_dev_lang("en/us").is_err());
     }
 }

@@ -107,7 +107,7 @@
 ### 4.1 `crates/smartkey-core` — transfers 100% `[Observed]`
 
 - "100% pure, synchronous, single-threaded Rust with zero OS, clock, thread, `$HOME`, or `-sys` C library dependencies" (`SK` `docs/architecture-and-plan.md:13`) — compiles for `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` unchanged.
-- The shadow-buffer design ("working identically across Wayland/X11/Android without relying on flaky `surroundingText`", `SK` `docs/architecture-and-plan.md:64`) is the key Windows simplification: the TIP never needs to read the document back. It only writes the replacement range. Undo-on-BackSpace works through the key sink (the TIP sees the app's natural BackSpace and drives `Mode::JustAutocorrected` restore via `SetText`).
+- The shadow-buffer design ("working identically across Wayland/X11/Android without relying on flaky `surroundingText`", `SK` `docs/architecture-and-plan.md:64`) is the key Windows simplification: the TIP never needs to read the document back. It only writes the replacement range. Undo-on-BackSpace works through the key sink (the TIP sees the app's natural BackSpace and drives `Mode::JustAutocorrected` restore via `SetText`). (Implementation note: shipped `adapters/windows-smartkey` reads a bounded UTF-16 slice around the caret for `verify_pre_cursor_utf16` and `reconcile_surrounding` safety guards.)
 - `vi_telex.rs` (Telex simulator + typo rescue, runtime Lotus dict authority) ships in core today; on Windows it graduates from Linux-lotus-auxiliary to the actual vi engine in profile B.
 
 ### 4.2 `crates/smartkey-ffi` — transfers 100% `[Observed]`

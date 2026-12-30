@@ -5,7 +5,7 @@ module: adapters/fcitx5-smartkey/CMakeLists.txt
 tags: [debian, glibc, cmake, fcitx5, portable, packaging, docker]
 problem_type: integration-issue
 date: 2026-11-27
-last_updated: 2026-12-09
+last_updated: 2026-12-28
 ---
 
 # Debian 12 Portable Container Build (`CARGO_TARGET_DIR`, Fcitx5 5.0.21 ABI, and `glibc` Ceiling)
@@ -24,7 +24,7 @@ Portable Linux tarballs built via `./scripts/package-portable.sh --container` (i
 
 ## Solution
 
-1. **Honor `CARGO_TARGET_DIR` in CMake:** `adapters/fcitx5-smartkey/CMakeLists.txt` now resolves `SMARTKEY_CARGO_TARGET_DIR` from `$ENV{CARGO_TARGET_DIR}` when non-empty before falling back to `${SMARTKEY_ROOT}/target`.
+1. **Honor `CARGO_TARGET_DIR` in CMake:** `adapters/{fcitx5-smartkey,ibus-smartkey,android-fcitx5}/CMakeLists.txt` normalize `$ENV{CARGO_TARGET_DIR}` with `get_filename_component(SMARTKEY_CARGO_TARGET_DIR "$ENV{CARGO_TARGET_DIR}" ABSOLUTE BASE_DIR "${SMARTKEY_ROOT}")` before falling back to `${SMARTKEY_ROOT}/target`, so relative paths match Cargo's `WORKING_DIRECTORY "${SMARTKEY_ROOT}"` instead of the CMake build directory. Android's CMake also forwards `CARGO_TARGET_DIR` through `cmake -E env`.
 2. **Preserve Fcitx5 5.0.20+ source compatibility without breaking 5.1+ ABI:**
    - Removed redundant `#include <fcitx-utils/eventloopinterface.h>` from `smartkey-addon.h` (`<fcitx-utils/event.h>` already defines `EventSourceTime` on 5.0.21 and includes `eventloopinterface.h` on 5.1+).
    - Added `contextFrontendName(const InputContext *)` over pure-virtual `ic->frontend()` (vtable slot 1 on both 5.0.21 and 5.1.23).

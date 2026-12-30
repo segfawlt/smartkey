@@ -20,6 +20,7 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -56,13 +57,12 @@ namespace {
 
 std::filesystem::path makeTempDir(const char *tag) {
     const auto base = std::filesystem::temp_directory_path();
-    const auto pid = static_cast<long>(::getpid());
-    auto p = base / ("smartkey-ibus-smoke-" + std::string(tag) + "-" +
-                     std::to_string(pid));
-    std::error_code ec;
-    std::filesystem::remove_all(p, ec);
-    std::filesystem::create_directories(p);
-    return p;
+    std::string tmpl =
+        (base / ("smartkey-ibus-smoke-" + std::string(tag) + "-XXXXXX"))
+            .string();
+    char *made = ::mkdtemp(tmpl.data());
+    assert(made != nullptr);
+    return std::filesystem::path(made);
 }
 
 void pumpMainContext(unsigned iterations = 25, unsigned sleepUs = 2000) {
@@ -101,6 +101,32 @@ void verifyEngineLangAndXmlFormatting() {
     assert(xml.find("<setup>smartkey tui</setup>") == std::string::npos);
     assert(xml.find("<version>" + std::string(SMARTKEY_VERSION) +
                     "</version>") != std::string::npos);
+
+    // ensureUidTempHome: creates 0700 owned dir, rejects symlink and mismatched uid.
+    const auto base = makeTempDir("uid-home");
+    const uid_t myUid = ::getuid();
+    const auto created = ensureUidTempHome(base, myUid);
+    assert(!created.empty());
+    struct stat st {};
+    assert(::lstat(created.c_str(), &st) == 0 && S_ISDIR(st.st_mode) &&
+           st.st_uid == myUid && (st.st_mode & 0777) == 0700);
+    assert(ensureUidTempHome(base, myUid) == created);
+
+    const auto linkBase = base / "link";
+    const auto victim = base / "victim";
+    std::filesystem::create_directories(linkBase);
+    std::filesystem::create_directories(victim);
+    std::filesystem::create_directory_symlink(
+        victim, linkBase / ("smartkey-uid-" + std::to_string(myUid)));
+    assert(ensureUidTempHome(linkBase, myUid).empty());
+
+    const auto mismatchBase = base / "mismatch";
+    std::filesystem::create_directories(
+        mismatchBase / ("smartkey-uid-" + std::to_string(myUid + 1)));
+    assert(ensureUidTempHome(mismatchBase, myUid + 1).empty());
+
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
 }
 
 void verifyClientNormalizationAndContentTypes() {
@@ -229,6 +255,38 @@ void verifyUtf8AndDroppedDeleteGuards() {
     tracker.recordPendingDelete("a teh", 5, 3, "the ", true);
     tracker.recordPendingDelete("a teh", 5, 3, "the ", true);
     assert(tracker.isUntrusted());
+
+    // Pre-delete echo and intermediate 2-step deletedCursor yield StalePreCommit;
+    // periodic prefix replace yields Confirmed; unrelated jump yields Stale.
+    tracker.resetTrust();
+    tracker.recordPendingDelete("dont", 4, 4, "don't ", true);
+    assert(tracker.onSurroundingUpdate("dont", 4, 4) ==
+           DeleteCheckVerdict::StalePreCommit);
+    assert(tracker.onSurroundingUpdate("", 0, 0) ==
+           DeleteCheckVerdict::StalePreCommit);
+
+    tracker.recordPendingDelete("dontdontdontdontdontdont", 24, 4, "don't ", true);
+    assert(tracker.onSurroundingUpdate("dontdontdontdontdontdon't ", 26, 26) ==
+           DeleteCheckVerdict::Confirmed);
+    assert(!tracker.isUntrusted());
+
+    tracker.recordPendingDelete("teh", 3, 3, "the ", true);
+    assert(tracker.onSurroundingUpdate("somewhere else", 14, 14) ==
+           DeleteCheckVerdict::Stale);
+
+    // Partial 1-of-3 dropped deletion (`"te"` left before `"the "`).
+    tracker.resetTrust();
+    tracker.recordPendingDelete("teh", 3, 3, "the ", true);
+    assert(tracker.onSurroundingUpdate("tethe ", 6, 6) ==
+           DeleteCheckVerdict::DroppedDeletion);
+    assert(tracker.isUntrusted());
+
+    // Partial intermediate pre-commit (`"te"` at cursor 2) yields StalePreCommit.
+    tracker.resetTrust();
+    tracker.recordPendingDelete("teh", 3, 3, "the ", true);
+    assert(tracker.onSurroundingUpdate("te", 2, 2) ==
+           DeleteCheckVerdict::StalePreCommit);
+    assert(!tracker.isUntrusted());
 }
 
 void verifyXmlSubprocessReadOnly(const std::string &engineBin,

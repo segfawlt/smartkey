@@ -18,12 +18,21 @@ try {
         }
     }
 
+    $TargetBase = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+        if ([System.IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) {
+            $env:CARGO_TARGET_DIR
+        } else {
+            Join-Path $Root $env:CARGO_TARGET_DIR
+        }
+    } else {
+        Join-Path $Root "target"
+    }
     $BuildArgs = @("build", "--release", "-p", "smartkey-cli", "--bin", "smartkey", "-p", "smartkey-tsf")
     if (-not [string]::IsNullOrWhiteSpace($Target)) {
         $BuildArgs += @("--target", $Target)
-        $ReleaseDir = Join-Path $Root "target\$Target\release"
+        $ReleaseDir = Join-Path $TargetBase "$Target\release"
     } else {
-        $ReleaseDir = Join-Path $Root "target\release"
+        $ReleaseDir = Join-Path $TargetBase "release"
     }
 
     Write-Host "Building SmartKey Windows release ($ArchLabel)..."

@@ -69,6 +69,7 @@ if [ "${USE_CONTAINER}" -eq 1 ]; then
         exit 1
     fi
     GLIBC_CAP="${MAX_GLIBC:-2.36}"
+    mkdir -p "${DIST_DIR}"
     echo "Building portable bundle inside ${CONTAINER_IMAGE} via ${RUNTIME} (glibc ${GLIBC_CAP} ABI floor)..."
     "${RUNTIME}" run --rm \
         -e HOST_UID="$(id -u)" \
@@ -93,6 +94,7 @@ if [ "${USE_CONTAINER}" -eq 1 ]; then
             export CARGO_TARGET_DIR=/tmp/smartkey-target
             SMARTKEY_BUILD_DIR=/tmp/smartkey-cmake ./scripts/package-portable.sh --arch "${ARCH}" --max-glibc "${GLIBC_CAP}"
             chown "${HOST_UID}:${HOST_GID}" \
+                "/work/dist" \
                 "/work/dist/${PKGNAME}-${PKGVER}-${ARCH}.tar.zst" \
                 "/work/dist/${PKGNAME}-${PKGVER}-${ARCH}.tar.zst.sha256"
         '
@@ -130,7 +132,7 @@ install -m 755 "${CARGO_OUT_DIR}/release/smartkey" "${STAGE_DIR}/bin/smartkey"
 strip --strip-unneeded "${STAGE_DIR}/bin/smartkey" 2>/dev/null || true
 ln -s smartkey "${STAGE_DIR}/bin/smartkeyctl"
 install -m 755 "${BUILD_DIR}/libsmartkey.so" "${STAGE_DIR}/lib/fcitx5/libsmartkey.so"
-strip --strip-unneeded "${STAGE_DIR}/lib/fcitx5/libsmartkey.so"
+strip --strip-unneeded "${STAGE_DIR}/lib/fcitx5/libsmartkey.so" 2>/dev/null || true
 
 if [ -n "${MAX_GLIBC}" ]; then
     command -v readelf >/dev/null 2>&1 || {

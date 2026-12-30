@@ -1,3 +1,5 @@
+#![cfg(feature = "bundled-en")]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -153,9 +155,12 @@ fn golden_learning_traces_pass() {
     let parsed: TraceFile = toml_edit::de::from_str(&raw).expect("parse learning_traces.toml");
 
     for case in &parsed.trace {
+        let is_vi = case.lang.as_deref() == Some("vi");
+        if is_vi && !cfg!(feature = "bundled-vi") {
+            continue;
+        }
         let mut engine = SmartKeyEngine::in_memory_default().expect("bundled engine");
         let mut session = SmartKeySession::new();
-        let is_vi = case.lang.as_deref() == Some("vi");
         if is_vi {
             session.set_lang(LangId::vi());
         }
@@ -2741,6 +2746,7 @@ fn space_shift_undo_blocks_pair_and_adjusts_habit_brake() {
     }
 }
 
+#[cfg(feature = "bundled-vi")]
 #[test]
 fn vi_syllable_validation_untouched_guards_trailing_quote_and_ai_shift_slip() {
     use smartkey_core::learner::{record_manual_edit, record_untouched_unknown};
@@ -3853,4 +3859,293 @@ fn one_word_backspace_confirmation_window_survives_enter_backtick_and_mobile_unt
         );
         assert!(engine.store().is_personal_word("moblword"));
     }
+}
+
+#[test]
+fn clearing_composing_word_to_empty_resets_peak_before_bs() {
+    let mut engine = SmartKeyEngine::in_memory_default().expect("bundled engine");
+    engine
+        .store_mut()
+        .set_setting("settings.aggressiveness", "aggressive")
+        .unwrap();
+
+    // 1. Backspacing a composing word all the way to empty clears stale peak_before_bs so the
+    //    next typed typo still autocorrects without skipped-edit noise, keeping prev_word intact.
+    {
+        let mut session = SmartKeySession::new();
+        let mut buf = String::new();
+        let evs = feed_keys(&mut session, &mut engine, &mut buf, "I env<BS><BS><BS>");
+        assert!(evs.is_empty());
+        assert_eq!(session.debug_snapshot().prev_word, "I");
+        let evs2 = feed_keys(&mut session, &mut engine, &mut buf, "aboslutely ");
+        assert_eq!(buf, "I absolutely ");
+        assert!(
+            engine.store().state().skipped_edits.is_empty(),
+            "expected no skipped_edits after clearing env to empty, got {:?}",
+            engine.store().state().skipped_edits
+        );
+        assert!(
+            !evs2
+                .iter()
+                .any(|e| matches!(e, LearnEvent::Ignored(_) | LearnEvent::StagedCorrection { .. })),
+            "unexpected learn events after empty-word clear: {evs2:?}"
+        );
+    }
+
+    // 2. Ctrl+BackSpace emptying a composing word also clears peak_before_bs.
+    {
+        let mut session = SmartKeySession::new();
+        let mut buf = String::new();
+        let _ = feed_keys(&mut session, &mut engine, &mut buf, "I env<CBS>");
+        assert_eq!(session.debug_snapshot().prev_word, "I");
+        let _ = feed_keys(&mut session, &mut engine, &mut buf, "aboslutely ");
+        assert_eq!(buf, "I absolutely ");
+        assert!(
+            engine.store().state().skipped_edits.is_empty(),
+            "expected no skipped_edits after Ctrl+BackSpace clear, got {:?}",
+            engine.store().state().skipped_edits
+        );
+    }
+
+    // 3. Partial mid-word edits where buf never empties still stage and graduate at 2x.
+    {
+        let mut session = SmartKeySession::new();
+        let mut buf = String::new();
+        feed_keys(
+            &mut session,
+            &mut engine,
+            &mut buf,
+            "adpatr<BS><BS><BS><BS>apter ",
+        );
+        feed_keys(
+            &mut session,
+            &mut engine,
+            &mut buf,
+            "adpatr<BS><BS><BS><BS>apter ",
+        );
+        assert_eq!(buf, "adapter adapter ");
+        assert_eq!(
+            engine
+                .store()
+                .compiled()
+                .corrections
+                .get("adpatr")
+                .map(String::as_str),
+            Some("adapter")
+        );
+        feed_keys(&mut session, &mut engine, &mut buf, "adpatr ");
+        assert_eq!(buf, "adapter adapter adapter ");
+    }
+}
+
+#[test]
+fn reconcile_surrounding_handles_multibyte_whitespace_without_panic() {
+    let mut engine = SmartKeyEngine::in_memory_default().expect("bundled engine");
+    for ws in ['\u{00A0}', '\u{3000}'] {
+        let mut session = SmartKeySession::new();
+        let mut buf = String::new();
+        feed_keys(&mut session, &mut engine, &mut buf, "xyz");
+        let text = format!("hello{ws}wor");
+        session.reconcile_surrounding(&mut engine, &text, text.chars().count(), 10_000);
+        assert_eq!(
+            session
+                .context_ring()
+                .words()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["hello"],
+            "expected hello extracted before multi-byte whitespace {ws:?}"
+        );
+    }
+}
+
+#[test]
+fn reset_for_lang_switch_clears_last_contiguous_and_context_while_keeping_undo() {
+    let mut engine = SmartKeyEngine::in_memory_default().expect("bundled engine");
+    let mut session = SmartKeySession::new();
+    let mut buf = String::new();
+    feed_keys(&mut session, &mut engine, &mut buf, "teh ");
+    assert_eq!(buf, "the ");
+    assert_eq!(session.debug_snapshot().mode, "JustAutocorrected");
+
+    session.reset_for_lang_switch(&mut engine);
+    assert_eq!(session.debug_snapshot().mode, "JustAutocorrected");
+    assert!(session.context_ring().is_empty());
+    assert_eq!(session.debug_snapshot().prev_word, "");
+
+    // Switching language to `vi` while in `JustAutocorrected` keeps undo working without leaking `the`.
+    session.set_lang(LangId::vi());
+    assert_eq!(session.debug_snapshot().mode, "JustAutocorrected");
+    assert!(session.context_ring().is_empty());
+    feed_keys(&mut session, &mut engine, &mut buf, "a ");
+    assert_eq!(buf, "the a ");
+}
+
+#[test]
+fn editing_previous_pair_restores_new_w1_to_context_ring() {
+    let mut engine = SmartKeyEngine::in_memory_default().expect("bundled engine");
+    engine
+        .store_mut()
+        .set_setting("settings.enable_missed_space_split", "false")
+        .unwrap();
+    let mut s = SmartKeySession::new();
+    let mut b = String::new();
+    feed_keys(&mut s, &mut engine, &mut b, "addi n <BS><BS><BS><BS> in ");
+    assert_eq!(b, "add in ");
+    assert_eq!(
+        s.context_ring()
+            .words()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["add", "in"]
+    );
+}
+
+#[test]
+fn select_composing_candidate_resolves_editing_restored_and_editing_previous() {
+    let mut engine = SmartKeyEngine::in_memory_default().expect("bundled engine");
+    // 1a. EditingRestored ambiguous competitor: `fomr ` -> `from ` -> BS -> BS -> select `form`
+    let mut s1 = SmartKeySession::new();
+    let mut buf1 = String::new();
+    feed_keys(&mut s1, &mut engine, &mut buf1, "fomr ");
+    assert_eq!(buf1, "from ");
+    feed_keys(&mut s1, &mut engine, &mut buf1, "<BS><BS>");
+    assert_eq!(s1.debug_snapshot().mode, "EditingRestored");
+    let picked = s1.select_composing_candidate(&mut engine, "form", true, 5_000);
+    assert!(picked.is_some());
+    assert!(
+        engine.store().pair_cooldown_penalty_for("fomr", "from") < 0.0,
+        "ambiguous competitor in EditingRestored must trigger decaying pair cooldown"
+    );
+
+    // 1b. EditingRestored non-ambiguous keep verbatim: `coule ` -> `could ` -> BS -> BS -> select `coule`
+    let mut s1b = SmartKeySession::new();
+    let mut buf1b = String::new();
+    feed_keys(&mut s1b, &mut engine, &mut buf1b, "coule ");
+    assert_eq!(buf1b, "could ");
+    feed_keys(&mut s1b, &mut engine, &mut buf1b, "<BS><BS>");
+    assert_eq!(s1b.debug_snapshot().mode, "EditingRestored");
+    let picked1b = s1b.select_composing_candidate(&mut engine, "coule", true, 5_500);
+    assert!(picked1b.is_some());
+    assert!(
+        engine.store().is_pair_blocked("coule", "could"),
+        "keeping raw word in EditingRestored must block rejected autocorrect"
+    );
+
+    // 2. EditingPrevious: block `adpatr -> adapter` so `adpatr ` stays unfixed in `AfterWord`, then BS -> BS -> select `adapter`
+    let mut engine2 = SmartKeyEngine::in_memory_default().expect("bundled engine");
+    engine2
+        .store_mut()
+        .add_user_blocklist_pair("adpatr", "adapter")
+        .unwrap();
+    let mut s2 = SmartKeySession::new();
+    let mut buf2 = String::new();
+    feed_keys(&mut s2, &mut engine2, &mut buf2, "adpatr ");
+    assert_eq!(s2.debug_snapshot().mode, "AfterWord");
+    feed_keys(&mut s2, &mut engine2, &mut buf2, "<BS><BS>");
+    assert_eq!(s2.debug_snapshot().mode, "EditingPrevious");
+    let picked2 = s2.select_composing_candidate(&mut engine2, "adapter", true, 6_000);
+    assert!(picked2.is_some());
+    assert_eq!(
+        engine2
+            .store()
+            .state()
+            .staged_corrections
+            .get("en:adpatr->adapter")
+            .copied(),
+        Some(1)
+    );
+}
+
+#[test]
+fn reconcile_surrounding_ignored_when_profile_is_bypass() {
+    let mut engine = SmartKeyEngine::in_memory_default().expect("bundled engine");
+    let mut session = SmartKeySession::new();
+    let mut buf = String::new();
+    feed_keys(&mut session, &mut engine, &mut buf, "abc");
+    session.set_profile(AppProfile::Bypass);
+    session.reconcile_surrounding(&mut engine, "secret password field ", 22, 10_000);
+    assert!(session.context_ring().is_empty());
+    assert_eq!(session.debug_snapshot().prev_word, "");
+}
+
+#[test]
+fn backtick_clears_prev_word_and_multiword_pending_punct_pops_all_context_tokens() {
+    // 1. Backtick clears `prev_word` so context corrections don't leak across inline code spans.
+    let mut engine = SmartKeyEngine::in_memory_default().expect("bundled engine");
+    engine
+        .store_mut()
+        .set_user_context_correction("send", "form", "from")
+        .unwrap();
+    let mut s1 = SmartKeySession::new();
+    let mut buf1 = String::new();
+    feed_keys(&mut s1, &mut engine, &mut buf1, "send `code` form ");
+    assert!(
+        buf1.ends_with("form "),
+        "context correction must not fire across backtick span, got {buf1:?}"
+    );
+
+    // 2. Multi-word autocorrect merged with `.com` pops all words of the replacement from `context_ring`.
+    let mut engine2 = SmartKeyEngine::in_memory_default().expect("bundled engine");
+    engine2
+        .store_mut()
+        .set_user_correction(&LangId::en(), "alot", "a lot")
+        .unwrap();
+    let mut s2 = SmartKeySession::new();
+    let mut buf2 = String::new();
+    feed_keys(&mut s2, &mut engine2, &mut buf2, "hello alot <BS>.com");
+    assert_eq!(
+        s2.context_ring()
+            .words()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["hello"]
+    );
+    feed_keys(&mut s2, &mut engine2, &mut buf2, " ");
+    assert_eq!(
+        s2.context_ring()
+            .words()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["hello", "a", "lot.com"]
+    );
+}
+
+#[test]
+fn cycle10_staged_fix_does_not_unblock_and_empty_composing_space_avoids_empty_afterword() {
+    use smartkey_core::learner::record_manual_edit;
+
+    // 1. 1x staged manual fix (`count < fix_threshold`) must not clear a permanent blocklist pair;
+    //    only graduation (2x) unblocks it.
+    let mut store = RuleStore::in_memory(Preset::Balanced);
+    let en = LangId::en();
+    let lex = PackLexicon::from_bundled().unwrap();
+    store.add_user_blocklist_pair("teh", "the").unwrap();
+    assert!(store.is_pair_blocked("teh", "the"));
+    let ev1 = record_manual_edit(&mut store, Some(&lex), &en, None, "teh", "the");
+    assert!(matches!(ev1, LearnEvent::StagedCorrection { count: 1, .. }));
+    assert!(
+        store.is_pair_blocked("teh", "the"),
+        "1x staged fix must not clear permanent blocklist entry"
+    );
+    let ev2 = record_manual_edit(&mut store, Some(&lex), &en, None, "teh", "the");
+    assert!(matches!(ev2, LearnEvent::GraduatedCorrection { .. }));
+    assert!(
+        !store.is_pair_blocked("teh", "the"),
+        "2x graduation should clear stale blocklist entry"
+    );
+
+    // 2. Erasing composing word to empty and pressing Space keeps prev_word without AfterWord("").
+    let mut engine = SmartKeyEngine::in_memory_default().unwrap();
+    let mut session = SmartKeySession::new();
+    let mut buf = String::new();
+    feed_keys(&mut session, &mut engine, &mut buf, "I env<BS><BS><BS> ");
+    let snap = session.debug_snapshot();
+    assert_eq!(snap.mode, "Composing");
+    assert_eq!(snap.active_buf, "");
+    assert_eq!(snap.prev_word, "I");
 }

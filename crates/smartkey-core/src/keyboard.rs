@@ -152,8 +152,8 @@ pub(crate) fn fold_latin_diacritic(ch: char) -> char {
         }
         'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' | 'î' | 'ï' => 'i',
         'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ờ' | 'ớ' | 'ở'
-        | 'ỡ' | 'ợ' | 'ö' | 'ø' => 'o',
-        'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' | 'ü' => {
+        | 'ỡ' | 'ợ' | 'ö' | 'ø' | 'œ' => 'o',
+        'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' | 'û' | 'ü' => {
             'u'
         }
         'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' | 'ÿ' => 'y',
@@ -215,8 +215,9 @@ pub fn weighted_keyboard_cost(typed: &str, cand: &str) -> f32 {
 
     for i in 1..=n {
         // Deleting extra char in `typed` (insertion error by user)
-        let extra = tb[i - 1];
-        let is_bounce = (i > 1 && extra == tb[i - 2]) || (i < n && extra == tb[i]);
+        let extra = tb[i - 1].to_ascii_lowercase();
+        let is_bounce = (i > 1 && extra == tb[i - 2].to_ascii_lowercase())
+            || (i < n && extra == tb[i].to_ascii_lowercase());
         let del_cost = if is_bounce {
             0.46
         } else if i == 1 && n <= 4 {
@@ -450,5 +451,22 @@ mod tests {
         assert!(weighted_keyboard_cost("mas", "más") < 0.65);
         assert!(weighted_keyboard_cost("ete", "été") < 0.65);
         assert!(weighted_keyboard_cost("españlo", "español") < 1.0);
+    }
+
+    #[test]
+    fn row0_bounce_check_is_case_insensitive() {
+        assert!(
+            (weighted_keyboard_cost("Tthe", "the") - weighted_keyboard_cost("tthe", "the")).abs()
+                < 1e-6
+        );
+    }
+
+    #[test]
+    fn fold_latin_diacritic_folds_french_u_circumflex() {
+        assert_eq!(fold_latin_diacritic('û'), 'u');
+        assert_eq!(fold_latin_diacritic('Û'), 'u');
+        assert_eq!(fold_latin_diacritic('œ'), 'o');
+        assert_eq!(fold_latin_diacritic('Œ'), 'o');
+        assert!(weighted_keyboard_cost("cout", "coût") < 0.65);
     }
 }

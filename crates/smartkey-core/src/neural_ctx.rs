@@ -86,6 +86,10 @@ fn to_lower_stack<'a>(w: &'a str, buf: &'a mut [u8; 256]) -> &'a str {
     }
     let mut written = 0usize;
     for ch in w.chars() {
+        let ch = match ch {
+            '’' | '‘' => '\'',
+            other => other,
+        };
         for lc in ch.to_lowercase() {
             let mut tmp = [0u8; 4];
             let s = lc.encode_utf8(&mut tmp);
@@ -1109,19 +1113,33 @@ impl NeuralContextModel {
         };
 
         for (k, &cand) in candidates[..count].iter().enumerate() {
-            let raw_score = if let Some((w1, w2_raw)) = cand.split_once(' ') {
-                let w2 = w2_raw.trim();
-                let s1 = self.score_single_encoded(&h_ctx, w1);
-                let mut shifted = [""; MAX_CONTEXT_LEN];
-                let tail_len = m.min(MAX_CONTEXT_LEN - 1);
-                let src_start = m - tail_len;
-                shifted[..tail_len].copy_from_slice(&ctx_slice[src_start..m]);
-                shifted[tail_len] = w1;
-                let h_ctx2 = self.encode_context(&shifted[..tail_len + 1]);
-                let s2 = self.score_single_encoded(&h_ctx2, w2);
-                0.5 * (s1 + s2)
-            } else {
-                self.score_single_encoded(&h_ctx, cand)
+            let mut words = cand.split_whitespace();
+            let raw_score = match words.next() {
+                None => self.score_single_encoded(&h_ctx, ""),
+                Some(w1) => match words.next() {
+                    None => self.score_single_encoded(&h_ctx, w1),
+                    Some(w2) => {
+                        let mut shifted = [""; MAX_CONTEXT_LEN];
+                        let mut win_len = m;
+                        shifted[..win_len].copy_from_slice(ctx_slice);
+                        let mut total = self.score_single_encoded(&h_ctx, w1);
+                        let mut prev_tok = w1;
+                        let mut n_words = 1usize;
+                        for w in std::iter::once(w2).chain(words) {
+                            if win_len == MAX_CONTEXT_LEN {
+                                shifted.copy_within(1..MAX_CONTEXT_LEN, 0);
+                                win_len -= 1;
+                            }
+                            shifted[win_len] = prev_tok;
+                            win_len += 1;
+                            let h_next = self.encode_context(&shifted[..win_len]);
+                            total += self.score_single_encoded(&h_next, w);
+                            prev_tok = w;
+                            n_words += 1;
+                        }
+                        total / (n_words as f32)
+                    }
+                },
             };
             out.scores[k] = if raw_score.is_finite() {
                 raw_score.clamp(-100.0, 100.0)
@@ -1488,6 +1506,7 @@ pub mod train {
 
     #[derive(Clone)]
     struct WordSlotsCache {
+        raw: String,
         wid: Option<usize>,
         slots: [u16; MAX_AFFIX_SLOTS],
         n_slots: usize,
@@ -1500,6 +1519,7 @@ pub mod train {
         let mut slots = [0u16; MAX_AFFIX_SLOTS];
         let n_slots = extract_affix_slots(word, &mut slots);
         WordSlotsCache {
+            raw: word.to_string(),
             wid: word_to_id.get(word).copied(),
             slots,
             n_slots,
@@ -1998,6 +2018,10 @@ pub mod train {
         let mut cand_vecs = [[0.0f32; EMBED_DIM]; 40];
         let mut logits = [0.0f32; 40];
         let k_len = cands.len().min(40);
+        assert!(
+            k_len > 0 && pos_idx < k_len,
+            "run_trial pos_idx ({pos_idx}) out of bounds for k_len ({k_len})"
+        );
         let mut max_z = f32::NEG_INFINITY;
         let inv_tau = 1.0 / temperature.max(1e-4);
 
@@ -2282,6 +2306,18 @@ pub mod train {
                 cfg.vocab_size
             ));
         }
+        if cfg.epochs == 0 {
+            return Err("epochs must be >= 1".to_string());
+        }
+        if !cfg.learning_rate.is_finite() || cfg.learning_rate <= 0.0 || cfg.learning_rate > 1.0 {
+            return Err("learning_rate must be finite and within (0.0, 1.0]".to_string());
+        }
+        if !cfg.weight_decay.is_finite() || cfg.weight_decay < 0.0 {
+            return Err("weight_decay must be finite and >= 0.0".to_string());
+        }
+        if !cfg.temperature.is_finite() || cfg.temperature <= 0.0 {
+            return Err("temperature must be finite and > 0.0".to_string());
+        }
 
         let (train_clauses, val_clauses, total_sentences) =
             tokenize_clauses(corpus_texts, lexicon, cfg.max_sentences, cfg.val_mod);
@@ -2320,11 +2356,19 @@ pub mod train {
             .collect();
         ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        let remaining_cap = cfg.vocab_size.saturating_sub(seeded.len());
-        let mut vocab: Vec<String> = seeded.into_keys().collect();
-        for (w, _) in ranked.into_iter().take(remaining_cap) {
-            vocab.push(w);
-        }
+        let mut vocab: Vec<String> = if seeded.len() > cfg.vocab_size {
+            let mut seeded_ranked: Vec<(String, u64)> = seeded.into_iter().collect();
+            seeded_ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            seeded_ranked.truncate(cfg.vocab_size);
+            seeded_ranked.into_iter().map(|(w, _)| w).collect()
+        } else {
+            let remaining_cap = cfg.vocab_size.saturating_sub(seeded.len());
+            let mut v: Vec<String> = seeded.into_keys().collect();
+            for (w, _) in ranked.into_iter().take(remaining_cap) {
+                v.push(w);
+            }
+            v
+        };
         vocab.sort_unstable();
         vocab.dedup();
         if vocab.is_empty() {
@@ -2505,13 +2549,12 @@ pub mod train {
         let mut g_acc = TrainGradAccum::new();
 
         let batch_size = cfg.batch_size.max(1);
-        let total_batches =
-            (train_samples.len().div_ceil(batch_size)) * cfg.epochs.max(1);
+        let total_batches = (train_samples.len().div_ceil(batch_size)) * cfg.epochs;
         let mut batch_idx_global = 0usize;
         let mut order: Vec<usize> = (0..train_samples.len()).collect();
         let mut final_loss = initial_loss;
 
-        for _epoch in 0..cfg.epochs.max(1) {
+        for _epoch in 0..cfg.epochs {
             // Fisher-Yates shuffle
             for i in (1..order.len()).rev() {
                 let j = rng.next_usize(i + 1);
@@ -2564,8 +2607,20 @@ pub mod train {
                         );
                     } else {
                         let mut rand_wids = Vec::with_capacity(cfg.num_negatives);
-                        let target_negs = cfg.num_negatives.min(28);
-                        while rand_wids.len() + s.forced_negs.len() < target_negs {
+                        let max_unique_rand = model
+                            .vocab
+                            .len()
+                            .saturating_sub(usize::from(s.target.wid.is_some()));
+                        let target_negs = cfg
+                            .num_negatives
+                            .min(28)
+                            .min(s.forced_negs.len().saturating_add(max_unique_rand));
+                        let max_attempts = target_negs.saturating_mul(16).max(32);
+                        let mut attempts = 0usize;
+                        while rand_wids.len() + s.forced_negs.len() < target_negs
+                            && attempts < max_attempts
+                        {
+                            attempts += 1;
                             let nw = sample_neg_wid(&mut rng);
                             if Some(nw) != s.target.wid && !rand_wids.contains(&nw) {
                                 rand_wids.push(nw);
@@ -2735,9 +2790,7 @@ pub mod train {
 
             let mut ctx_strs: Vec<&str> = Vec::with_capacity(s.ctx.len());
             for c in &s.ctx {
-                if let Some(wid) = c.wid {
-                    ctx_strs.push(model.vocab[wid].as_str());
-                }
+                ctx_strs.push(c.raw.as_str());
             }
             if ctx_strs.is_empty() {
                 continue;
@@ -3196,5 +3249,86 @@ mod tests {
         assert!(metrics.final_loss < metrics.initial_loss);
         assert!(metrics.model_bytes > HEADER_BYTES);
         assert!(model.vocab_size() >= 10);
+
+        // Curly apostrophes normalize to ASCII apostrophe in `to_lower_stack`.
+        let ascii_scores = model.score_candidates(&["they're", "don't"], &["there", "their"]);
+        let curly_scores = model.score_candidates(&["they’re", "don’t"], &["there", "their"]);
+        assert_eq!(ascii_scores.scores[..2], curly_scores.scores[..2]);
+        assert_eq!(ascii_scores.oov_score, curly_scores.oov_score);
+
+        // Seeded vocab entries never exceed `cfg.vocab_size`.
+        let tiny_cfg = NeuralTrainConfig {
+            vocab_size: 12,
+            epochs: 2,
+            num_negatives: 2,
+            batch_size: 4,
+            val_mod: 10,
+            run_syntactic_probes: false,
+            ..NeuralTrainConfig::default()
+        };
+        let (tiny_model, _) =
+            train_neural_context_model(&[corpus], None, &tiny_cfg).expect("tiny vocab train");
+        assert!(
+            tiny_model.vocab_size() <= 12,
+            "vocab_size {} exceeded cap 12",
+            tiny_model.vocab_size()
+        );
+
+        // `num_negatives` > `vocab_size` must terminate cleanly with finite loss.
+        let neg_cfg = NeuralTrainConfig {
+            vocab_size: 4,
+            epochs: 2,
+            num_negatives: 15,
+            batch_size: 4,
+            val_mod: 10,
+            run_syntactic_probes: false,
+            ..NeuralTrainConfig::default()
+        };
+        let (_, neg_metrics) =
+            train_neural_context_model(&[corpus], None, &neg_cfg).expect("small vocab neg train");
+        assert!(neg_metrics.final_loss.is_finite());
+
+        // Reject zero epochs, non-finite learning_rate, negative weight_decay, and non-positive temperature.
+        assert!(train_neural_context_model(
+            &[corpus],
+            None,
+            &NeuralTrainConfig {
+                epochs: 0,
+                ..cfg.clone()
+            },
+        )
+        .is_err());
+        assert!(train_neural_context_model(
+            &[corpus],
+            None,
+            &NeuralTrainConfig {
+                learning_rate: f32::NAN,
+                ..cfg.clone()
+            },
+        )
+        .is_err());
+        assert!(train_neural_context_model(
+            &[corpus],
+            None,
+            &NeuralTrainConfig {
+                weight_decay: -0.1,
+                ..cfg.clone()
+            },
+        )
+        .is_err());
+        assert!(train_neural_context_model(
+            &[corpus],
+            None,
+            &NeuralTrainConfig {
+                temperature: 0.0,
+                ..cfg
+            },
+        )
+        .is_err());
+
+        // Multi-word (3-token) candidate scoring averages all tokens cleanly.
+        let tri = model.score_candidates(&["the"], &["quick brown fox", "quick brown fox   "]);
+        assert!(tri.scores[0].is_finite());
+        assert!((tri.scores[0] - tri.scores[1]).abs() < 1e-6);
     }
 }

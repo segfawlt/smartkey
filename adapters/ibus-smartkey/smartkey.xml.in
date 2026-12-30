@@ -9,6 +9,7 @@
     <homepage>https://github.com/segfawlt/smartkey</homepage>
     <textdomain>ibus-smartkey</textdomain>
     <observed-paths>
+        <path>/usr/local/share/smartkey/dicts</path>
         <path>/usr/share/smartkey/dicts</path>
     </observed-paths>
     <engines exec="@IBUS_LIBEXEC_DIR@/ibus-engine-smartkey --xml" />

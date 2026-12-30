@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use smartkey_core::event_log::current_epoch_ms;
@@ -9,7 +9,8 @@ use smartkey_core::{
 
 use super::labels::{build_mode_summary, build_undo_summary, kind_label, language_name};
 use super::ops::{
-    collect_rules, collect_seen_apps, describe_event, describe_staged_rich, staged_already_active,
+    build_active_rule_keys, collect_rules, collect_seen_apps, describe_event, describe_staged_rich,
+    staged_already_active,
 };
 use super::platform::{
     collect_staged_entries_with_config, detect_fcitx5_module_so, detect_fcitx5_running,
@@ -235,29 +236,30 @@ pub fn build_review(
         });
     }
 
-    let active: BTreeSet<String> = rules
-        .iter()
-        .map(|r| match r.kind {
-            RuleKind::Fix => format!("fix:{}:{}", r.lang.as_str(), r.a),
-            RuleKind::Context => format!("ctx:{}|{}", r.prev, r.a),
-            RuleKind::Word => format!("word:{}:{}", r.lang.as_str(), r.a),
-            RuleKind::Passthrough => format!("pt:{}", r.a),
-            _ => String::new(),
-        })
-        .collect();
+    let active = build_active_rule_keys(rules);
     let staged = collect_staged_entries_with_config(
         store.state(),
         store.learning_config(),
         current_epoch_ms(),
     );
     let mut almost: Vec<(u32, ReviewItem)> = Vec::new();
-    let mut already = 0usize;
+    let mut single_use_hidden = 0usize;
     for s in &staged {
         if staged_already_active(s.queue, &s.key, &active) {
-            already += 1;
             continue;
         }
         if s.count < 2 {
+            if describe_staged_rich(
+                s.queue,
+                &s.key,
+                s.canonical.as_deref(),
+                2,
+                s.threshold.max(2),
+            )
+            .is_some()
+            {
+                single_use_hidden += 1;
+            }
             continue;
         }
         let Some(meta) = describe_staged_rich(
@@ -306,9 +308,8 @@ pub fn build_review(
     }
     almost.sort_by_key(|(count, _)| std::cmp::Reverse(*count));
     almost.truncate(MAX_ALMOST);
-    let shown = almost.len();
     items.extend(almost.into_iter().map(|(_, item)| item));
-    let review_hidden = staged.len().saturating_sub(shown + already);
+    let review_hidden = single_use_hidden;
     items.sort_by_key(|i| match i.section {
         ReviewSection::Learned => 0,
         ReviewSection::Blocked => 1,
@@ -468,25 +469,29 @@ pub fn apply_store_ops(
         Ok(s) => s,
         Err(err) => return Err((err, Vec::new())),
     };
-    if store.is_parse_locked() {
-        return Err((
-            "rules.toml has a syntax error, so changes are blocked until it is fixed".to_string(),
-            Vec::new(),
-        ));
-    }
-    let mut inverses = Vec::new();
-    for op in ops {
-        match op.apply(&mut store) {
-            Ok(Some(inv)) => inverses.push(inv),
-            Ok(None) => {}
-            Err(e) => {
-                inverses.reverse();
-                return Err((e, inverses));
+    store.with_file_lock(|store| {
+        store.reload_if_modified();
+        if store.is_parse_locked() {
+            return Err((
+                "rules.toml has a syntax error, so changes are blocked until it is fixed"
+                    .to_string(),
+                Vec::new(),
+            ));
+        }
+        let mut inverses = Vec::new();
+        for op in ops {
+            match op.apply(store) {
+                Ok(Some(inv)) => inverses.push(inv),
+                Ok(None) => {}
+                Err(e) => {
+                    inverses.reverse();
+                    return Err((e, inverses));
+                }
             }
         }
-    }
-    inverses.reverse();
-    Ok(inverses)
+        inverses.reverse();
+        Ok(inverses)
+    })
 }
 
 pub fn explain_token_lines(
@@ -657,6 +662,68 @@ mod tests {
         assert!(err.0.contains("syntax error"));
         let raw = fs::read_to_string(&rules_path).unwrap();
         assert!(!raw.contains("testword"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_case_fix_and_case_upgrade_display_and_promote_canonical_casing() {
+        let dir = temp_dir("cased_staged");
+        let log_dir = dir.join("logs");
+        let rules_path = dir.join("rules.toml");
+        let state_path = dir.join("learner_state.json");
+        let en = LangId::en();
+        {
+            let mut store =
+                RuleStore::load_or_init(rules_path.clone(), state_path.clone(), Preset::Balanced)
+                    .unwrap();
+            store.set_setting("learning.fix_threshold", "3").unwrap();
+            store.add_user_personal_word(&en, "domixi").unwrap();
+            for _ in 0..2 {
+                let _ = smartkey_core::learner::record_manual_edit(
+                    &mut store,
+                    None,
+                    &en,
+                    None,
+                    "github",
+                    "GitHub",
+                );
+                let _ = smartkey_core::learner::record_untouched_unknown(
+                    &mut store, None, &en, "Domixi",
+                );
+            }
+            store.flush_state().unwrap();
+        }
+
+        let snap = load_snapshot(&dir, &log_dir).unwrap();
+        let case_fix = snap
+            .review
+            .iter()
+            .find(|r| r.id.starts_with("staged:case_fix:"))
+            .expect("expected case_fix review item");
+        assert_eq!(case_fix.item_label, "GitHub");
+        let case_upgrade = snap
+            .review
+            .iter()
+            .find(|r| r.id.starts_with("staged:case_upgrade:"))
+            .expect("expected case_upgrade review item");
+        assert_eq!(case_upgrade.item_label, "Domixi");
+
+        apply_store_ops(
+            &dir,
+            false,
+            &[case_fix.keep_op.clone(), case_upgrade.keep_op.clone()],
+        )
+        .unwrap();
+        let (reloaded, _) =
+            RuleStore::load_readonly_or_default(rules_path, state_path, Preset::Balanced).unwrap();
+        assert_eq!(
+            reloaded.lookup_explicit_personal_canonical(&en, "github"),
+            Some("GitHub")
+        );
+        assert_eq!(
+            reloaded.lookup_explicit_personal_canonical(&en, "domixi"),
+            Some("Domixi")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

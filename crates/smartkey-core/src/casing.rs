@@ -149,6 +149,17 @@ pub enum TokenAnalysis {
     },
 }
 
+fn matches_leading_apostrophe(s_lower: &str, leading_apostrophes: &[String]) -> bool {
+    if leading_apostrophes.iter().any(|s| s == s_lower) {
+        return true;
+    }
+    if s_lower.contains('‘') || s_lower.contains('’') {
+        let norm = s_lower.replace(['‘', '’'], "'");
+        return leading_apostrophes.iter().any(|s| s == &norm);
+    }
+    false
+}
+
 /// Strips outer single quotes (`'apple'` -> `("'", "apple", "'")`) while preserving valid
 /// leading-apostrophe contractions from `leading_apostrophes` and trailing possessives/clitics.
 pub fn split_outer_single_quotes_with_rules<'a>(
@@ -156,19 +167,19 @@ pub fn split_outer_single_quotes_with_rules<'a>(
     leading_apostrophes: &[String],
 ) -> (&'a str, &'a str, &'a str) {
     let lower = raw.to_lowercase();
-    if leading_apostrophes.iter().any(|s| s == &lower) {
+    if matches_leading_apostrophe(&lower, leading_apostrophes) {
         return ("", raw, "");
     }
 
     let mut start = 0usize;
     let mut end = raw.len();
 
-    // Strip leading single quotes (`'` or `‘`)
+    // Strip leading single quotes (`'`, `‘`, or `’`)
     while start < end {
         let ch = raw[start..].chars().next().unwrap();
-        if ch == '\'' || ch == '‘' {
+        if ch == '\'' || ch == '‘' || ch == '’' {
             let rem_lower = raw[start..end].to_lowercase();
-            if leading_apostrophes.iter().any(|s| s == &rem_lower) {
+            if matches_leading_apostrophe(&rem_lower, leading_apostrophes) {
                 break;
             }
             start += ch.len_utf8();
@@ -296,11 +307,7 @@ pub fn analyze_token_with_rules(
     let (leading_q, inner, trailing_q) =
         split_outer_single_quotes_with_rules(raw, &casing_rules.leading_apostrophes);
     let inner_lower = inner.to_lowercase();
-    if casing_rules
-        .leading_apostrophes
-        .iter()
-        .any(|s| s == &inner_lower)
-    {
+    if matches_leading_apostrophe(&inner_lower, &casing_rules.leading_apostrophes) {
         return TokenAnalysis::LeadingApostropheValid;
     }
 
@@ -325,7 +332,7 @@ pub fn analyze_token_with_rules(
     for ch in inner.chars() {
         if ch.is_alphabetic() {
             alpha_chars.push(ch);
-        } else if ch == '\'' || ch == '’' {
+        } else if ch == '\'' || ch == '’' || ch == '‘' {
             continue;
         } else if ch == ';' {
             semicolon_count += 1;
@@ -396,31 +403,58 @@ pub fn analyze_token_with_rules(
         return TokenAnalysis::Bypass;
     }
 
-    // Case 3: Held-Shift (`THat's`, `THis`, `APple`, `CHagnes`):
-    // First 2 chars are alphabetic uppercase, remaining `>= 1` alphabetic chars are all lowercase.
+fn find_shift_slip_second_alpha(inner_chars: &[char]) -> Option<usize> {
+    let mut second_alpha_idx = None;
+    for (idx, &ch) in inner_chars.iter().enumerate().skip(1) {
+        if ch.is_alphabetic() {
+            second_alpha_idx = Some(idx);
+            break;
+        } else if ch != '\'' && ch != '’' {
+            break;
+        }
+    }
+    let second_idx = second_alpha_idx?;
+    if second_idx > 1 {
+        let tail_lower: String = inner_chars[second_idx..]
+            .iter()
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        if !matches!(tail_lower.as_str(), "ve" | "ll" | "re") {
+            return None;
+        }
+    }
+    Some(second_idx)
+}
+
+    // Case 3: Held-Shift (`THat's`, `THis`, `APple`, `CHagnes`, `I'Ve`):
+    // First 2 alphabetic chars are uppercase (optionally separated only by apostrophes),
+    // remaining `>= 1` alphabetic chars are all lowercase.
     if alpha_len >= 3
         && inner_chars.len() >= 3
         && inner_chars[0].is_alphabetic()
-        && inner_chars[0].is_uppercase()
-        && inner_chars[1].is_alphabetic()
-        && inner_chars[1].is_uppercase()
+        && alpha_chars[0].is_uppercase()
+        && alpha_chars[1].is_uppercase()
         && alpha_chars[2..].iter().all(|c| c.is_lowercase())
     {
-        let mut normalized = String::with_capacity(inner.len());
-        normalized.push(inner_chars[0]);
-        for c in inner_chars[1].to_lowercase() {
-            normalized.push(c);
+        if let Some(second_idx) = find_shift_slip_second_alpha(&inner_chars) {
+            let mut normalized = String::with_capacity(inner.len());
+            for &ch in &inner_chars[..second_idx] {
+                normalized.push(ch);
+            }
+            for c in inner_chars[second_idx].to_lowercase() {
+                normalized.push(c);
+            }
+            for &ch in &inner_chars[second_idx + 1..] {
+                normalized.push(ch);
+            }
+            return TokenAnalysis::Evaluate {
+                leading_quotes: leading_q.to_string(),
+                core: normalized,
+                trailing_quotes: trailing_q.to_string(),
+                shift_slip_fixed: true,
+                user_title_case: true,
+            };
         }
-        for &ch in &inner_chars[2..] {
-            normalized.push(ch);
-        }
-        return TokenAnalysis::Evaluate {
-            leading_quotes: leading_q.to_string(),
-            core: normalized,
-            trailing_quotes: trailing_q.to_string(),
-            shift_slip_fixed: true,
-            user_title_case: true,
-        };
     }
 
     // Case 4: Early-Shift before shifted punctuation (`situatioN:`, `hellO!`, `whatS?`):
@@ -488,30 +522,37 @@ pub fn analyze_token_with_rules(
         && alpha_len >= 3
         && inner_chars.len() >= 3
         && inner_chars[0].is_alphabetic()
-        && inner_chars[0].is_lowercase()
-        && inner_chars[1].is_alphabetic()
-        && inner_chars[1].is_uppercase()
+        && alpha_chars[0].is_lowercase()
+        && alpha_chars[1].is_uppercase()
         && alpha_chars[2..].iter().all(|c| c.is_lowercase())
     {
-        let lower_check = inner.to_lowercase();
-        if alpha_len >= 4 || is_valid_word(&lower_check) {
-            let mut title = String::with_capacity(inner.len());
-            for c in inner_chars[0].to_uppercase() {
-                title.push(c);
+        if let Some(second_idx) = find_shift_slip_second_alpha(&inner_chars) {
+            let lower_check = inner.to_lowercase();
+            let valid_lower = is_valid_word(&lower_check)
+                || ((lower_check.contains('’') || lower_check.contains('‘'))
+                    && is_valid_word(&lower_check.replace(['’', '‘'], "'")));
+            if alpha_len >= 4 || valid_lower {
+                let mut title = String::with_capacity(inner.len());
+                for c in inner_chars[0].to_uppercase() {
+                    title.push(c);
+                }
+                for &ch in &inner_chars[1..second_idx] {
+                    title.push(ch);
+                }
+                for c in inner_chars[second_idx].to_lowercase() {
+                    title.push(c);
+                }
+                for &ch in &inner_chars[second_idx + 1..] {
+                    title.push(ch);
+                }
+                return TokenAnalysis::Evaluate {
+                    leading_quotes: leading_q.to_string(),
+                    core: title,
+                    trailing_quotes: trailing_q.to_string(),
+                    shift_slip_fixed: true,
+                    user_title_case: true,
+                };
             }
-            for c in inner_chars[1].to_lowercase() {
-                title.push(c);
-            }
-            for &ch in &inner_chars[2..] {
-                title.push(ch);
-            }
-            return TokenAnalysis::Evaluate {
-                leading_quotes: leading_q.to_string(),
-                core: title,
-                trailing_quotes: trailing_q.to_string(),
-                shift_slip_fixed: true,
-                user_title_case: true,
-            };
         }
     }
 
@@ -564,4 +605,84 @@ pub fn project_case(target: &str, capitalize_initial: bool) -> String {
     }
     out.push_str(chars.as_str());
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curly_leading_apostrophes_and_held_shift_contractions_normalize() {
+        let rules = CasingRules {
+            leading_apostrophes: vec!["'tis".to_string(), "'til".to_string()],
+            exclusions: Vec::new(),
+            abbreviations: Vec::new(),
+        };
+        assert_eq!(
+            analyze_token_with_rules("‘tis", None, false, true, &rules, |_| false),
+            TokenAnalysis::LeadingApostropheValid
+        );
+        assert_eq!(
+            analyze_token_with_rules("’til", None, false, true, &rules, |_| false),
+            TokenAnalysis::LeadingApostropheValid
+        );
+        assert_eq!(
+            analyze_token_with_rules("I'Ve", None, false, true, &rules, |_| false),
+            TokenAnalysis::Evaluate {
+                leading_quotes: String::new(),
+                core: "I've".to_string(),
+                trailing_quotes: String::new(),
+                shift_slip_fixed: true,
+                user_title_case: true,
+            }
+        );
+        assert_eq!(
+            analyze_token_with_rules("I’Ve", None, false, true, &rules, |_| false),
+            TokenAnalysis::Evaluate {
+                leading_quotes: String::new(),
+                core: "I’ve".to_string(),
+                trailing_quotes: String::new(),
+                shift_slip_fixed: true,
+                user_title_case: true,
+            }
+        );
+        assert_eq!(
+            analyze_token_with_rules("i'Ve", None, true, true, &rules, |w| w == "i've"),
+            TokenAnalysis::Evaluate {
+                leading_quotes: String::new(),
+                core: "I've".to_string(),
+                trailing_quotes: String::new(),
+                shift_slip_fixed: true,
+                user_title_case: true,
+            }
+        );
+        assert_eq!(
+            analyze_token_with_rules("i’Ve", None, true, true, &rules, |w| w == "i've"),
+            TokenAnalysis::Evaluate {
+                leading_quotes: String::new(),
+                core: "I’ve".to_string(),
+                trailing_quotes: String::new(),
+                shift_slip_fixed: true,
+                user_title_case: true,
+            }
+        );
+        for name in ["O'Brien", "D'Angelo", "L'Italie"] {
+            assert_eq!(
+                analyze_token_with_rules(name, None, false, true, &rules, |_| false),
+                TokenAnalysis::MixedCaseWord {
+                    leading_quotes: String::new(),
+                    core: name.to_string(),
+                    trailing_quotes: String::new(),
+                }
+            );
+        }
+        assert_eq!(
+            analyze_token_with_rules("l'Italie", None, true, true, &rules, |_| false),
+            TokenAnalysis::MixedCaseWord {
+                leading_quotes: String::new(),
+                core: "l'Italie".to_string(),
+                trailing_quotes: String::new(),
+            }
+        );
+    }
 }

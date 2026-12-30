@@ -53,7 +53,7 @@ impl App {
         }
         spans.push(Span::raw(" "));
         let mut block = panel(Line::from(spans), focused);
-        if !visual_set.is_empty() {
+        if !visual_set.is_empty() && !self.dict_view.is_empty() {
             block = block.title_bottom(Line::from(Span::styled(
                 format!(" VISUAL · {} selected ", visual_set.len()),
                 Style::default()
@@ -88,8 +88,8 @@ impl App {
             .dict_view
             .iter()
             .enumerate()
-            .map(|(vi, &i)| {
-                let r = &self.dict[i];
+            .filter_map(|(vi, &i)| {
+                let r = self.dict.get(i)?;
                 let cells: Vec<Cell> = r
                     .cols
                     .iter()
@@ -106,9 +106,10 @@ impl App {
                 if visual_set.contains(&vi) && vi != self.dict_idx {
                     row = row.style(visual_style());
                 }
-                row
+                Some(row)
             })
             .collect();
+        let row_count = rows.len();
         let row_style = if self.focus_sidebar {
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
         } else {
@@ -120,7 +121,7 @@ impl App {
             )
             .row_highlight_style(row_style);
         let mut state = TableState::default();
-        state.select(Some(self.dict_idx));
+        state.select((row_count > 0).then(|| self.dict_idx.min(row_count - 1)));
         frame.render_stateful_widget(table, inner, &mut state);
         rects.list_offset = state.offset();
     }

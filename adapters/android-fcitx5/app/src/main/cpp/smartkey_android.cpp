@@ -6,11 +6,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <sstream>
+#include <sys/stat.h>
 #include <system_error>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -134,30 +137,74 @@ void deleteSurroundingScalarChars(InputContext *ic, uint32_t scalarCount,
     ic->deleteSurroundingText(-static_cast<int>(utf16Count), utf16Count);
 }
 
+std::filesystem::path ensureUidTempHome(const std::filesystem::path &baseTmp,
+                                         uid_t uid) {
+    if (baseTmp.empty()) {
+        return {};
+    }
+    const auto candidate = baseTmp / ("smartkey-uid-" + std::to_string(uid));
+    struct stat st {};
+    if (::lstat(candidate.c_str(), &st) == 0) {
+        if (!S_ISDIR(st.st_mode) || st.st_uid != uid) {
+            return {};
+        }
+        (void)::chmod(candidate.c_str(), 0700);
+        return candidate;
+    }
+    if (errno != ENOENT) {
+        return {};
+    }
+    if (::mkdir(candidate.c_str(), 0700) != 0 && errno != EEXIST) {
+        return {};
+    }
+    if (::lstat(candidate.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) ||
+        st.st_uid != uid) {
+        return {};
+    }
+    (void)::chmod(candidate.c_str(), 0700);
+    return candidate;
+}
+
 std::filesystem::path resolveHomeDir() {
     if (const char *home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
         return std::filesystem::path(home);
     }
-    return std::filesystem::temp_directory_path();
+    std::error_code ec;
+    const auto baseTmp = std::filesystem::temp_directory_path(ec);
+    if (ec || baseTmp.empty()) {
+        return {};
+    }
+    return ensureUidTempHome(baseTmp, ::getuid());
 }
 
 std::filesystem::path resolveConfigDir() {
     if (const char *xdg = std::getenv("XDG_CONFIG_HOME"); xdg != nullptr && xdg[0] != '\0') {
         return std::filesystem::path(xdg) / "smartkey";
     }
-    return resolveHomeDir() / ".config" / "smartkey";
+    const auto home = resolveHomeDir();
+    if (home.empty()) {
+        return {};
+    }
+    return home / ".config" / "smartkey";
 }
 
 std::filesystem::path resolveUserDataDir() {
     if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg != nullptr && xdg[0] != '\0') {
         return std::filesystem::path(xdg) / "smartkey";
     }
-    return resolveHomeDir() / ".local" / "share" / "smartkey";
+    const auto home = resolveHomeDir();
+    if (home.empty()) {
+        return {};
+    }
+    return home / ".local" / "share" / "smartkey";
 }
 
 std::string buildDictSearchDirs() {
     std::vector<std::string> dirs;
-    dirs.push_back((resolveUserDataDir() / "dicts").string());
+    const auto userDataDir = resolveUserDataDir();
+    if (!userDataDir.empty()) {
+        dirs.push_back((userDataDir / "dicts").string());
+    }
 
     if (const char *xdgDirs = std::getenv("XDG_DATA_DIRS");
         xdgDirs != nullptr && xdgDirs[0] != '\0') {
@@ -285,12 +332,21 @@ std::string readSessionPreedit(const SmartKeySessionHandle *session,
     if (session == nullptr || engine == nullptr) {
         return {};
     }
-    char buf[512]{};
-    const uint32_t len = smartkey_session_get_composing_preedit(session, engine, buf, sizeof(buf));
-    if (len == 0) {
+    const uint32_t needed = smartkey_session_get_composing_preedit(session, engine, nullptr, 0);
+    if (needed == 0) {
         return {};
     }
-    return std::string(buf, len);
+    char buf[512]{};
+    if (needed < sizeof(buf)) {
+        const uint32_t len =
+            smartkey_session_get_composing_preedit(session, engine, buf, sizeof(buf));
+        return std::string(buf, len);
+    }
+    std::string dyn(static_cast<size_t>(needed) + 1, '\0');
+    const uint32_t len =
+        smartkey_session_get_composing_preedit(session, engine, dyn.data(), dyn.size());
+    dyn.resize(len);
+    return dyn;
 }
 
 std::string readSessionFlush(const SmartKeySessionHandle *session,
@@ -298,12 +354,21 @@ std::string readSessionFlush(const SmartKeySessionHandle *session,
     if (session == nullptr || engine == nullptr) {
         return {};
     }
-    char buf[512]{};
-    const uint32_t len = smartkey_session_get_composing_flush(session, engine, buf, sizeof(buf));
-    if (len == 0) {
+    const uint32_t needed = smartkey_session_get_composing_flush(session, engine, nullptr, 0);
+    if (needed == 0) {
         return {};
     }
-    return std::string(buf, len);
+    char buf[512]{};
+    if (needed < sizeof(buf)) {
+        const uint32_t len =
+            smartkey_session_get_composing_flush(session, engine, buf, sizeof(buf));
+        return std::string(buf, len);
+    }
+    std::string dyn(static_cast<size_t>(needed) + 1, '\0');
+    const uint32_t len =
+        smartkey_session_get_composing_flush(session, engine, dyn.data(), dyn.size());
+    dyn.resize(len);
+    return dyn;
 }
 
 } // namespace
@@ -314,27 +379,39 @@ SmartKeyAndroidEngine::SmartKeyAndroidEngine(Instance *instance)
 
     std::error_code ec;
     const auto cfgDir = resolveConfigDir();
-    std::filesystem::create_directories(cfgDir, ec);
+    std::string rulesPath;
+    std::string statePath;
+    const char *rulesPtr = nullptr;
+    const char *statePtr = nullptr;
+    if (!cfgDir.empty()) {
+        std::filesystem::create_directories(cfgDir, ec);
+        rulesPath = (cfgDir / "rules.toml").string();
+        statePath = (cfgDir / "learner_state.json").string();
+        rulesPtr = rulesPath.c_str();
+        statePtr = statePath.c_str();
+    }
     const auto dataDir = resolveUserDataDir();
-    const auto logDir = dataDir / "logs";
-    std::filesystem::create_directories(logDir, ec);
+    std::filesystem::path logDir;
+    if (!dataDir.empty()) {
+        logDir = dataDir / "logs";
+        std::filesystem::create_directories(logDir, ec);
+    }
 
     const std::string dictDirs = buildDictSearchDirs();
-    const std::string rulesPath = (cfgDir / "rules.toml").string();
-    const std::string statePath = (cfgDir / "learner_state.json").string();
-
     engine_ = smartkey_engine_new_with_dict_dirs(
-        dictDirs.c_str(), rulesPath.c_str(), statePath.c_str(), SMARTKEY_PRESET_BALANCED);
+        dictDirs.c_str(), rulesPtr, statePtr, SMARTKEY_PRESET_BALANCED);
     if (engine_ == nullptr) {
         FCITX_ERROR() << "SmartKey Android failed to initialize engine (dicts=" << dictDirs
-                      << ", rules=" << rulesPath << ")";
+                      << ", rules=" << (rulesPtr != nullptr ? rulesPtr : "<in-memory>") << ")";
     } else {
-        smartkey_engine_set_log_dir(engine_, logDir.c_str());
+        if (!logDir.empty()) {
+            smartkey_engine_set_log_dir(engine_, logDir.c_str());
+        }
         syncEnabledFromEngine();
         applyEngineOptions();
         refreshComposers();
         FCITX_INFO() << "SmartKey Android loaded (dicts=" << dictDirs
-                     << ", rules=" << rulesPath << ")";
+                     << ", rules=" << (rulesPtr != nullptr ? rulesPtr : "<in-memory>") << ")";
     }
 
     if (instance_ != nullptr) {
@@ -462,7 +539,11 @@ void SmartKeyAndroidEngine::setConfig(const RawConfig &config) {
     applyEngineOptions();
 }
 
-uint8_t SmartKeyAndroidEngine::classifyContextProfile(const InputContext *ic) const {
+uint8_t SmartKeyAndroidEngine::classifyContextProfile(const InputContext *ic,
+                                                      const char **outReason) const {
+    if (outReason != nullptr) {
+        *outReason = "prose";
+    }
     if (ic == nullptr) {
         return SMARTKEY_PROFILE_PROSE;
     }
@@ -481,13 +562,20 @@ uint8_t SmartKeyAndroidEngine::classifyContextProfile(const InputContext *ic) co
             CapabilityFlag::Date,
             CapabilityFlag::Time,
             CapabilityFlag::Disable})) {
+        if (outReason != nullptr) {
+            *outReason = "capability-bypass";
+        }
         return SMARTKEY_PROFILE_BYPASS;
     }
     if (engine_ == nullptr) {
         return SMARTKEY_PROFILE_PROSE;
     }
     const char *reason = nullptr;
-    return smartkey_engine_classify_app(engine_, ic->program().c_str(), &reason);
+    const uint8_t prof = smartkey_engine_classify_app(engine_, ic->program().c_str(), &reason);
+    if (outReason != nullptr && reason != nullptr) {
+        *outReason = reason;
+    }
+    return prof;
 }
 
 void SmartKeyAndroidEngine::syncSessionContext(InputContext *ic, SmartKeyAndroidState *state,
@@ -500,14 +588,28 @@ void SmartKeyAndroidEngine::syncSessionContext(InputContext *ic, SmartKeyAndroid
         smartkey_session_set_lang(state->session(), effectiveLang.c_str());
         state->lastLang = effectiveLang;
     }
-    if (state->lastApp != ic->program()) {
+    const bool appChanged = (state->lastApp != ic->program());
+    if (appChanged) {
+        if (engine_ != nullptr) {
+            SmartKeySettings settings{};
+            if (smartkey_engine_get_settings(engine_, &settings) &&
+                *config_.enabled != settings.enabled) {
+                config_.enabled.setValue(settings.enabled);
+            }
+        }
         smartkey_session_set_app(state->session(), ic->program().c_str());
         state->lastApp = ic->program();
     }
-    const uint8_t profile = classifyContextProfile(ic);
-    if (state->lastProfile != profile) {
-        smartkey_session_set_profile(state->session(), profile);
-        state->lastProfile = profile;
+    const char *reason = "prose";
+    const uint8_t profile = classifyContextProfile(ic, &reason);
+    if (state->lastProfile != profile || appChanged) {
+        if (state->lastProfile != profile) {
+            smartkey_session_set_profile(state->session(), profile);
+            state->lastProfile = profile;
+        }
+        if (engine_ != nullptr) {
+            smartkey_engine_log_app_event(engine_, ic->program().c_str(), profile, reason);
+        }
     }
     smartkey_session_set_mobile_options(
         state->session(),
@@ -606,7 +708,7 @@ void SmartKeyAndroidEngine::onCandidateSelected(InputContext *ic, const std::str
     if (state == nullptr || state->session() == nullptr) {
         return;
     }
-    if (!*config_.enabled || state->lastProfile == SMARTKEY_PROFILE_BYPASS) {
+    if (!smartkey_engine_is_enabled(engine_) || state->lastProfile == SMARTKEY_PROFILE_BYPASS) {
         return;
     }
 
@@ -659,8 +761,11 @@ void SmartKeyAndroidEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &ev
 
     syncSessionContext(ic, state, entry.languageCode());
 
-    if (!*config_.enabled || state->lastProfile == SMARTKEY_PROFILE_BYPASS) {
+    if (!smartkey_engine_is_enabled(engine_) || state->lastProfile == SMARTKEY_PROFILE_BYPASS) {
         commitPendingPreedit(ic, state);
+        SmartKeyAction unused{};
+        smartkey_session_process_key(
+            state->session(), engine_, SMARTKEY_KEY_NAV_OR_CLICK, 0, monotonicNowMs(), &unused);
         return;
     }
 
@@ -681,10 +786,11 @@ void SmartKeyAndroidEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &ev
 
     // Case A: Word is currently held in inline composing span
     if (!state->activePreedit.empty()) {
-        if (keyKind == SMARTKEY_KEY_BACKSPACE) {
+        if (keyKind == SMARTKEY_KEY_BACKSPACE ||
+            keyKind == SMARTKEY_KEY_CTRL_BACKSPACE) {
             SmartKeyAction unused{};
             smartkey_session_process_key(
-                state->session(), engine_, SMARTKEY_KEY_BACKSPACE, 0, nowMs, &unused);
+                state->session(), engine_, keyKind, 0, nowMs, &unused);
             state->activePreedit = readSessionPreedit(state->session(), engine_);
             event.filterAndAccept();
             updatePreeditAndCandidates(ic, state);
@@ -798,6 +904,13 @@ void SmartKeyAndroidEngine::activate(const InputMethodEntry &entry, InputContext
     if (ic == nullptr || !factory_.registered()) {
         return;
     }
+    if (engine_ != nullptr) {
+        SmartKeySettings settings{};
+        if (smartkey_engine_get_settings(engine_, &settings) &&
+            *config_.enabled != settings.enabled) {
+            config_.enabled.setValue(settings.enabled);
+        }
+    }
     if (auto *state = ic->propertyFor(&factory_)) {
         syncSessionContext(ic, state, entry.languageCode());
     }
@@ -809,6 +922,11 @@ void SmartKeyAndroidEngine::deactivate(const InputMethodEntry &entry, InputConte
         if (auto *state = ic->propertyFor(&factory_)) {
             if (event.type() == EventType::InputContextSwitchInputMethod && ic->hasFocus()) {
                 commitPendingPreedit(ic, state);
+            } else if (state->session() != nullptr && engine_ != nullptr) {
+                SmartKeyAction unused{};
+                smartkey_session_process_key(
+                    state->session(), engine_, SMARTKEY_KEY_FOCUS_LOST, 0,
+                    monotonicNowMs(), &unused);
             }
         }
     }

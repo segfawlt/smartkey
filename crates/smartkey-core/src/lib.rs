@@ -37,7 +37,8 @@ pub use session::{
 pub use store::{
     classify_builtin_program, normalize_program_id, BlockPair, CompiledRules, ConfidenceTier,
     DiagnosticEvent, LearnerState, Preset, PruneCandidate, PruneKinds, PruneOptions, PruneReport,
-    RuleOrigin, RuleStat, RuleStore, SkippedEditEntry, SpaceHabitStats, UndoResolution,
+    RuleOrigin, RuleStat, RuleStore, SkippedEditEntry, SpaceHabitStats, StagedEntrySnapshot,
+    UndoResolution,
 };
 pub use types::{
     Aggressiveness, AppProfile, Candidate, Dialect, EvalOutcome, Explanation, InputOrigin, LangId,

@@ -415,22 +415,18 @@ pub unsafe extern "C" fn smartkey_engine_toggle_enabled(
     engine: *mut SmartKeyEngineHandle,
     out_enabled: *mut bool,
 ) -> bool {
-    with_engine_mut(engine, false, |eng| {
-        eng.store_mut().reload_if_modified();
-        let target = !eng.store().compiled().enabled;
-        match eng.store_mut().set_enabled(target) {
-            Ok(()) => {
-                if !out_enabled.is_null() {
-                    *out_enabled = target;
-                }
-                true
+    with_engine_mut(engine, false, |eng| match eng.store_mut().toggle_enabled() {
+        Ok(target) => {
+            if !out_enabled.is_null() {
+                *out_enabled = target;
             }
-            Err(_) => {
-                if !out_enabled.is_null() {
-                    *out_enabled = eng.store().compiled().enabled;
-                }
-                false
+            true
+        }
+        Err(_) => {
+            if !out_enabled.is_null() {
+                *out_enabled = eng.store().compiled().enabled;
             }
+            false
         }
     })
 }
@@ -722,14 +718,20 @@ pub unsafe extern "C" fn smartkey_engine_new_with_lexicon_bytes(
         let Ok(store) = build_store(rules_path_utf8, state_path_utf8, preset) else {
             return ptr::null_mut();
         };
-        let scorer = if !skdict_bytes.is_null() && skdict_len > 0 {
+        let scorer = if skdict_bytes.is_null() {
+            if skdict_len != 0 {
+                return ptr::null_mut();
+            }
+            None
+        } else {
+            if skdict_len == 0 || skdict_len > isize::MAX as usize {
+                return ptr::null_mut();
+            }
             let bytes = slice::from_raw_parts(skdict_bytes, skdict_len).to_vec();
             let Ok(lex) = PackLexicon::from_owned_bytes(bytes) else {
                 return ptr::null_mut();
             };
             Some(LatinScorer::new(lex))
-        } else {
-            None
         };
         Box::into_raw(Box::new(SmartKeyEngineHandle {
             inner: SmartKeyEngine::new(scorer, store),
@@ -861,6 +863,7 @@ fn static_mode_cstr(mode: &str) -> *const c_char {
         "JustAutocorrected" => c"JustAutocorrected".as_ptr(),
         "EditingRestored" => c"EditingRestored".as_ptr(),
         "EditingPrevious" => c"EditingPrevious".as_ptr(),
+        "EditingPrevPair" => c"EditingPrevPair".as_ptr(),
         _ => c"Unknown".as_ptr(),
     }
 }
@@ -954,12 +957,12 @@ pub unsafe extern "C" fn smartkey_engine_classify_app(
     if !out_reason_utf8.is_null() {
         *out_reason_utf8 = c"prose".as_ptr();
     }
-    let app = if app_utf8.is_null() {
-        ""
-    } else {
-        CStr::from_ptr(app_utf8).to_str().unwrap_or("")
-    };
     with_engine_ref(engine, SMARTKEY_PROFILE_PROSE, |eng| {
+        let app = if app_utf8.is_null() {
+            ""
+        } else {
+            CStr::from_ptr(app_utf8).to_str().unwrap_or("")
+        };
         let (prof, reason) = eng.store().compiled().app_profiles.classify_app(app);
         if !out_reason_utf8.is_null() {
             *out_reason_utf8 = static_reason_cstr(reason);
@@ -1035,9 +1038,9 @@ pub unsafe extern "C" fn smartkey_session_on_lotus_commit(
                 sess.scratch_insert.push(0);
                 *out_action = SmartKeyAction {
                     kind: SMARTKEY_ACTION_REPLACE,
-                    delete_chars: delete_chars as u32,
+                    delete_chars: delete_chars.min(u32::MAX as usize) as u32,
                     insert_utf8: sess.scratch_insert.as_ptr() as *const c_char,
-                    insert_byte_len: insert.len() as u32,
+                    insert_byte_len: insert.len().min(u32::MAX as usize) as u32,
                 };
             }
         }
@@ -1062,7 +1065,7 @@ pub unsafe extern "C" fn smartkey_session_process_key(
     with_session_and_engine_mut(session, engine, false, |sess, eng| {
         let key = match key_kind {
             SMARTKEY_KEY_CHAR => {
-                let Some(ch) = char::from_u32(codepoint) else {
+                let Some(ch) = char::from_u32(codepoint).filter(|&c| c != '\0') else {
                     return false;
                 };
                 KeyInput::Char(ch)
@@ -1091,9 +1094,9 @@ pub unsafe extern "C" fn smartkey_session_process_key(
                 sess.scratch_insert.push(0);
                 *out_action = SmartKeyAction {
                     kind: SMARTKEY_ACTION_REPLACE,
-                    delete_chars: delete_chars as u32,
+                    delete_chars: delete_chars.min(u32::MAX as usize) as u32,
                     insert_utf8: sess.scratch_insert.as_ptr() as *const c_char,
-                    insert_byte_len: insert.len() as u32,
+                    insert_byte_len: insert.len().min(u32::MAX as usize) as u32,
                 };
             }
         }
@@ -1119,18 +1122,23 @@ pub unsafe extern "C" fn smartkey_engine_is_english_word(
             return false;
         };
         let lower = word.to_lowercase();
-        if eng.store().is_personal_word(&lower) {
+        if eng.store().view_for("en").is_personal_word(&lower) {
             if !out_freq.is_null() {
                 *out_freq = 200;
             }
             return true;
         }
+        let has_initial_upper = word.chars().next().is_some_and(char::is_uppercase);
         if let Some(lex) = eng.lexicon() {
             let dialect = eng.store().scorer_config().dialect;
             if let Some(meta) = lex.lookup_word(&lower) {
-                if meta.is_valid_for_dialect(dialect) {
+                if lex.is_valid_meta(meta, dialect)
+                    && (!meta.is_cased_only()
+                        || has_initial_upper
+                        || eng.store().is_recent_word_for("en", &lower))
+                {
                     if !out_freq.is_null() {
-                        *out_freq = meta.effective_freq(dialect);
+                        *out_freq = lex.effective_freq_meta(meta, dialect);
                     }
                     return true;
                 }
@@ -1277,11 +1285,19 @@ pub unsafe extern "C" fn smartkey_engine_new_with_dict_dirs(
         let Ok(store) = build_store(rules_path_utf8, state_path_utf8, preset) else {
             return ptr::null_mut();
         };
-        let dirs: Vec<PathBuf> = match opt_cstr(dict_dirs_utf8) {
-            Some(raw) => std::env::split_paths(OsStr::new(raw))
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect(),
-            None => Vec::new(),
+        let dirs: Vec<PathBuf> = if dict_dirs_utf8.is_null() {
+            Vec::new()
+        } else {
+            let Ok(raw) = CStr::from_ptr(dict_dirs_utf8).to_str() else {
+                return ptr::null_mut();
+            };
+            if raw.is_empty() {
+                Vec::new()
+            } else {
+                std::env::split_paths(OsStr::new(raw))
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect()
+            }
         };
         let bundled_fallback = cfg!(any(feature = "bundled-en", feature = "bundled-vi"));
         Box::into_raw(Box::new(SmartKeyEngineHandle {
@@ -1406,7 +1422,7 @@ pub unsafe extern "C" fn smartkey_session_select_candidate(
             kind: SMARTKEY_ACTION_REPLACE,
             delete_chars: delete_chars.min(u32::MAX as usize) as u32,
             insert_utf8: sess.scratch_insert.as_ptr() as *const c_char,
-            insert_byte_len: insert.len() as u32,
+            insert_byte_len: insert.len().min(u32::MAX as usize) as u32,
         };
         true
     })
@@ -1576,6 +1592,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "bundled-en")]
     #[test]
     fn ffi_trace_enabled_and_debug_snapshot_across_session_modes() {
         let dir = std::env::temp_dir().join(format!(
@@ -1707,6 +1724,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "bundled-en")]
     #[test]
     fn ffi_reset_for_lang_switch_clears_editing_restored_without_blocking() {
         let dir = std::env::temp_dir().join(format!(
@@ -2290,5 +2308,155 @@ mod tests {
 
         unsafe { smartkey_engine_free(eng) };
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffi_rejects_nul_key_char_and_guards_cased_only_english_words() {
+        let en_bytes = include_bytes!("../../smartkey-core/assets/en_lexicon.skdict");
+        let eng = unsafe {
+            smartkey_engine_new_with_lexicon_bytes(
+                en_bytes.as_ptr(),
+                en_bytes.len(),
+                ptr::null(),
+                ptr::null(),
+                SMARTKEY_PRESET_BALANCED,
+            )
+        };
+        assert!(!eng.is_null());
+        let sess = smartkey_session_new();
+        assert!(!sess.is_null());
+
+        let mut act = SmartKeyAction::default();
+        assert!(!unsafe {
+            smartkey_session_process_key(sess, eng, SMARTKEY_KEY_CHAR, 0, 100, &mut act)
+        });
+
+        let c_hello = CString::new("hello").unwrap();
+        let mut freq = 0u8;
+        assert!(unsafe { smartkey_engine_is_english_word(eng, c_hello.as_ptr(), &mut freq) });
+        assert!(freq > 100);
+
+        // Locate a real FLAG_CASED_ONLY word in the bundled English pack (if present).
+        let lex = unsafe { &(*eng).inner }
+            .lexicon()
+            .expect("bundled en lexicon");
+        let cased_sample = ["alice", "david", "michael", "london", "paris", "peter"]
+            .into_iter()
+            .find(|w| lex.lookup_word(w).is_some_and(|m| m.is_cased_only()))
+            .expect("bundled en lexicon should contain a FLAG_CASED_ONLY name");
+        let c_lower = CString::new(cased_sample).unwrap();
+        let mut chars = cased_sample.chars();
+        let title: String = chars
+            .next()
+            .unwrap()
+            .to_uppercase()
+            .chain(chars)
+            .collect();
+        let c_title = CString::new(title).unwrap();
+        assert!(
+            !unsafe { smartkey_engine_is_english_word(eng, c_lower.as_ptr(), &mut freq) },
+            "lowercase FLAG_CASED_ONLY word {cased_sample:?} must be rejected"
+        );
+        assert!(
+            unsafe { smartkey_engine_is_english_word(eng, c_title.as_ptr(), &mut freq) },
+            "TitleCase FLAG_CASED_ONLY word {cased_sample:?} must be accepted"
+        );
+
+        unsafe {
+            smartkey_session_free(sess);
+            smartkey_engine_free(eng);
+        }
+    }
+
+    #[test]
+    fn static_mode_cstr_maps_editing_prev_pair() {
+        let mode = unsafe { CStr::from_ptr(static_mode_cstr("EditingPrevPair")) }
+            .to_str()
+            .unwrap();
+        assert_eq!(mode, "EditingPrevPair");
+    }
+
+    #[cfg(feature = "bundled-en")]
+    #[test]
+    fn is_english_word_ignores_other_language_personal_dict_when_active_lang_changes() {
+        let mut store = RuleStore::in_memory(Preset::Balanced);
+        store
+            .add_user_personal_word(&smartkey_core::LangId("es".to_string()), "palabrita")
+            .unwrap();
+        let mut eng = Box::new(SmartKeyEngineHandle {
+            inner: SmartKeyEngine::new_bundled(store).unwrap(),
+            poisoned: false,
+            _not_send_sync: std::marker::PhantomData,
+        });
+        let sess = smartkey_session_new();
+        let c_es = CString::new("es").unwrap();
+        let c_word = CString::new("palabrita").unwrap();
+        unsafe {
+            smartkey_session_set_lang(sess, c_es.as_ptr());
+            let mut action = std::mem::MaybeUninit::<SmartKeyAction>::zeroed();
+            smartkey_session_process_key(
+                sess,
+                eng.as_mut(),
+                SMARTKEY_KEY_CHAR,
+                b' ' as u32,
+                100,
+                action.as_mut_ptr(),
+            );
+            assert!(
+                !smartkey_engine_is_english_word(eng.as_mut(), c_word.as_ptr(), ptr::null_mut()),
+                "es personal_dict word must not leak into smartkey_engine_is_english_word"
+            );
+            smartkey_session_free(sess);
+        }
+    }
+
+    #[test]
+    fn engine_constructors_validate_lexicon_slice_and_dict_dirs_utf8() {
+        let dummy = [0u8; 4];
+        unsafe {
+            assert!(smartkey_engine_new_with_lexicon_bytes(
+                dummy.as_ptr(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                SMARTKEY_PRESET_BALANCED,
+            )
+            .is_null());
+            assert!(smartkey_engine_new_with_lexicon_bytes(
+                ptr::null(),
+                4,
+                ptr::null(),
+                ptr::null(),
+                SMARTKEY_PRESET_BALANCED,
+            )
+            .is_null());
+            let ok_eng = smartkey_engine_new_with_lexicon_bytes(
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                SMARTKEY_PRESET_BALANCED,
+            );
+            assert!(!ok_eng.is_null());
+            smartkey_engine_free(ok_eng);
+
+            let bad_utf8 = b"\xff\0";
+            assert!(smartkey_engine_new_with_dict_dirs(
+                bad_utf8.as_ptr() as *const c_char,
+                ptr::null(),
+                ptr::null(),
+                SMARTKEY_PRESET_BALANCED,
+            )
+            .is_null());
+
+            let empty_dirs = smartkey_engine_new_with_dict_dirs(
+                c"".as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SMARTKEY_PRESET_BALANCED,
+            );
+            assert!(!empty_dirs.is_null());
+            smartkey_engine_free(empty_dirs);
+        }
     }
 }

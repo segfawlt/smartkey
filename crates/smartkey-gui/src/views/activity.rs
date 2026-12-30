@@ -21,7 +21,7 @@ fn filter_label(f: ActivityFilter) -> &'static str {
     match f {
         ActivityFilter::All => "Typing",
         ActivityFilter::Fixes => "Fixes",
-        ActivityFilter::ByHand => "Reverted",
+        ActivityFilter::ByHand => "By hand",
         ActivityFilter::Missed => "Missed",
         ActivityFilter::Apps => "Apps",
     }
@@ -108,7 +108,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
     } else {
         let mut items = column![].spacing(2);
         for &idx in &app.activity_view {
-            let r = &s.activity[idx];
+            let Some(r) = s.activity.get(idx) else {
+                continue;
+            };
             let selected = app.activity_selected == Some(idx);
             let age = if r.ts_ms == 0 {
                 "—".to_string()
@@ -131,6 +133,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
             }
             if r.lang != "en" && r.lang != "-" {
                 meta.push_str(&format!(" [{}]", r.lang));
+            }
+            if !r.note.is_empty() {
+                meta.push_str(&format!(" · {}", r.note));
             }
 
             let content = column![
@@ -162,7 +167,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         )
     };
 
-    let detail = view_detail(app);
+    let detail = view_detail(app, now);
 
     column![
         header,
@@ -193,7 +198,7 @@ fn view_split_grid(app: &App, now: u64) -> Element<'_, Message> {
             .activity_view
             .iter()
             .copied()
-            .filter(|&i| ActivityPane::classify(&s.activity[i]) == Some(pane))
+            .filter(|&i| s.activity.get(i).and_then(ActivityPane::classify) == Some(pane))
             .collect();
 
         let pane_header = button(
@@ -222,7 +227,9 @@ fn view_split_grid(app: &App, now: u64) -> Element<'_, Message> {
         } else {
             let mut items = column![].spacing(2);
             for &idx in &rows {
-                let r = &s.activity[idx];
+                let Some(r) = s.activity.get(idx) else {
+                    continue;
+                };
                 let selected = app.activity_selected == Some(idx);
                 let age = if r.ts_ms == 0 {
                     "—".to_string()
@@ -297,7 +304,7 @@ fn view_split_grid(app: &App, now: u64) -> Element<'_, Message> {
     container(grid).width(Fill).height(Fill).padding(10).into()
 }
 
-fn view_detail(app: &App) -> Element<'_, Message> {
+fn view_detail(app: &App, now: u64) -> Element<'_, Message> {
     let p = &app.palette;
     let s = &app.snapshot;
     let Some(row_data) = app.activity_selected.and_then(|idx| s.activity.get(idx)) else {
@@ -320,12 +327,21 @@ fn view_detail(app: &App) -> Element<'_, Message> {
     }
 
     let mut meta_rows = column![].spacing(5);
+    if row_data.ts_ms > 0 {
+        meta_rows = meta_rows.push(kv_row(
+            p,
+            "When",
+            &format!("{} ago", format_age_ago(now, row_data.ts_ms)),
+        ));
+    }
     if let Some(app_name) = &row_data.app {
         if !app_name.is_empty() {
             meta_rows = meta_rows.push(kv_row(p, "App", app_name));
         }
     }
-    meta_rows = meta_rows.push(kv_row(p, "Language", &row_data.lang));
+    if !row_data.lang.is_empty() && row_data.lang != "-" {
+        meta_rows = meta_rows.push(kv_row(p, "Language", &row_data.lang));
+    }
     if row_data.repeat > 1 {
         meta_rows = meta_rows.push(kv_row(p, "Count", &format!("×{}", row_data.repeat)));
     }

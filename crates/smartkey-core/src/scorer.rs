@@ -160,14 +160,24 @@ pub fn allows_personal_proper_case(
     if !candidate_cased.chars().any(char::is_uppercase) {
         return false;
     }
-    if chars.any(char::is_uppercase) || (!first.is_ascii() && first.is_uppercase()) {
+    if chars.any(char::is_uppercase) {
         return true;
     }
     match lexicon {
         None => true,
         Some(lex) => {
-            !lex.contains_any_variant_or_elided(lower_word)
-                || lex.lookup_word(lower_word).is_some_and(|m| m.is_tech())
+            if lex.header().lang == "vi" && !first.is_ascii() && first.is_uppercase() {
+                return true;
+            }
+            let norm: std::borrow::Cow<'_, str> =
+                if lower_word.contains('’') || lower_word.contains('‘') {
+                    std::borrow::Cow::Owned(lower_word.replace(['’', '‘'], "'"))
+                } else {
+                    std::borrow::Cow::Borrowed(lower_word)
+                };
+            let q = norm.as_ref();
+            !lex.contains_any_variant_or_elided(q)
+                || lex.lookup_word(q).is_some_and(|m| m.is_tech())
         }
     }
 }
@@ -365,6 +375,9 @@ impl LatinScorer {
         config: &ScorerConfig,
         rules: &dyn UserRuleView,
     ) -> Option<(String, f32, f32)> {
+        if self.lexicon.header().lang != "en" {
+            return None;
+        }
         let core_lower = token
             .trim_matches(|c: char| !c.is_alphabetic() && c != '\'' && c != '’')
             .to_lowercase();
@@ -374,11 +387,18 @@ impl LatinScorer {
         if core_lower.chars().count() < 2 || prev_lower.is_empty() {
             return None;
         }
-        let core_norm: std::borrow::Cow<'_, str> = if core_lower.contains('’') {
-            std::borrow::Cow::Owned(core_lower.replace('’', "'"))
-        } else {
-            std::borrow::Cow::Borrowed(core_lower.as_str())
-        };
+        let core_norm: std::borrow::Cow<'_, str> =
+            if core_lower.contains('’') || core_lower.contains('‘') {
+                std::borrow::Cow::Owned(core_lower.replace(['’', '‘'], "'"))
+            } else {
+                std::borrow::Cow::Borrowed(core_lower.as_str())
+            };
+        let prev_norm: std::borrow::Cow<'_, str> =
+            if prev_lower.contains('’') || prev_lower.contains('‘') {
+                std::borrow::Cow::Owned(prev_lower.replace(['’', '‘'], "'"))
+            } else {
+                std::borrow::Cow::Borrowed(prev_lower.as_str())
+            };
 
         let mut cands = [""; MAX_SCORE_CANDIDATES];
         let mut cand_bgs = [0.0f32; MAX_SCORE_CANDIDATES];
@@ -409,14 +429,16 @@ impl LatinScorer {
                 continue;
             }
             cands[cand_len] = mapped;
-            cand_bgs[cand_len] = self.lexicon.bigram_score(&prev_lower, mapped);
+            cand_bgs[cand_len] = self.lexicon.bigram_score(prev_norm.as_ref(), mapped);
             cand_len += 1;
         }
         if cand_len == 0 {
             return None;
         }
 
-        let typed_bg = self.lexicon.bigram_score(&prev_lower, core_norm.as_ref());
+        let typed_bg = self
+            .lexicon
+            .bigram_score(prev_norm.as_ref(), core_norm.as_ref());
         let neural_scores = self.active_neural_model().map(|nm| {
             let fallback = [prev];
             let eff_ctx = if !recent_context.is_empty() {
@@ -553,21 +575,30 @@ impl LatinScorer {
 
         // Step 0: User snippets match raw trigger before casing/bypass rules if alphabetic
         if let Some(snip) = rules.lookup_snippet(token) {
+            if snip != token {
+                return (
+                    EvalOutcome::Autocorrect {
+                        replacement: snip.to_string(),
+                        kind: MatchKind::UserSnippet,
+                        score: 10.0,
+                        margin: 10.0,
+                    },
+                    vec![Candidate {
+                        replacement: snip.to_string(),
+                        score: 10.0,
+                        edit_cost: 0.0,
+                        freq: 255,
+                        bigram_boost: 0.0,
+                        kind: MatchKind::UserSnippet,
+                    }],
+                );
+            }
             return (
-                EvalOutcome::Autocorrect {
-                    replacement: snip.to_string(),
-                    kind: MatchKind::UserSnippet,
-                    score: 10.0,
-                    margin: 10.0,
+                EvalOutcome::Unchanged {
+                    reason: MatchKind::ValidWord,
+                    do_not_learn: true,
                 },
-                vec![Candidate {
-                    replacement: snip.to_string(),
-                    score: 10.0,
-                    edit_cost: 0.0,
-                    freq: 255,
-                    bigram_boost: 0.0,
-                    kind: MatchKind::UserSnippet,
-                }],
+                Vec::new(),
             );
         }
 
@@ -650,8 +681,28 @@ impl LatinScorer {
         let cap_initial = user_title_case || sentence_cap;
         let explicit_title_case = user_title_case && !ctx.at_sentence_start;
         let core_lower = core.to_lowercase();
+        let core_apos_norm: std::borrow::Cow<'_, str> =
+            if core_lower.contains('’') || core_lower.contains('‘') {
+                std::borrow::Cow::Owned(core_lower.replace(['’', '‘'], "'"))
+            } else {
+                std::borrow::Cow::Borrowed(&core_lower)
+            };
         let prev_lower = ctx.prev_word.map(|p| p.to_lowercase());
         let prev2_lower = ctx.prev2_word.map(|p| p.to_lowercase());
+        let prev_fst = prev_lower.as_deref().map(|p| {
+            if p.contains('’') || p.contains('‘') {
+                std::borrow::Cow::Owned(p.replace(['’', '‘'], "'"))
+            } else {
+                std::borrow::Cow::Borrowed(p)
+            }
+        });
+        let prev2_fst = prev2_lower.as_deref().map(|p| {
+            if p.contains('’') || p.contains('‘') {
+                std::borrow::Cow::Owned(p.replace(['’', '‘'], "'"))
+            } else {
+                std::borrow::Cow::Borrowed(p)
+            }
+        });
 
         let format_rule_target = |target: &str| -> String {
             if target.chars().any(char::is_uppercase) {
@@ -666,6 +717,15 @@ impl LatinScorer {
             if let Some(target) = rules.lookup_context_rule(prev, &core_lower) {
                 if !rules.is_pair_blocked(&core_lower, &target.to_lowercase()) {
                     let rep = format_rule_target(target);
+                    if rep == token {
+                        return (
+                            EvalOutcome::Unchanged {
+                                reason: MatchKind::ValidWord,
+                                do_not_learn: true,
+                            },
+                            Vec::new(),
+                        );
+                    }
                     return (
                         EvalOutcome::Autocorrect {
                             replacement: rep.clone(),
@@ -689,6 +749,15 @@ impl LatinScorer {
         if let Some(target) = rules.lookup_correction(&core_lower) {
             if !rules.is_pair_blocked(&core_lower, &target.to_lowercase()) {
                 let rep = format_rule_target(target);
+                if rep == token {
+                    return (
+                        EvalOutcome::Unchanged {
+                            reason: MatchKind::ValidWord,
+                            do_not_learn: true,
+                        },
+                        Vec::new(),
+                    );
+                }
                 return (
                     EvalOutcome::Autocorrect {
                         replacement: rep.clone(),
@@ -755,15 +824,17 @@ impl LatinScorer {
             );
         }
 
-        // Step 2b: Transposed apostrophes (`do'nt -> don't`, `does'nt -> doesn't`)
-        if core_lower.contains('\'') && !is_mixed_case_word {
+        // Step 2b: Transposed apostrophes (`do'nt -> don't`, `does'nt -> doesn't`, `do’nt -> don't`)
+        if core_apos_norm.contains('\'') && !is_mixed_case_word {
             for r in lang_rules
                 .replacements
                 .iter()
                 .filter(|r| r.kind == ReplacementKind::TransposedApostrophe)
             {
-                if core_lower == r.typed
-                    && !rules.is_pair_blocked(&core_lower, &r.fix.to_lowercase())
+                if core_apos_norm.as_ref() == r.typed
+                    && !rules.is_pair_blocked(&core_apos_norm, &r.fix.to_lowercase())
+                    && (core_apos_norm.as_ref() == core_lower
+                        || !rules.is_pair_blocked(&core_lower, &r.fix.to_lowercase()))
                 {
                     let rep = wrap(&project_case(&r.fix, cap_initial));
                     return (
@@ -788,12 +859,30 @@ impl LatinScorer {
 
         // Step 3: Personal dictionary / undo shield check BEFORE contractions so user shields win!
         let in_personal = rules.is_personal_word(&core_lower);
-        if in_personal || rules.is_undo_shielded(&core_lower) {
+        let is_pinned = rules.is_pinned(&core_lower);
+        let undo_shielded = rules.is_undo_shielded(&core_lower);
+        let pinned_proper_override = !in_personal
+            && undo_shielded
+            && is_pinned
+            && config.fix_proper_nouns
+            && self.lexicon.lookup_proper_noun(&core_lower).is_some();
+        if in_personal || (undo_shielded && !pinned_proper_override) {
             if shift_slip_fixed {
-                let canon_or_core = rules
-                    .lookup_personal_canonical(&core_lower)
-                    .filter(|c| c.chars().any(char::is_uppercase))
-                    .unwrap_or(&core);
+                let canon_or_core = if in_personal
+                    && (is_pinned || !undo_shielded)
+                    && config.fix_proper_nouns
+                {
+                    rules
+                        .lookup_personal_canonical(&core_lower)
+                        .filter(|c| {
+                            c.chars().any(char::is_uppercase)
+                                && (is_pinned
+                                    || !rules.is_pair_blocked(&core_lower, &c.to_lowercase()))
+                        })
+                        .unwrap_or(&core)
+                } else {
+                    &core
+                };
                 let rep = wrap(canon_or_core);
                 if rep != token {
                     return (
@@ -807,13 +896,14 @@ impl LatinScorer {
                     );
                 }
             }
-            if in_personal && !rules.is_undo_shielded(&core_lower) && config.fix_proper_nouns {
+            if in_personal && (is_pinned || !undo_shielded) && config.fix_proper_nouns {
                 if let Some(canon) = rules.lookup_personal_canonical(&core_lower) {
                     if canon.chars().any(char::is_uppercase)
                         && core != canon
-                        && (rules.is_pinned(&core_lower)
+                        && (is_pinned
                             || allows_personal_proper_case(Some(&self.lexicon), &core_lower, canon))
-                        && !rules.is_pair_blocked(&core_lower, &canon.to_lowercase())
+                        && (is_pinned
+                            || !rules.is_pair_blocked(&core_lower, &canon.to_lowercase()))
                     {
                         let rep = wrap(canon);
                         if rep != token {
@@ -835,6 +925,26 @@ impl LatinScorer {
                             );
                         }
                     }
+                }
+            }
+            if in_personal
+                && !undo_shielded
+                && !is_mixed_case_word
+                && sentence_cap
+                && !user_title_case
+                && !rules.is_pair_blocked(&core_lower, &core_lower)
+            {
+                let rep = wrap(&project_case(&core, true));
+                if rep != token {
+                    return (
+                        EvalOutcome::Autocorrect {
+                            replacement: rep,
+                            kind: MatchKind::ShiftSlip,
+                            score: 3.5,
+                            margin: 3.5,
+                        },
+                        Vec::new(),
+                    );
                 }
             }
             let allow_personal_case_upgrade = in_personal
@@ -899,10 +1009,21 @@ impl LatinScorer {
                 .iter()
                 .filter(|r| r.kind == ReplacementKind::Contraction)
             {
-                if core_lower == r.typed {
+                if core_apos_norm.as_ref() == r.typed {
+                    let raw_fix: std::borrow::Cow<'_, str> =
+                        if core_lower.contains('’') && !core_lower.contains('\'') && r.fix.contains('\'')
+                        {
+                            std::borrow::Cow::Owned(r.fix.replace('\'', "’"))
+                        } else {
+                            std::borrow::Cow::Borrowed(&r.fix)
+                        };
                     let exp_lower = r.fix.to_lowercase();
-                    if !rules.is_pair_blocked(&core_lower, &exp_lower) {
-                        let projected = project_case(&r.fix, cap_initial);
+                    let raw_fix_lower = raw_fix.to_lowercase();
+                    if !rules.is_pair_blocked(&core_apos_norm, &exp_lower)
+                        && !rules.is_pair_blocked(&core_lower, &exp_lower)
+                        && !rules.is_pair_blocked(&core_lower, &raw_fix_lower)
+                    {
+                        let projected = project_case(&raw_fix, cap_initial);
                         let rep = if leading_quotes.is_empty()
                             && !trailing_quotes.is_empty()
                             && r.fix.contains('\'')
@@ -1078,7 +1199,7 @@ impl LatinScorer {
                     }
                 }
             }
-            if sentence_cap && !user_title_case {
+            if sentence_cap && !user_title_case && !rules.is_pair_blocked(&core_lower, &core_lower) {
                 let rep = wrap(&project_case(&core, true));
                 if rep != token {
                     return (
@@ -1106,30 +1227,184 @@ impl LatinScorer {
             );
         }
 
-        // Check normalized apostrophe lookup (`that's` after `THat's` normalization)
-        if core_lower.contains('’') {
-            let ascii_apos = core_lower.replace('’', "'");
-            if self.lexicon.contains_valid(&ascii_apos, config.dialect) {
-                if shift_slip_fixed {
-                    let rep = wrap(&core);
+        // Check normalized apostrophe lookup (`that’s`, `don’t`, `i’m`, `l‘arbre` after curly normalization)
+        if (core_lower.contains('’') || core_lower.contains('‘'))
+            && self
+                .lexicon
+                .contains_valid_or_elided(&core_apos_norm, config.dialect)
+        {
+            let word_meta = self.lexicon.lookup_word(&core_apos_norm);
+                let is_ambiguous_proper = word_meta.is_some_and(|m| m.is_ambiguous_proper());
+                let format_apos_proper = |proper: &str| {
+                    if core.contains('’') {
+                        proper.replace('\'', "’")
+                    } else if core.contains('‘') {
+                        proper.replace('\'', "‘")
+                    } else {
+                        proper.to_string()
+                    }
+                };
+                if word_meta.is_some_and(|m| m.is_cased_only())
+                    && !user_title_case
+                    && !rules.is_recent_word(&core_apos_norm)
+                {
+                    if config.enable_contractions
+                        && core_apos_norm.starts_with("i'")
+                        && !rules.is_pair_blocked(&core_apos_norm, &core_apos_norm)
+                        && !rules.is_pair_blocked(&core_lower, &core_lower)
+                    {
+                        let rep = wrap(&project_case(&core, true));
+                        if rep != token {
+                            return (
+                                EvalOutcome::Autocorrect {
+                                    replacement: rep.clone(),
+                                    kind: MatchKind::Contraction,
+                                    score: 4.5,
+                                    margin: 4.5,
+                                },
+                                vec![Candidate {
+                                    replacement: rep,
+                                    score: 4.5,
+                                    edit_cost: 0.2,
+                                    freq: 220,
+                                    bigram_boost: 0.0,
+                                    kind: MatchKind::Contraction,
+                                }],
+                            );
+                        }
+                    }
+                    if config.fix_proper_nouns && !shift_slip_fixed && !is_ambiguous_proper {
+                        if let Some(proper) = self.lexicon.lookup_proper_noun(&core_apos_norm) {
+                            let proper_fmt = format_apos_proper(proper);
+                            if core != proper_fmt
+                                && (rules.is_pinned(&core_apos_norm)
+                                    || rules.is_pinned(&core_lower)
+                                    || (!rules.is_pair_blocked(
+                                        &core_apos_norm,
+                                        &proper.to_lowercase(),
+                                    ) && !rules.is_pair_blocked(
+                                        &core_lower,
+                                        &proper_fmt.to_lowercase(),
+                                    )))
+                            {
+                                let rep = wrap(&proper_fmt);
+                                if rep != token {
+                                    return (
+                                        EvalOutcome::Autocorrect {
+                                            replacement: rep.clone(),
+                                            kind: MatchKind::ProperNoun,
+                                            score: 4.5,
+                                            margin: 4.5,
+                                        },
+                                        vec![Candidate {
+                                            replacement: rep,
+                                            score: 4.5,
+                                            edit_cost: 0.2,
+                                            freq: 200,
+                                            bigram_boost: 0.0,
+                                            kind: MatchKind::ProperNoun,
+                                        }],
+                                    );
+                                }
+                            }
+                        }
+                    }
                     return (
-                        EvalOutcome::Autocorrect {
-                            replacement: rep,
-                            kind: MatchKind::ShiftSlip,
-                            score: 4.0,
-                            margin: 4.0,
+                        EvalOutcome::Unchanged {
+                            reason: MatchKind::ValidWord,
+                            do_not_learn: true,
                         },
                         Vec::new(),
                     );
                 }
+
+                if shift_slip_fixed {
+                    let rep = wrap(&core);
+                    if rep != token {
+                        return (
+                            EvalOutcome::Autocorrect {
+                                replacement: rep.clone(),
+                                kind: MatchKind::ShiftSlip,
+                                score: 4.0,
+                                margin: 4.0,
+                            },
+                            vec![Candidate {
+                                replacement: rep,
+                                score: 4.0,
+                                edit_cost: 0.2,
+                                freq: 180,
+                                bigram_boost: 0.0,
+                                kind: MatchKind::ShiftSlip,
+                            }],
+                        );
+                    }
+                }
+                if config.fix_proper_nouns && !shift_slip_fixed && !is_ambiguous_proper {
+                    if let Some(proper) = self.lexicon.lookup_proper_noun(&core_apos_norm) {
+                        let proper_fmt = format_apos_proper(proper);
+                        if core != proper_fmt
+                            && (rules.is_pinned(&core_apos_norm)
+                                || rules.is_pinned(&core_lower)
+                                || (!rules
+                                    .is_pair_blocked(&core_apos_norm, &proper.to_lowercase())
+                                    && !rules.is_pair_blocked(
+                                        &core_lower,
+                                        &proper_fmt.to_lowercase(),
+                                    )))
+                        {
+                            let rep = wrap(&proper_fmt);
+                            if rep != token {
+                                return (
+                                    EvalOutcome::Autocorrect {
+                                        replacement: rep.clone(),
+                                        kind: MatchKind::ProperNoun,
+                                        score: 4.5,
+                                        margin: 4.5,
+                                    },
+                                    vec![Candidate {
+                                        replacement: rep,
+                                        score: 4.5,
+                                        edit_cost: 0.2,
+                                        freq: 200,
+                                        bigram_boost: 0.0,
+                                        kind: MatchKind::ProperNoun,
+                                    }],
+                                );
+                            }
+                        }
+                    }
+                }
+                if sentence_cap
+                    && !user_title_case
+                    && !rules.is_pair_blocked(&core_apos_norm, &core_apos_norm)
+                    && !rules.is_pair_blocked(&core_lower, &core_lower)
+                {
+                    let rep = wrap(&project_case(&core, true));
+                    if rep != token {
+                        return (
+                            EvalOutcome::Autocorrect {
+                                replacement: rep,
+                                kind: MatchKind::ShiftSlip,
+                                score: 3.5,
+                                margin: 3.5,
+                            },
+                            Vec::new(),
+                        );
+                    }
+                }
+                let allow_title_case_learn = explicit_title_case
+                    && !shift_slip_fixed
+                    && !in_personal
+                    && (is_ambiguous_proper
+                        || self.lexicon.lookup_proper_noun(&core_apos_norm).is_none())
+                    && word_meta.is_some_and(|m| m.is_tech());
                 return (
                     EvalOutcome::Unchanged {
                         reason: MatchKind::ValidWord,
-                        do_not_learn: true,
+                        do_not_learn: !allow_title_case_learn,
                     },
                     Vec::new(),
                 );
-            }
         }
 
         // Step 5: Non-Word Decoder
@@ -1171,33 +1446,45 @@ impl LatinScorer {
         let mut pool: HashMap<String, PooledEntry> = HashMap::new();
 
         let push_candidate = |pool: &mut HashMap<String, PooledEntry>,
-                              cand_lower: &str,
+                              cand_raw: &str,
                               freq: u8,
                               bonus: f32,
                               kind: MatchKind,
                               custom_cost: Option<f32>| {
-            if cand_lower == core_lower || rules.is_pair_blocked(&core_lower, cand_lower) {
+            let cand_has_upper = cand_raw.chars().any(char::is_uppercase);
+            let cand_norm: std::borrow::Cow<'_, str> = if cand_has_upper {
+                std::borrow::Cow::Owned(cand_raw.to_lowercase())
+            } else {
+                std::borrow::Cow::Borrowed(cand_raw)
+            };
+            let cand_lower = cand_norm.as_ref();
+            if cand_lower == core_lower
+                || cand_lower == core_apos_norm.as_ref()
+                || rules.is_pair_blocked(&core_lower, cand_lower)
+                || (core_apos_norm.as_ref() != core_lower
+                    && rules.is_pair_blocked(&core_apos_norm, cand_lower))
+            {
                 return;
             }
             // Keep true raw motor distance for SmashRescue even when `edit_cost` is scramble-clamped.
             let (edit_cost, raw_edit_cost) = match (kind, custom_cost) {
                 (MatchKind::SmashRescue, Some(damped)) => {
-                    (damped, weighted_keyboard_cost(&core_lower, cand_lower))
+                    (damped, weighted_keyboard_cost(&core_apos_norm, cand_lower))
                 }
                 (_, Some(c)) => (c, c),
                 (_, None) => {
-                    let c = weighted_keyboard_cost(&core_lower, cand_lower);
+                    let c = weighted_keyboard_cost(&core_apos_norm, cand_lower);
                     (c, c)
                 }
             };
-            let bg = match prev_lower.as_deref() {
+            let bg = match prev_fst.as_deref() {
                 Some(p) => {
                     let first_word = cand_lower.split(' ').next().unwrap_or(cand_lower);
                     self.lexicon.bigram_score(p, first_word)
                 }
                 None => 0.0,
             };
-            let tg = match (prev2_lower.as_deref(), prev_lower.as_deref()) {
+            let tg = match (prev2_fst.as_deref(), prev_fst.as_deref()) {
                 (Some(p2), Some(p1)) => {
                     let first_word = cand_lower.split(' ').next().unwrap_or(cand_lower);
                     self.lexicon.trigram_score(p2, p1, first_word)
@@ -1238,9 +1525,13 @@ impl LatinScorer {
             let formatted = if let Some(canon) = rules.lookup_personal_canonical(cand_lower) {
                 if canon.chars().any(char::is_uppercase) {
                     wrap(canon)
+                } else if cand_has_upper {
+                    wrap(&project_case(cand_raw, cap_initial))
                 } else {
                     wrap(&project_case(cand_lower, cap_initial))
                 }
+            } else if cand_has_upper {
+                wrap(&project_case(cand_raw, cap_initial))
             } else {
                 wrap(&project_case(cand_lower, cap_initial))
             };
@@ -1289,7 +1580,7 @@ impl LatinScorer {
         // 5a. Curated human keyboard smashes (`crate-ci/typos` `95,924` pairs)
         let mut single_curated_hit = false;
         let mut any_curated_cooldown = false;
-        if let Some(targets) = self.lexicon.lookup_known_typos(&core_lower) {
+        if let Some(targets) = self.lexicon.lookup_known_typos(&core_apos_norm) {
             let raw_targets: Vec<&str> = targets.collect();
             single_curated_hit = raw_targets.len() == 1;
             for (rank_idx, raw_t) in raw_targets.iter().copied().enumerate() {
@@ -1304,7 +1595,9 @@ impl LatinScorer {
                 if freq == 0 {
                     continue;
                 }
-                let has_cooldown = rules.pair_cooldown_penalty(&core_lower, mapped) < 0.0;
+                let has_cooldown = rules.pair_cooldown_penalty(&core_lower, mapped) < 0.0
+                    || (core_apos_norm.as_ref() != core_lower
+                        && rules.pair_cooldown_penalty(&core_apos_norm, mapped) < 0.0);
                 if has_cooldown {
                     any_curated_cooldown = true;
                 }
@@ -1353,7 +1646,7 @@ impl LatinScorer {
 
         // 5b. Mechanical switch chatter / key-bounce pre-filter (`thhe -> the`, `reallly -> really`, `wword -> word`)
         if char_len >= 3 && !skip_heavy_dfa {
-            for collapsed in generate_chatter_collapses(&core_lower) {
+            for collapsed in generate_chatter_collapses(&core_apos_norm) {
                 let mapped = self.lexicon.map_dialect(&collapsed, config.dialect);
                 if let Some(meta) = self.lexicon.lookup_word(mapped) {
                     if !meta.is_offensive() && self.lexicon.is_valid_meta(meta, config.dialect) {
@@ -1394,9 +1687,15 @@ impl LatinScorer {
             && core_lower.is_ascii()
             && (4..=14).contains(&char_len)
         {
-            self.collect_space_splits(&core_lower, config, rules, &mut |c, f, b, k, cost| {
-                push_candidate(&mut pool, c, f, b, k, cost);
-            });
+            self.collect_space_splits(
+                &core_lower,
+                explicit_title_case,
+                config,
+                rules,
+                &mut |c, f, b, k, cost| {
+                    push_candidate(&mut pool, c, f, b, k, cost);
+                },
+            );
         }
 
         // 5d. Two-stage Damerau–Levenshtein FST search:
@@ -1406,7 +1705,7 @@ impl LatinScorer {
             let run_stage = |dist: u8, pool: &mut HashMap<String, PooledEntry>| {
                 let mut fuzzy_hits = Vec::new();
                 self.lexicon
-                    .search_fuzzy(&core_lower, dist, &mut fuzzy_hits);
+                    .search_fuzzy(&core_apos_norm, dist, &mut fuzzy_hits);
                 for (w, meta) in fuzzy_hits {
                     if meta.is_offensive() || !self.lexicon.is_valid_meta(meta, config.dialect) {
                         continue;
@@ -1417,6 +1716,11 @@ impl LatinScorer {
                     } else {
                         self.lexicon.lookup_word(mapped)
                     };
+                    if mapped_meta.is_some_and(|m| {
+                        m.is_offensive() || !self.lexicon.is_valid_meta(m, config.dialect)
+                    }) {
+                        continue;
+                    }
                     if mapped_meta.is_some_and(|m| m.is_cased_only())
                         && !explicit_title_case
                         && !rules.is_recent_word(mapped)
@@ -1446,8 +1750,8 @@ impl LatinScorer {
                         continue;
                     }
                     if char_len <= 4 {
-                        let cost = weighted_keyboard_cost(&core_lower, mapped);
-                        let bg = prev_lower
+                        let cost = weighted_keyboard_cost(&core_apos_norm, mapped);
+                        let bg = prev_fst
                             .as_deref()
                             .map(|p| self.lexicon.bigram_score(p, mapped))
                             .unwrap_or(0.0);
@@ -1491,6 +1795,9 @@ impl LatinScorer {
                     continue;
                 }
                 let eb = entry.word.as_bytes();
+                if eb.is_empty() || q_bytes.is_empty() {
+                    continue;
+                }
                 let start_ok = eb[0] == q_bytes[0]
                     || (q_bytes.len() > 1 && eb[0] == q_bytes[1])
                     || (eb.len() > 1 && eb[1] == q_bytes[0]);
@@ -1579,9 +1886,14 @@ impl LatinScorer {
                 if plen < 3 || plen.abs_diff(char_len) > 2 {
                     continue;
                 }
-                let dl = damerau_levenshtein_chars(&core_lower, pword);
-                let overlap = if core_lower.is_ascii() && pword.is_ascii() {
-                    multiset_overlap(&core_lower, pword)
+                let pword_apos: std::borrow::Cow<'_, str> = if pword.contains(['’', '‘']) {
+                    std::borrow::Cow::Owned(pword.replace(['’', '‘'], "'"))
+                } else {
+                    std::borrow::Cow::Borrowed(pword)
+                };
+                let dl = damerau_levenshtein_chars(&core_apos_norm, pword_apos.as_ref());
+                let overlap = if core_apos_norm.is_ascii() && pword_apos.is_ascii() {
+                    multiset_overlap(&core_apos_norm, pword_apos.as_ref())
                 } else {
                     0.0
                 };
@@ -1595,7 +1907,7 @@ impl LatinScorer {
                 if dl > max_dl {
                     continue;
                 }
-                let cost = weighted_keyboard_cost(&core_lower, pword);
+                let cost = weighted_keyboard_cost(&core_apos_norm, pword_apos.as_ref());
                 if char_len == 3 && cost > 0.65 {
                     continue;
                 }
@@ -1630,6 +1942,12 @@ impl LatinScorer {
                             continue;
                         };
                         if meta.is_offensive() || !self.lexicon.is_valid_meta(meta, config.dialect) {
+                            continue;
+                        }
+                        if meta.is_cased_only()
+                            && !explicit_title_case
+                            && !rules.is_recent_word(tw)
+                        {
                             continue;
                         }
                         let dl = damerau_levenshtein_chars(&core_lower, tw);
@@ -1727,14 +2045,14 @@ impl LatinScorer {
                         }
                     }
                     if let Some(max_heur) = cap {
+                        let old_rescue = std::mem::take(&mut entry.rescue_bonus);
                         entry.cand.bigram_boost = 0.0;
                         entry.trigram_boost = 0.0;
                         entry.bg_term = 0.0;
                         entry.tg_term = 0.0;
-                        entry.rescue_bonus = 0.0;
                         entry.recency_term = 0.0;
                         entry.stem_dominated = true;
-                        entry.heuristic_base = (entry.heuristic_no_ctx).min(max_heur);
+                        entry.heuristic_base = (entry.heuristic_no_ctx - old_rescue).min(max_heur);
                         entry.cand.score = entry.heuristic_base
                             + entry.motor_term
                             + entry.trouble_term
@@ -1915,8 +2233,8 @@ impl LatinScorer {
                 let cand_char_len = entry.cand_lower.chars().count();
                 let len_diff = (char_len as i32 - cand_char_len as i32) as f32;
                 let abs_len_diff = len_diff.abs();
-                let overlap = if core_lower.is_ascii() && entry.cand_lower.is_ascii() {
-                    multiset_overlap(&core_lower, &entry.cand_lower)
+                let overlap = if core_apos_norm.is_ascii() && entry.cand_lower.is_ascii() {
+                    multiset_overlap(&core_apos_norm, &entry.cand_lower)
                 } else {
                     0.0
                 };
@@ -1930,7 +2248,8 @@ impl LatinScorer {
                 } else {
                     0.0
                 };
-                let dl_dist = damerau_levenshtein_chars(&core_lower, &entry.cand_lower).min(4) as f32;
+                let dl_dist =
+                    damerau_levenshtein_chars(&core_apos_norm, &entry.cand_lower).min(4) as f32;
                 let other_best_ctx = if pool_len <= 1 {
                     0.0
                 } else if k == &top1_ctx_key {
@@ -2055,6 +2374,7 @@ impl LatinScorer {
 
         struct RankedEntry {
             cand: Candidate,
+            cand_lower: String,
             trigram_boost: f32,
             neural_margin: f32,
             neural_prob: f32,
@@ -2064,6 +2384,7 @@ impl LatinScorer {
             .into_values()
             .map(|e| RankedEntry {
                 cand: e.cand,
+                cand_lower: e.cand_lower,
                 trigram_boost: e.trigram_boost,
                 neural_margin: e.damped_neural_margin,
                 neural_prob: e.damped_neural_prob,
@@ -2092,13 +2413,10 @@ impl LatinScorer {
                     MatchKind::FuzzyLexicon | MatchKind::SwitchChatter | MatchKind::SmashRescue
                 );
                 let is_unlocked = if requires_rare_unlock {
-                    let top_lower = top
-                        .replacement
-                        .trim_matches(|c: char| !c.is_alphabetic() && c != '\'' && c != '’')
-                        .to_lowercase();
+                    let top_lower = top_entry.cand_lower.as_str();
                     let top_is_tech = self
                         .lexicon
-                        .lookup_word(&top_lower)
+                        .lookup_word(top_lower)
                         .is_some_and(|m| m.is_tech());
                     let top_has_context = top.bigram_boost >= 0.35
                         || top_entry.trigram_boost >= 0.35
@@ -2107,9 +2425,9 @@ impl LatinScorer {
                             && top_entry.neural_margin >= 0.25);
                     top.freq >= RARE_FUZZY_MIN_FREQ
                         || top_is_tech
-                        || rules.is_recent_word(&top_lower)
-                        || rules.is_personal_word(&top_lower)
-                        || rules.trouble_word_boost(&top_lower) > 0.0
+                        || rules.is_recent_word(top_lower)
+                        || rules.is_personal_word(top_lower)
+                        || rules.trouble_word_boost(top_lower) > 0.0
                         || (top_has_context && margin >= RARE_CTX_MARGIN_T)
                 } else {
                     true
@@ -2160,6 +2478,7 @@ impl LatinScorer {
     fn collect_space_splits(
         &self,
         core_lower: &str,
+        explicit_title_case: bool,
         config: &ScorerConfig,
         rules: &dyn UserRuleView,
         push_candidate: &mut impl FnMut(&str, u8, f32, MatchKind, Option<f32>),
@@ -2210,6 +2529,14 @@ impl LatinScorer {
                 || !self.lexicon.is_valid_meta(m2, config.dialect)
                 || m1.is_offensive()
                 || m2.is_offensive()
+                || (m1.is_cased_only()
+                    && w1_contraction.is_none()
+                    && !(w1 == "i"
+                        && config.auto_capitalize_i
+                        && lang_rules.capitalize_standalone_i)
+                    && !explicit_title_case
+                    && !rules.is_recent_word(w1))
+                || (m2.is_cased_only() && !rules.is_recent_word(w2))
             {
                 continue;
             }
@@ -2273,7 +2600,7 @@ impl LatinScorer {
                     && f2 >= 125
                     && !m1.is_tech()
                     && (bg >= 0.12
-                        || habit_boost > 0.0
+                        || (habit_boost > 0.0 && self.lexicon.has_bigrams())
                         || matches!(
                             w1,
                             "the"
@@ -2327,6 +2654,20 @@ impl LatinScorer {
             else {
                 continue;
             };
+            if !self.lexicon.is_valid_meta(m1, config.dialect)
+                || !self.lexicon.is_valid_meta(m2, config.dialect)
+                || m1.is_offensive()
+                || m2.is_offensive()
+                || (m1.is_cased_only()
+                    && !(w1 == "i"
+                        && config.auto_capitalize_i
+                        && lang_rules.capitalize_standalone_i)
+                    && !explicit_title_case
+                    && !rules.is_recent_word(w1))
+                || (m2.is_cased_only() && !rules.is_recent_word(w2))
+            {
+                continue;
+            }
             let bg = self.lexicon.bigram_score_ids(m1.word_id, m2.word_id);
             if bg < 0.75 {
                 continue;
@@ -2335,7 +2676,15 @@ impl LatinScorer {
                 .lexicon
                 .effective_freq_meta(m1, config.dialect)
                 .min(self.lexicon.effective_freq_meta(m2, config.dialect));
-            let joined = format!("{w1} {w2}");
+            let w1_fmt = if w1 == "i"
+                && config.auto_capitalize_i
+                && lang_rules.capitalize_standalone_i
+            {
+                "I"
+            } else {
+                w1
+            };
+            let joined = format!("{w1_fmt} {w2}");
             push_candidate(
                 &joined,
                 min_f,
@@ -2478,6 +2827,8 @@ impl LatinScorer {
                     || m2.is_offensive()
                     || !self.lexicon.is_valid_meta(m1, config.dialect)
                     || !self.lexicon.is_valid_meta(m2, config.dialect)
+                    || (m1.is_cased_only() && !prev_was_title && !rules.is_recent_word(&w1))
+                    || (m2.is_cased_only() && !rules.is_recent_word(&w2))
                 {
                     continue;
                 }
@@ -2560,6 +2911,9 @@ impl LatinScorer {
                         if !meta.is_offensive()
                             && !meta.is_tech()
                             && self.lexicon.is_valid_meta(meta, config.dialect)
+                            && !(meta.is_cased_only()
+                                && !prev_was_title
+                                && !rules.is_recent_word(&merged))
                         {
                             let f = self.lexicon.effective_freq_meta(meta, config.dialect);
                             let one_char_side = p.len() == 1 || c.len() == 1;
@@ -2585,7 +2939,28 @@ impl LatinScorer {
                                 if score >= merge_thresh
                                     && best.as_ref().is_none_or(|b| score > b.score)
                                 {
-                                    let replacement = project_case(&merged, cap_first);
+                                    let replacement = if config.fix_proper_nouns
+                                        && !meta.is_ambiguous_proper()
+                                    {
+                                        if let Some(proper) =
+                                            self.lexicon.lookup_proper_noun(&merged)
+                                        {
+                                            if rules.is_pinned(&merged)
+                                                || !rules.is_pair_blocked(
+                                                    &merged,
+                                                    &proper.to_lowercase(),
+                                                )
+                                            {
+                                                proper.to_string()
+                                            } else {
+                                                project_case(&merged, cap_first)
+                                            }
+                                        } else {
+                                            project_case(&merged, cap_first)
+                                        }
+                                    } else {
+                                        project_case(&merged, cap_first)
+                                    };
                                     best = Some(SpaceShiftCandidate {
                                         replacement,
                                         habit: SpaceHabitKind::ExtraSpace,
@@ -3972,6 +4347,643 @@ mod tests {
         }
         if let EvalOutcome::Autocorrect { score, margin, .. } = exp.outcome {
             assert!(score.is_finite() && margin.is_finite());
+        }
+    }
+
+    #[cfg(feature = "bundled-en")]
+    #[test]
+    fn scorer_noop_self_rules_pinned_override_quoted_unlock_and_thumb_split_guards() {
+        use crate::lexicon::{FLAG_CASED_ONLY, FLAG_OFFENSIVE};
+
+        struct TestRules {
+            corrections: HashMap<String, String>,
+            context_rules: HashMap<(String, String), String>,
+            snippets: HashMap<String, String>,
+            personal: BTreeMap<String, String>,
+            shielded: BTreeSet<String>,
+            pinned: BTreeSet<String>,
+            blocked: BTreeSet<(String, String)>,
+            recent: BTreeSet<String>,
+        }
+        impl UserRuleView for TestRules {
+            fn lookup_snippet(&self, trigger: &str) -> Option<&str> {
+                self.snippets.get(trigger).map(String::as_str)
+            }
+            fn lookup_context_rule(&self, prev_lower: &str, typed_lower: &str) -> Option<&str> {
+                self.context_rules
+                    .get(&(prev_lower.to_string(), typed_lower.to_string()))
+                    .map(String::as_str)
+            }
+            fn lookup_correction(&self, typed_lower: &str) -> Option<&str> {
+                self.corrections.get(typed_lower).map(String::as_str)
+            }
+            fn is_personal_word(&self, lower_word: &str) -> bool {
+                self.personal.contains_key(lower_word)
+            }
+            fn lookup_personal_canonical(&self, lower_word: &str) -> Option<&str> {
+                self.personal.get(lower_word).map(String::as_str)
+            }
+            fn is_undo_shielded(&self, lower_word: &str) -> bool {
+                self.shielded.contains(lower_word)
+            }
+            fn is_pair_blocked(&self, typed_lower: &str, candidate_lower: &str) -> bool {
+                self.blocked
+                    .contains(&(typed_lower.to_string(), candidate_lower.to_string()))
+            }
+            fn is_pinned(&self, lower_word: &str) -> bool {
+                self.pinned.contains(lower_word)
+            }
+            fn is_recent_word(&self, lower_word: &str) -> bool {
+                self.recent.contains(lower_word)
+            }
+            fn recency_boost(&self, lower_word: &str) -> f32 {
+                if self.recent.contains(lower_word) {
+                    0.20
+                } else {
+                    0.0
+                }
+            }
+        }
+
+        let lex = build_synthetic_pack_with_extras(
+            &[
+                ("english", meta_en(180, 1)),
+                (
+                    "domixi",
+                    WordMeta {
+                        freq0: 60,
+                        freq1: 0,
+                        variant_mask: 0x01,
+                        flags: 0,
+                        word_id: 2,
+                    },
+                ),
+                (
+                    "in",
+                    WordMeta {
+                        freq0: 250,
+                        freq1: 250,
+                        variant_mask: 0x03,
+                        flags: 0,
+                        word_id: 3,
+                    },
+                ),
+                (
+                    "the",
+                    WordMeta {
+                        freq0: 250,
+                        freq1: 250,
+                        variant_mask: 0x03,
+                        flags: FLAG_OFFENSIVE,
+                        word_id: 4,
+                    },
+                ),
+                (
+                    "be",
+                    WordMeta {
+                        freq0: 240,
+                        freq1: 240,
+                        variant_mask: 0x03,
+                        flags: FLAG_CASED_ONLY,
+                        word_id: 5,
+                    },
+                ),
+            ],
+            &[],
+            &[],
+        );
+        // Also test with bundled English pack for proper noun & function words.
+        let bundled = LatinScorer::new_bundled().unwrap();
+        let cfg = ScorerConfig::default();
+
+        // (a) No-op self-replacement rules return Unchanged:
+        let rules_noop = TestRules {
+            corrections: [("github".to_string(), "GitHub".to_string())].into(),
+            context_rules: [((String::from("on"), String::from("github")), "GitHub".to_string())]
+                .into(),
+            snippets: [("ok".to_string(), "ok".to_string())].into(),
+            personal: BTreeMap::new(),
+            shielded: BTreeSet::new(),
+            pinned: BTreeSet::new(),
+            blocked: BTreeSet::new(),
+            recent: BTreeSet::new(),
+        };
+        assert_eq!(
+            bundled.evaluate("GitHub", &EvalContext::default(), &cfg, &rules_noop),
+            EvalOutcome::Unchanged {
+                reason: MatchKind::ValidWord,
+                do_not_learn: true,
+            }
+        );
+        assert_eq!(
+            bundled.evaluate(
+                "GitHub",
+                &EvalContext {
+                    prev_word: Some("on"),
+                    ..EvalContext::default()
+                },
+                &cfg,
+                &rules_noop
+            ),
+            EvalOutcome::Unchanged {
+                reason: MatchKind::ValidWord,
+                do_not_learn: true,
+            }
+        );
+        assert_eq!(
+            bundled.evaluate("ok", &EvalContext::default(), &cfg, &rules_noop),
+            EvalOutcome::Unchanged {
+                reason: MatchKind::ValidWord,
+                do_not_learn: true,
+            }
+        );
+
+        // (b) is_pinned overrides is_undo_shielded & blocklist for both curated proper nouns and personal_dict:
+        let rules_pinned = TestRules {
+            corrections: HashMap::new(),
+            context_rules: HashMap::new(),
+            snippets: HashMap::new(),
+            personal: BTreeMap::new(),
+            shielded: ["english".to_string()].into(),
+            pinned: ["english".to_string()].into(),
+            blocked: [("english".to_string(), "english".to_string())].into(),
+            recent: BTreeSet::new(),
+        };
+        assert!(matches!(
+            bundled.evaluate("english", &EvalContext::default(), &cfg, &rules_pinned),
+            EvalOutcome::Autocorrect {
+                ref replacement,
+                kind: MatchKind::ProperNoun,
+                ..
+            } if replacement == "English"
+        ));
+
+        let rules_pinned_personal = TestRules {
+            corrections: HashMap::new(),
+            context_rules: HashMap::new(),
+            snippets: HashMap::new(),
+            personal: [("mybrand".to_string(), "MyBrand".to_string())].into(),
+            shielded: ["mybrand".to_string()].into(),
+            pinned: ["mybrand".to_string()].into(),
+            blocked: [("mybrand".to_string(), "mybrand".to_string())].into(),
+            recent: BTreeSet::new(),
+        };
+        assert!(matches!(
+            bundled.evaluate("mybrand", &EvalContext::default(), &cfg, &rules_pinned_personal),
+            EvalOutcome::Autocorrect {
+                ref replacement,
+                kind: MatchKind::PersonalDict,
+                ..
+            } if replacement == "MyBrand"
+        ));
+
+        // (c) Single-quoted rare recent word unlocks properly (`'domixi'` <- `'doimxi'`):
+        let rare_scorer = LatinScorer::new(lex).with_reranker(MonotonicGbdt::neutral());
+        let rules_recent = TestRules {
+            corrections: HashMap::new(),
+            context_rules: HashMap::new(),
+            snippets: HashMap::new(),
+            personal: BTreeMap::new(),
+            shielded: BTreeSet::new(),
+            pinned: BTreeSet::new(),
+            blocked: BTreeSet::new(),
+            recent: ["domixi".to_string()].into(),
+        };
+        let quoted_exp = rare_scorer.explain("'doimxi'", &EvalContext::default(), &cfg, &rules_recent);
+        assert!(
+            matches!(
+                quoted_exp.outcome,
+                EvalOutcome::Autocorrect {
+                    ref replacement,
+                    kind: MatchKind::FuzzyLexicon,
+                    ..
+                } if replacement == "'domixi'"
+            ),
+            "quoted_exp={quoted_exp:?}"
+        );
+
+        // (d) Thumb-spacebar split rejects offensive and cased-only words on lowercase input:
+        let mut split_pool = Vec::new();
+        let rules_with_funcs = crate::lexicon::LanguageRules {
+            function_words: vec!["in".to_string(), "the".to_string(), "be".to_string()],
+            ..Default::default()
+        };
+        let split_lex = crate::lexicon::PackLexicon::from_owned_bytes(
+            crate::lexicon::serialize_skdict_v3(&crate::lexicon::SkdictV3Payload {
+                header: &crate::lexicon::PackHeader {
+                    lang: "en".to_string(),
+                    pack_version: [0, 4, 2],
+                    tier: crate::lexicon::PackTier::Data,
+                    variants: vec!["en_US".to_string(), "en_GB".to_string()],
+                    freq_slots: vec![0x01, 0x02],
+                    default_variant_idx: 0,
+                    feature_flags: 0,
+                },
+                words_fst: &{
+                    let mut mb = fst::MapBuilder::memory();
+                    mb.insert(
+                        b"be",
+                        WordMeta {
+                            freq0: 240,
+                            freq1: 240,
+                            variant_mask: 0x03,
+                            flags: FLAG_CASED_ONLY,
+                            word_id: 1,
+                        }
+                        .pack(),
+                    )
+                    .unwrap();
+                    mb.insert(
+                        b"in",
+                        WordMeta {
+                            freq0: 250,
+                            freq1: 250,
+                            variant_mask: 0x03,
+                            flags: 0,
+                            word_id: 2,
+                        }
+                        .pack(),
+                    )
+                    .unwrap();
+                    mb.insert(
+                        b"the",
+                        WordMeta {
+                            freq0: 250,
+                            freq1: 250,
+                            variant_mask: 0x03,
+                            flags: FLAG_OFFENSIVE,
+                            word_id: 3,
+                        }
+                        .pack(),
+                    )
+                    .unwrap();
+                    mb.into_inner().unwrap()
+                },
+                bigrams: &[
+                    (((2u32) << 16) | 3u32, 240u8),
+                    (((2u32) << 16) | 1u32, 240u8),
+                ]
+                .into_iter()
+                .collect(),
+                rules: Some(&rules_with_funcs),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let split_scorer = LatinScorer::new(split_lex);
+        split_scorer.collect_space_splits(
+            "inbthe",
+            false,
+            &cfg,
+            &EmptyUserRules,
+            &mut |c, _, _, _, _| split_pool.push(c.to_string()),
+        );
+        split_scorer.collect_space_splits(
+            "inbbe",
+            false,
+            &cfg,
+            &EmptyUserRules,
+            &mut |c, _, _, _, _| split_pool.push(c.to_string()),
+        );
+        assert!(split_pool.is_empty(), "expected offensive/cased-only thumb splits blocked, got {split_pool:?}");
+    }
+
+    #[cfg(feature = "bundled-en")]
+    #[test]
+    fn space_split_i_respects_lowercase_blocklist_and_curly_prev_apostrophe_scores_bigrams() {
+        struct BlockIam;
+        impl UserRuleView for BlockIam {
+            fn is_pair_blocked(&self, typed_lower: &str, candidate_lower: &str) -> bool {
+                typed_lower == "iam" && candidate_lower == "i am"
+            }
+        }
+
+        let en_scorer = LatinScorer::new_bundled().unwrap();
+        let cfg = ScorerConfig::default();
+        assert!(matches!(
+            en_scorer.evaluate("iam", &EvalContext::default(), &cfg, &BlockIam),
+            EvalOutcome::Unchanged { .. }
+        ));
+        let asc = en_scorer.find_real_word_context_alternative_with_ctx(
+            "their",
+            "they're",
+            &[],
+            &cfg,
+            &EmptyUserRules,
+        );
+        let cur = en_scorer.find_real_word_context_alternative_with_ctx(
+            "their",
+            "they’re",
+            &[],
+            &cfg,
+            &EmptyUserRules,
+        );
+        assert_eq!(asc, cur);
+
+        // Mid-sentence contraction split (`ivegot` -> `I've got`), curly `i’m` / `don’t` sentence cap,
+        // and ExtraSpace proper-noun merge (`pa ris` -> `Paris`).
+        assert!(matches!(
+            en_scorer.evaluate("ivegot", &EvalContext::default(), &cfg, &EmptyUserRules),
+            EvalOutcome::Autocorrect { ref replacement, .. } if replacement == "I've got"
+        ));
+        assert!(matches!(
+            en_scorer.evaluate("i’m", &EvalContext::default(), &cfg, &EmptyUserRules),
+            EvalOutcome::Autocorrect { ref replacement, .. } if replacement == "I’m"
+        ));
+        let cap_cfg = ScorerConfig {
+            auto_capitalize_sentence: true,
+            ..ScorerConfig::default()
+        };
+        assert!(matches!(
+            en_scorer.evaluate(
+                "don’t",
+                &EvalContext {
+                    at_sentence_start: true,
+                    ..EvalContext::default()
+                },
+                &cap_cfg,
+                &EmptyUserRules
+            ),
+            EvalOutcome::Autocorrect { ref replacement, .. } if replacement == "Don’t"
+        ));
+        let merged = en_scorer.evaluate_space_shift(
+            "pa",
+            None,
+            "ris",
+            None,
+            false,
+            &cfg,
+            &EmptyUserRules,
+        );
+        if let Some(cand) = merged {
+            assert_eq!(cand.replacement, "Paris");
+        }
+
+        let es_lex = crate::lexicon::PackLexicon::from_owned_bytes(
+            crate::lexicon::serialize_skdict_v3(&crate::lexicon::SkdictV3Payload {
+                header: &crate::lexicon::PackHeader {
+                    lang: "es".to_string(),
+                    pack_version: [0, 4, 2],
+                    tier: crate::lexicon::PackTier::Data,
+                    variants: vec!["es".to_string()],
+                    freq_slots: vec![0x01],
+                    default_variant_idx: 0,
+                    feature_flags: 0,
+                },
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let es_scorer = LatinScorer::new(es_lex);
+        assert!(es_scorer
+            .find_real_word_context_alternative_with_ctx(
+                "their",
+                "they're",
+                &[],
+                &cfg,
+                &EmptyUserRules,
+            )
+            .is_none());
+    }
+
+    #[cfg(feature = "bundled-en")]
+    #[test]
+    fn cycle13_curly_apos_fuzzy_and_blocklist_and_thumb_clip_i_cap() {
+        struct BlockCurlyIm;
+        impl UserRuleView for BlockCurlyIm {
+            fn is_pair_blocked(&self, typed_lower: &str, candidate_lower: &str) -> bool {
+                typed_lower == "i’m" && candidate_lower == "i’m"
+            }
+        }
+        let en = LatinScorer::new_bundled().unwrap();
+        let cfg = ScorerConfig::default();
+
+        // 1. Curly-apostrophe blocklist entry (`i’m -> i’m`) suppresses `i’m -> I’m`.
+        assert!(matches!(
+            en.evaluate("i’m", &EvalContext::default(), &cfg, &BlockCurlyIm),
+            EvalOutcome::Unchanged { .. }
+        ));
+
+        // 2. Curly-apostrophe fuzzy lookup repairs `don’ts -> don't`.
+        assert!(matches!(
+            en.evaluate("don’ts", &EvalContext::default(), &cfg, &EmptyUserRules),
+            EvalOutcome::Autocorrect { ref replacement, .. } if replacement == "don't"
+        ));
+
+        // 3. `allows_personal_proper_case` normalizes curly apostrophes before lexicon lookup.
+        assert!(!allows_personal_proper_case(Some(en.lexicon()), "don’t", "Don’t"));
+
+        // 4. Thumb-spacebar clip formats `w1 == "i"` as `"I"` when `i` is in `function_words`.
+        let rules = crate::lexicon::LanguageRules {
+            capitalize_standalone_i: true,
+            function_words: vec!["i".to_string(), "was".to_string()],
+            ..Default::default()
+        };
+        let clip_lex = crate::lexicon::PackLexicon::from_owned_bytes(
+            crate::lexicon::serialize_skdict_v3(&crate::lexicon::SkdictV3Payload {
+                header: &crate::lexicon::PackHeader {
+                    lang: "en".to_string(),
+                    pack_version: [0, 4, 2],
+                    tier: crate::lexicon::PackTier::Data,
+                    variants: vec!["en-US".to_string()],
+                    freq_slots: vec![0x01],
+                    default_variant_idx: 0,
+                    feature_flags: 0,
+                },
+                words_fst: &{
+                    let mut mb = fst::MapBuilder::memory();
+                    mb.insert(
+                        b"i",
+                        WordMeta {
+                            freq0: 220,
+                            freq1: 220,
+                            variant_mask: 0x01,
+                            flags: 0,
+                            word_id: 1,
+                        }
+                        .pack(),
+                    )
+                    .unwrap();
+                    mb.insert(
+                        b"was",
+                        WordMeta {
+                            freq0: 220,
+                            freq1: 220,
+                            variant_mask: 0x01,
+                            flags: 0,
+                            word_id: 2,
+                        }
+                        .pack(),
+                    )
+                    .unwrap();
+                    mb.into_inner().unwrap()
+                },
+                bigrams: &[(((1u32) << 16) | 2u32, 230u8)].into_iter().collect(),
+                rules: Some(&rules),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let clip_scorer = LatinScorer::new(clip_lex);
+        let mut hits = Vec::new();
+        clip_scorer.collect_space_splits(
+            "ibwas",
+            false,
+            &cfg,
+            &EmptyUserRules,
+            &mut |c, _, _, _, _| hits.push(c.to_string()),
+        );
+        assert!(hits.contains(&"I was".to_string()), "got hits={hits:?}");
+    }
+
+    #[cfg(feature = "bundled-en")]
+    #[test]
+    fn cycle16_curly_apos_chatter_personal_fuzzy_and_contraction_pair() {
+        struct PersonalApostrophe(BTreeSet<String>);
+        impl UserRuleView for PersonalApostrophe {
+            fn personal_words(&self) -> Option<&BTreeSet<String>> {
+                Some(&self.0)
+            }
+            fn personal_word_freq(&self, _lower_word: &str) -> u8 {
+                220
+            }
+            fn is_personal_word(&self, lower_word: &str) -> bool {
+                self.0.contains(lower_word)
+            }
+        }
+        let mut pwords = BTreeSet::new();
+        pwords.insert("d'artagnan".to_string());
+        let rules = PersonalApostrophe(pwords);
+        let en = LatinScorer::new_bundled().unwrap();
+        let cfg = ScorerConfig::default();
+
+        assert!(matches!(
+            en.evaluate("donn’t", &EvalContext::default(), &cfg, &EmptyUserRules),
+            EvalOutcome::Autocorrect {
+                ref replacement,
+                kind: MatchKind::SwitchChatter,
+                ..
+            } if replacement == "don't"
+        ));
+        assert!(matches!(
+            en.evaluate("d’artagnna", &EvalContext::default(), &cfg, &rules),
+            EvalOutcome::Autocorrect { ref replacement, .. } if replacement == "d'artagnan"
+        ));
+        assert!(en.lexicon().is_contraction_pair("dont", "don’t"));
+        assert!(en.lexicon().is_contraction_pair("i’m", "i'm"));
+    }
+
+    #[test]
+    fn cycle18_proper_case_and_curly_apostrophe_fast_path_parity() {
+        let mut fr_rules = crate::lexicon::LanguageRules::default();
+        fr_rules.clitics.prefixes = vec!["l".to_string()];
+        let mut fr_words = vec!["arbre", "o'brien", "été"];
+        fr_words.sort_unstable();
+        let mut mb = fst::MapBuilder::memory();
+        for w in fr_words {
+            let flags = if w == "o'brien" {
+                crate::lexicon::FLAG_CASED_ONLY
+            } else {
+                0
+            };
+            mb.insert(
+                w,
+                crate::lexicon::WordMeta {
+                    freq0: 200,
+                    freq1: 0,
+                    variant_mask: 0x01,
+                    flags,
+                    word_id: 0,
+                }
+                .pack(),
+            )
+            .unwrap();
+        }
+        let fr_lex = PackLexicon::from_owned_bytes(crate::lexicon::serialize_skdict_v3(
+            &crate::lexicon::SkdictV3Payload {
+                header: &crate::lexicon::PackHeader {
+                    lang: "fr".to_string(),
+                    pack_version: [0, 4, 2],
+                    tier: crate::lexicon::PackTier::Data,
+                    variants: vec!["fr".to_string()],
+                    freq_slots: vec![0x01],
+                    default_variant_idx: 0,
+                    feature_flags: 0,
+                },
+                words_fst: &mb.into_inner().unwrap(),
+                proper_nouns: &[("o'brien".to_string(), "O'Brien".to_string())],
+                rules: Some(&fr_rules),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        assert!(!allows_personal_proper_case(Some(&fr_lex), "été", "Été"));
+        assert!(allows_personal_proper_case(Some(&fr_lex), "đắk", "Đắk"));
+
+        let mut vi_mb = fst::MapBuilder::memory();
+        vi_mb
+            .insert(
+                "đắk",
+                crate::lexicon::WordMeta {
+                    freq0: 180,
+                    freq1: 0,
+                    variant_mask: 0x01,
+                    flags: 0,
+                    word_id: 0,
+                }
+                .pack(),
+            )
+            .unwrap();
+        let vi_lex = PackLexicon::from_owned_bytes(crate::lexicon::serialize_skdict_v3(
+            &crate::lexicon::SkdictV3Payload {
+                header: &crate::lexicon::PackHeader {
+                    lang: "vi".to_string(),
+                    pack_version: [0, 4, 2],
+                    tier: crate::lexicon::PackTier::Data,
+                    variants: vec!["vi".to_string()],
+                    freq_slots: vec![0x01],
+                    default_variant_idx: 0,
+                    feature_flags: 0,
+                },
+                words_fst: &vi_mb.into_inner().unwrap(),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        assert!(allows_personal_proper_case(Some(&vi_lex), "đắk", "Đắk"));
+
+        let fr_scorer = LatinScorer::new(fr_lex);
+        let cfg = ScorerConfig::default();
+        assert!(matches!(
+            fr_scorer.evaluate("l‘arbre", &EvalContext::default(), &cfg, &EmptyUserRules),
+            EvalOutcome::Unchanged {
+                reason: MatchKind::ValidWord,
+                ..
+            }
+        ));
+        assert!(matches!(
+            fr_scorer.evaluate("o’brien", &EvalContext::default(), &cfg, &EmptyUserRules),
+            EvalOutcome::Autocorrect {
+                ref replacement,
+                kind: MatchKind::ProperNoun,
+                ..
+            } if replacement == "O’Brien"
+        ));
+
+        #[cfg(feature = "bundled-en")]
+        {
+            let en = LatinScorer::new_bundled().unwrap();
+            let no_contr = ScorerConfig {
+                enable_contractions: false,
+                ..ScorerConfig::default()
+            };
+            assert!(matches!(
+                en.evaluate("i’m", &EvalContext::default(), &no_contr, &EmptyUserRules),
+                EvalOutcome::Unchanged {
+                    reason: MatchKind::ValidWord,
+                    ..
+                }
+            ));
         }
     }
 }

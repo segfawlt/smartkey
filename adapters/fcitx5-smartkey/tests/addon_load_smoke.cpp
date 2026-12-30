@@ -266,12 +266,22 @@ void verifyWaylandSurroundingSyncAndDelayedTimer() {
     assert(!sync.canUseDeleteSurrounding(false, true, 10, 5, "dbus"));
     assert(!sync.canUseDeleteSurrounding(true, false, 10, 5, "xcb"));
 
-    // Client mutation invalidates Wayland surrounding sync until next update
+    // Client mutation invalidates surrounding sync until next update on all frontends for inspect,
+    // while keeping non-Wayland deleteSurroundingText available (e.g. GTK4 DBus without ForwardKey).
     sync.markClientMutated();
     assert(!sync.surroundingSynced);
+    assert(!sync.canInspectSurrounding(true, true, 10, 5, "dbus"));
+    assert(!sync.canInspectSurrounding(true, true, 10, 5, "xcb"));
     assert(!sync.canUseDeleteSurrounding(true, true, 10, 5, "wayland_v2"));
     assert(!sync.canUseDeleteSurrounding(true, true, 10, 5, "wayland"));
     assert(sync.canUseDeleteSurrounding(true, true, 10, 5, "dbus"));
+
+    // Unsynced pre-delete state counts toward unansweredDeletes without arming a stale check.
+    sync.armDeleteCheck("hello dont", 10, 4, "don't ", /*preSynced=*/false);
+    assert(sync.awaitingUpdateSinceDelete);
+    assert(sync.verifyPendingDelete("hello dontdon't ", 16, 16) ==
+           fcitx::smartkey::DeleteCheckVerdict::NoCheck);
+    assert(!sync.surroundingUntrusted);
 
     // Context reset also clears Wayland surrounding sync
     sync.markSurroundingUpdated();
@@ -460,6 +470,90 @@ void verifyTraceRecorderHelpers() {
         assert(!logger.isOpen());
         fs::remove_all(logDir);
     }
+
+    // ensureUidTempHome: creates 0700 owned dir, accepts existing owned dir, rejects symlink & uid mismatch.
+    {
+        namespace fs = std::filesystem;
+        const fs::path baseTmp =
+            fs::temp_directory_path() /
+            ("fcitx5_smartkey_uid_tmp_" + std::to_string(::getpid()));
+        fs::remove_all(baseTmp);
+        fs::create_directories(baseTmp);
+        const uid_t myUid = ::getuid();
+
+        const fs::path created = ensureUidTempHome(baseTmp, myUid);
+        assert(!created.empty());
+        struct stat st{};
+        assert(::lstat(created.c_str(), &st) == 0);
+        assert(S_ISDIR(st.st_mode) && st.st_uid == myUid);
+        assert((st.st_mode & 0777) == 0700);
+
+        // Accepts existing owned directory.
+        assert(ensureUidTempHome(baseTmp, myUid) == created);
+
+        // Rejects symlink at smartkey-uid-<uid>.
+        const fs::path linkBase = baseTmp / "link_case";
+        fs::create_directories(linkBase);
+        const fs::path victimDir = baseTmp / "victim_dir";
+        fs::create_directories(victimDir);
+        fs::create_directory_symlink(
+            victimDir, linkBase / ("smartkey-uid-" + std::to_string(myUid)));
+        assert(ensureUidTempHome(linkBase, myUid).empty());
+
+        // Rejects directory owned by a different uid (tested by passing myUid + 1).
+        const fs::path mismatchBase = baseTmp / "mismatch_case";
+        fs::create_directories(
+            mismatchBase / ("smartkey-uid-" + std::to_string(myUid + 1)));
+        assert(ensureUidTempHome(mismatchBase, myUid + 1).empty());
+
+        fs::remove_all(baseTmp);
+    }
+
+    // TraceLogger: refuses symlinked active trace file (O_NOFOLLOW) and symlinked logDir_.
+    {
+        namespace fs = std::filesystem;
+        const fs::path baseDir =
+            fs::temp_directory_path() /
+            ("fcitx5_smartkey_trace_sym_" + std::to_string(::getpid()));
+        fs::remove_all(baseDir);
+        fs::create_directories(baseDir);
+
+        const uint64_t fixedEpochMs = 1794528000000ULL;
+        const std::string expectedDay =
+            TraceLogger::formatUtcDate(static_cast<int64_t>(fixedEpochMs / 86400000ULL));
+
+        const fs::path realLogDir = baseDir / "logs";
+        fs::create_directories(realLogDir);
+        const fs::path victimFile = baseDir / "victim.txt";
+        {
+            FILE *f = std::fopen(victimFile.c_str(), "wb");
+            assert(f != nullptr);
+            assert(std::fwrite("safe", 1, 4, f) == 4);
+            std::fclose(f);
+        }
+        fs::create_symlink(victimFile,
+                           realLogDir / ("trace-" + expectedDay + ".jsonl"));
+
+        TraceLogger symFileLogger;
+        symFileLogger.setLogDir(realLogDir);
+        symFileLogger.beginLine().append("{\"v\":1}");
+        symFileLogger.commitLine(fixedEpochMs);
+        assert(!symFileLogger.isOpen());
+        assert(fs::file_size(victimFile) == 4);
+
+        const fs::path targetDir = baseDir / "real_target_dir";
+        fs::create_directories(targetDir);
+        const fs::path symLogDir = baseDir / "sym_logs";
+        fs::create_directory_symlink(targetDir, symLogDir);
+        TraceLogger symDirLogger;
+        symDirLogger.setLogDir(symLogDir);
+        symDirLogger.beginLine().append("{\"v\":1}");
+        symDirLogger.commitLine(fixedEpochMs);
+        assert(!symDirLogger.isOpen());
+        assert(fs::is_empty(targetDir));
+
+        fs::remove_all(baseDir);
+    }
 }
 
 void verifyBackspaceCapabilityAndDroppedDeleteGuard() {
@@ -645,6 +739,118 @@ void verifyBackspaceCapabilityAndDroppedDeleteGuard() {
         assert(sync.unansweredDeletes == 0);
         assert(sync.canUseDeleteSurrounding(true, true, 10, 4, "dbus"));
     }
+
+    // 11. Gecko Wayland browser detection, inspect-vs-delete split, duplicate snapshot filter,
+    //     and partial (1..N-1 char) dropped-delete detection.
+    {
+        // Positive Gecko browser matches:
+        assert(isGeckoBrowserProgram("zen"));
+        assert(isGeckoBrowserProgram("zen-bin"));
+        assert(isGeckoBrowserProgram("app.zen_browser.zen"));
+        assert(isGeckoBrowserProgram("io.github.zen_browser.zen"));
+        assert(isGeckoBrowserProgram("firefox"));
+        assert(isGeckoBrowserProgram("firefox-developer-edition"));
+        assert(isGeckoBrowserProgram("org.mozilla.firefox"));
+        assert(isGeckoBrowserProgram("librewolf"));
+        assert(isGeckoBrowserProgram("floorp"));
+        // Negative cases (must not match non-Gecko apps or GTK's "zenity"):
+        assert(!isGeckoBrowserProgram("zenity"));
+        assert(!isGeckoBrowserProgram("chromium"));
+        assert(!isGeckoBrowserProgram("com.brave.Browser"));
+        assert(!isGeckoBrowserProgram("ghostty"));
+        assert(!isGeckoBrowserProgram(""));
+
+        // Inspect vs delete split on Wayland Gecko browsers:
+        SurroundingSyncTracker gecko{};
+        gecko.markSurroundingUpdated();
+        assert(gecko.canInspectSurrounding(true, true, 10, 4, "wayland_v2"));
+        assert(!gecko.canUseDeleteSurrounding(true, true, 10, 4, "wayland_v2", "zen"));
+        assert(!gecko.canUseDeleteSurrounding(true, true, 10, 4, "wayland", "firefox-developer-edition"));
+        assert(gecko.canUseDeleteSurrounding(true, true, 10, 4, "xcb", "zen"));
+        assert(gecko.canUseDeleteSurrounding(true, true, 10, 4, "dbus", "zen"));
+        assert(gecko.canUseDeleteSurrounding(true, true, 10, 4, "wayland_v2", "chromium"));
+
+        // Duplicate pre-keystroke / unchanged SurroundingText echoes are suppressed:
+        SurroundingSyncTracker dup{};
+        dup.seedPreMutationSnapshot("\xEF\xBB\xBF", 1, 1);
+        dup.markClientMutated();
+        assert(!dup.onSurroundingUpdated("\xEF\xBB\xBF", 1, 1));
+        assert(!dup.surroundingSynced);
+        assert(dup.onSurroundingUpdated("c", 1, 1));
+        assert(dup.surroundingSynced);
+        dup.markClientMutated();
+        assert(!dup.onSurroundingUpdated("c", 1, 1));
+        assert(!dup.surroundingSynced);
+        assert(dup.onSurroundingUpdated("can hve", 7, 7));
+        assert(dup.surroundingSynced);
+        dup.markClientMutated();
+        assert(!dup.onSurroundingUpdated("can hve", 7, 7));
+        assert(!dup.surroundingSynced);
+        assert(dup.onSurroundingUpdated("can hvea", 8, 8));
+        assert(dup.surroundingSynced);
+        dup.reset();
+        assert(!dup.onSurroundingUpdated("can hvea", 8, 8));
+        assert(!dup.surroundingSynced);
+        dup.resetTrust();
+        assert(dup.onSurroundingUpdated("can hvea", 8, 8));
+        assert(dup.surroundingSynced);
+
+        // Partial 1..N-1 char deletions trip DroppedDeletion and latch surroundingUntrusted:
+        SurroundingSyncTracker p1{};
+        p1.markSurroundingUpdated();
+        p1.armDeleteCheck("dont", 4, 4, "don't ");
+        assert(p1.verifyPendingDelete("dondon't ", 9, 9) ==
+               DeleteCheckVerdict::DroppedDeletion);
+        assert(p1.surroundingUntrusted);
+
+        SurroundingSyncTracker p2{};
+        p2.markSurroundingUpdated();
+        p2.armDeleteCheck("im", 2, 2, "I'm ");
+        assert(p2.verifyPendingDelete("iI'm ", 5, 5) ==
+               DeleteCheckVerdict::DroppedDeletion);
+        assert(p2.surroundingUntrusted);
+
+        SurroundingSyncTracker p3{};
+        p3.markSurroundingUpdated();
+        p3.armDeleteCheck("Design, should", 14, 6, "shold");
+        assert(p3.verifyPendingDelete("Design, shoushold", 17, 17) ==
+               DeleteCheckVerdict::DroppedDeletion);
+        assert(p3.surroundingUntrusted);
+
+        // Two-step partial delete ("thats" -> "that" -> "thatthat's "):
+        SurroundingSyncTracker p4{};
+        p4.markSurroundingUpdated();
+        p4.armDeleteCheck("thats", 5, 5, "that's ");
+        assert(p4.verifyPendingDelete("that", 4, 4) ==
+               DeleteCheckVerdict::StalePreCommit);
+        assert(!p4.surroundingUntrusted);
+        assert(p4.verifyPendingDelete("thatthat's ", 11, 11) ==
+               DeleteCheckVerdict::DroppedDeletion);
+        assert(p4.surroundingUntrusted);
+
+        // Repeated/glued words remain Confirmed (zero false positives):
+        SurroundingSyncTracker ok1{};
+        ok1.markSurroundingUpdated();
+        ok1.armDeleteCheck("dont dont", 9, 4, "don't ");
+        assert(ok1.verifyPendingDelete("dont don't ", 11, 11) ==
+               DeleteCheckVerdict::Confirmed);
+        assert(!ok1.surroundingUntrusted);
+
+        SurroundingSyncTracker ok2{};
+        ok2.markSurroundingUpdated();
+        ok2.armDeleteCheck("dontdont", 8, 4, "don't ");
+        assert(ok2.verifyPendingDelete("dontdon't ", 10, 10) ==
+               DeleteCheckVerdict::Confirmed);
+        assert(!ok2.surroundingUntrusted);
+
+        // Long periodic/repeated prefix (delStartCp >= 16 + remChars) must still return Confirmed.
+        SurroundingSyncTracker ok3{};
+        ok3.markSurroundingUpdated();
+        ok3.armDeleteCheck("dontdontdontdontdontdont", 24, 4, "don't ");
+        assert(ok3.verifyPendingDelete("dontdontdontdontdontdon't ", 26, 26) ==
+               DeleteCheckVerdict::Confirmed);
+        assert(!ok3.surroundingUntrusted);
+    }
 }
 
 void verifyMidwordPrefixReplaceGuard() {
@@ -736,7 +942,22 @@ void verifyLotusSameBatchPacer() {
     // 5. cancelAll clears remaining queue and lastPassChar timestamp.
     pacer.cancelAll();
     assert(!pacer.hasQueued());
+    assert(!pacer.isFull());
     assert(!pacer.shouldPacePress(1001, true));
+
+    // 6. Queue cap exposes isFull() so caller drains oldest FIFO entry instead of leapfrogging.
+    for (std::size_t i = 0; i < LotusSameBatchPacer::kMaxQueueLen; ++i) {
+        pacer.enqueue(keyD, static_cast<int>(200 + i));
+    }
+    assert(pacer.isFull());
+    assert(!pacer.shouldPacePress(250, true));
+    assert(pacer.popFront(popped));
+    assert(!pacer.isFull());
+    assert(pacer.shouldPacePress(250, true));
+
+    // 7. Physical number-row punctuation on keycodes 10..21 is never misclassified as vk_synth.
+    assert(!fcitx::smartkey::isSyntheticVkKey(10, '!'));
+    assert(!fcitx::smartkey::isSyntheticVkKey(11, '@'));
 }
 
 } // namespace

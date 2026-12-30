@@ -65,7 +65,7 @@ keyboard-us mode.
 **Runtime behavior notes for SmartKey:**
 
 - Trigger matching is case-insensitive; mirror capitalization onto the
-  expansion (`Ko → Không`, `KO → KHÔNG`). Expansion for `vn`/`sđt`-class
+  expansion (`Ko → Không`; all-caps `KO` stays untouched). Expansion for `vn`/`sđt`-class
   proper nouns uses canonical sentence case (`vn → Việt Nam`).
 - One Backspace immediately after expansion deletes the whole phrase and
   restores the raw trigger.

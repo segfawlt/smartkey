@@ -20,11 +20,7 @@ Detailed design & invariants: [Stress Simulator & Host Protocol Fuzzing Plan](./
 
 ## 2. Documentation & Onboarding
 
-- **`README.md` simplification & approachable landing rewrite:**
-  - Trim `README.md` into a shorter, welcoming entry point for normal Linux desktop users rather than an internal architecture spec.
-  - Lead with a plain-English introduction to physical-keyboard autocorrect and the everyday loop (Space fixes slips → `1x BackSpace` reverts → `2x` repair teaches → automatically hands-off in terminals/code editors).
-  - Merge/deduplicate overlapping `What is SmartKey?` and `Highlights` sections; move deep internals (`POPCNT`, `levenshtein-automata`, `SKDICT03`, `toml_edit`, `Delta-Span Check`, and exhaustive 40-app / 25-command listings) into `docs/`.
-  - Separate end-user setup (updating stale `0.1.2` links to `scripts/install-release-arch.sh` and `v0.2.0+` bundles + concise Wayland/X11 Fcitx5 env preconditions) from contributor/pack-builder commands (`cargo test`, `smartkey-dev`).
+- **`README.md` simplification & approachable landing rewrite (done):** Shipped concise user-first onboarding with `v0.4.2` links and separated contributor/pack-builder commands into `docs/`.
 
 ---
 
@@ -32,20 +28,20 @@ Detailed design & invariants: [Stress Simulator & Host Protocol Fuzzing Plan](./
 
 - **Layered domain overlays in `LexiconRegistry`:** Support loading multiple packs/overlays per language (e.g., `en-core.skdict` + `en-dev.skdict`) instead of taking only the first `<lang>.skdict` found.
 - **Standalone `.skdict` releases (CalVer data drops):** Publish prebuilt packs on GitHub releases with independent pack versioning (`PackHeader::pack_version` / CalVer release tags) and end-to-end `smartkey dict install/update` verification.
-- **Optional `Norvig count_2w.txt` replacement:** Find a clearly licensed bigram corpus to replace the `UNVERIFIED` `count_2w.txt` source without losing the missed-space recall (`95/95` vs `92/95`).
+- **Optional `Norvig count_2w.txt` replacement (done):** `dicts/en/pack.toml` now uses MIT-licensed SymSpell bigrams; keep the golden corpus recall gate (`95/95` Must-Fix, `141/141` Must-Not-Touch) pinned in `smartkey-dev eval`.
 
 ---
 
 ## 4. UI & Configuration Experience
 
-- **Proper desktop UI:** Build a graphical configuration, rule-review, and diagnostics interface (editing `personal_dict`, `[corrections]`, `blocklist`, `telex_passthrough`, inspecting `events-*.jsonl`, and toggling presets/features without needing CLI commands).
+- **Proper desktop UI (shipped):** `crates/smartkey-gui` (`iced`) now provides graphical rule review, dictionary editing, activity logs, and settings alongside the TUI. Keep both surfaces sharing `crates/smartkey-ui` ops and snapshots.
 
 ---
 
 ## 5. Packaging, CI & Cross-Platform (`architecture-and-plan.md` Milestone 5)
 
 - **Packaging & CI:**
-  - Build portable bundles against an older `glibc` baseline (or musl-static CLI) and document Fcitx5 ABI compatibility for prebuilt `libsmartkey.so`.
+  - Document Fcitx5 ABI compatibility for prebuilt `libsmartkey.so` bundles (container builds already target Debian 12 `glibc 2.36` via `scripts/package-portable.sh --container`).
   - Add a CI matrix (Debian 12 `glibc` floor, `aarch64`, `cargo test --workspace`, `ctest`).
   - Keep desktop IM environment preconditions (`XMODIFIERS`, Wayland `GTK_IM_MODULE`) clearly documented in the simplified `README.md` (Section 2).
-- **Android (`docs/architecture-and-plan.md` Milestone 5):** `heliboard-smartkey` Android JNI fork (`cargo-ndk`, `--no-default-features`).
+- **Android (`docs/architecture-and-plan.md` Milestone 5):** `adapters/android-fcitx5` (`fcitx5-android` native C++ plugin) is now in-tree alongside future standalone `heliboard-smartkey` JNI work (`cargo-ndk`, `--no-default-features`).

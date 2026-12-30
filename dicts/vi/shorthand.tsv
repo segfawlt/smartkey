@@ -2,7 +2,7 @@
 # Format: trigger<TAB>expansion<TAB>#notes
 # - Lines starting with '#' are comments (category headers / provenance).
 # - Triggers are lowercase; SmartKey matches case-insensitively and mirrors
-#   capitalization onto the expansion (Ko -> Không, KO -> KHÔNG).
+#   capitalization onto the expansion (Ko -> Không; all-caps KO stays untouched).
 # - Expansion fires on Space or punctuation; one Backspace restores the raw trigger.
 # - Telex (fcitx5-lotus): keys s f r x j w are tone/mark modifiers ONLY after a
 #   vowel inside the same word; 'dd' composes to 'đ'. Flags used below:

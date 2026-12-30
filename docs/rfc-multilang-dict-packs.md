@@ -163,6 +163,11 @@ len     payload
 | 0x0009 | `LANGUAGE_RULES` | `u8 rules_version = 1` + UTF-8 JSON: `capitalize_standalone_i`, `replacements [{ typed, fix, kind }]`, `function_words`, `clitics { suffixes, prefixes }`, `bigram_boosts`, `casing { leading_apostrophes, abbreviations, exclusions }` |
 | 0x000A | `SYLLABLE_DICT` | `u32 count` + sorted, deduped syllables (`vi`; normalized as a set so upstream reordering ≠ drift) |
 | 0x000B | `SOURCE_MANIFEST` | `u32 count` + count × { `u32`-len-prefixed name, `[u8; 32]` sha256, `u32`-len-prefixed license string } |
+| 0x000C | `SYLLABLE_FREQS` | per-syllable unigram frequency array aligned with `SYLLABLE_DICT` |
+| 0x000D | `SYLLABLE_BIGRAMS` | quantized Vietnamese syllable bigram table |
+| 0x000E | `TRIGRAMS` | quantized English/Latin trigram table |
+| 0x000F | `GBDT_MODEL` | serialized monotonic GBDT reranker payload |
+| 0x0010 | `NEURAL_MODEL` | serialized causal-conv neural context model payload |
 
 All sections are **optional**. A Tier A pack without bigram or typo sources omits `0x0004`/`0x0002`; the `vi` pack omits `WORDS_FST`-scale sections entirely.
 
@@ -173,7 +178,7 @@ bits  0..8   freq0         u8   frequency within freq-slot-0 variants
 bits  8..16  freq1         u8   frequency within freq-slot-1 variants
 bits 16..24  variant_mask  u8   bit i = valid in variant i (up to 8 variants)
 bits 24..32  flags         u8   0x01 offensive · 0x02 shield (tech/slang/dev) ·
-                                0x04 ambiguous_proper (findings F3) · 0xF8 reserved (0)
+                                0x04 ambiguous_proper (findings F3) · 0x08 cased_only · 0xF0 reserved (0)
 bits 32..48  word_id       u16
 bits 48..64  reserved, must be 0 (validated on load)
 ```

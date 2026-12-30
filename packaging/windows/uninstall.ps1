@@ -4,18 +4,26 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$InstalledCli = "$env:ProgramFiles\SmartKey\smartkey.exe"
-$UserCli = "$env:LOCALAPPDATA\Programs\SmartKey\smartkey.exe"
+$InstalledCli = if ([string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
+    $null
+} else {
+    Join-Path $env:ProgramFiles "SmartKey\smartkey.exe"
+}
+$UserCli = if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+    $null
+} else {
+    Join-Path $env:LOCALAPPDATA "Programs\SmartKey\smartkey.exe"
+}
 $LocalCli = Join-Path $PSScriptRoot "smartkey.exe"
 
-if (Test-Path $LocalCli) {
+if (Test-Path -LiteralPath $LocalCli) {
     $Cli = $LocalCli
-} elseif (Test-Path $InstalledCli) {
+} elseif ($InstalledCli -and (Test-Path -LiteralPath $InstalledCli)) {
     $Cli = $InstalledCli
-} elseif (Test-Path $UserCli) {
+} elseif ($UserCli -and (Test-Path -LiteralPath $UserCli)) {
     $Cli = $UserCli
 } else {
-    Write-Error "smartkey.exe not found"
+    [Console]::Error.WriteLine("error: smartkey.exe not found")
     exit 1
 }
 

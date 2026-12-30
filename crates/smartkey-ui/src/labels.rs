@@ -5,10 +5,13 @@ use smartkey_core::{AppProfile, LangId, MatchKind};
 use super::types::{Control, SettingSpec};
 
 pub fn truncate(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     if s.chars().count() <= max {
         s.to_string()
     } else {
-        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        let mut out: String = s.chars().take(max - 1).collect();
         out.push('…');
         out
     }
@@ -53,7 +56,13 @@ pub fn display_setting(spec: &SettingSpec, value: &str) -> String {
                 .parse::<f64>()
                 .map(|ms| format!("{:.1} s", ms / 1000.0))
                 .unwrap_or_else(|_| value.to_string()),
-            "days" => format!("{value} days"),
+            "days" => {
+                if value.trim() == "1" {
+                    "1 day".to_string()
+                } else {
+                    format!("{value} days")
+                }
+            }
             _ => value.to_string(),
         },
     }
@@ -160,5 +169,36 @@ pub fn build_undo_summary(values: &BTreeMap<String, String>) -> String {
         format!("{mode} · {}s", ms / 1000)
     } else {
         format!("{mode} · {:.1}s", (ms as f64) / 1000.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_handles_zero_one_and_multibyte_widths() {
+        assert_eq!(truncate("hello", 0), "");
+        assert_eq!(truncate("hello", 1), "…");
+        assert_eq!(truncate("héllo", 3), "hé…");
+        assert_eq!(truncate("hi", 5), "hi");
+    }
+
+    #[test]
+    fn display_setting_singularizes_one_day() {
+        let spec = SettingSpec {
+            key: "diagnostics.keep_days",
+            label: "Keep logs",
+            help: "",
+            control: Control::Number {
+                min: 0.0,
+                max: 365.0,
+                step: 1.0,
+                decimals: 0,
+                unit: "days",
+            },
+        };
+        assert_eq!(display_setting(&spec, "1"), "1 day");
+        assert_eq!(display_setting(&spec, "14"), "14 days");
     }
 }

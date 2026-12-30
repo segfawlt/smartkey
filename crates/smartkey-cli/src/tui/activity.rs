@@ -41,8 +41,8 @@ fn build_activity_rows(
 ) -> Vec<Row<'static>> {
     indices
         .iter()
-        .map(|&i| {
-            let r = &activity[i];
+        .filter_map(|&i| {
+            let r = activity.get(i)?;
             let age = if r.ts_ms == 0 {
                 "–".to_string()
             } else {
@@ -69,7 +69,11 @@ fn build_activity_rows(
             if full_cols {
                 let mut app = r.app.clone().unwrap_or_default();
                 if r.lang != "en" && r.lang != "-" {
-                    app = format!("{app} [{}]", r.lang);
+                    if app.is_empty() {
+                        app = format!("[{}]", r.lang);
+                    } else {
+                        app = format!("{app} [{}]", r.lang);
+                    }
                 }
                 cells.push(Cell::from(Span::styled(app, Style::default().fg(MUTED))));
                 cells.push(Cell::from(Span::styled(
@@ -77,7 +81,7 @@ fn build_activity_rows(
                     Style::default().fg(MUTED),
                 )));
             }
-            Row::new(cells)
+            Some(Row::new(cells))
         })
         .collect()
 }
@@ -153,11 +157,12 @@ impl App {
         } else {
             selected_style()
         };
+        let row_count = rows.len();
         let table = Table::new(rows, widths)
             .header(header)
             .row_highlight_style(row_style);
         let mut state = TableState::default();
-        state.select(Some(self.activity_idx));
+        state.select((row_count > 0).then(|| self.activity_idx.min(row_count - 1)));
         frame.render_stateful_widget(table, inner, &mut state);
         rects.list_offset = state.offset();
     }
@@ -288,6 +293,7 @@ impl App {
         } else {
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
         };
+        let row_count = rows.len();
         let mut table = Table::new(rows, widths).row_highlight_style(row_style);
         if full_cols {
             table = table.header(
@@ -296,7 +302,7 @@ impl App {
             );
         }
         let mut state = TableState::default();
-        state.select(Some(self.split_idx[p]));
+        state.select((row_count > 0).then(|| self.split_idx[p].min(row_count - 1)));
         frame.render_stateful_widget(table, inner, &mut state);
         rects.split_offsets[p] = state.offset();
     }

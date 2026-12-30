@@ -1,5 +1,6 @@
-use iced::widget::{button, column, container, row, space, text_input};
+use iced::widget::{button, column, container, row, space, text, text_input};
 use iced::{Alignment, Element, Fill, FillPortion};
+use smartkey_ui::labels::truncate;
 use smartkey_ui::types::DictSection;
 
 use crate::app::{
@@ -305,20 +306,29 @@ pub fn view(app: &App) -> Element<'_, Message> {
             };
 
             let row_content: Element<'_, Message> = if app.dict_tool_open {
+                let sec = truncate(&secondary, 56);
                 row![
-                    column![primary_el, typo::meta_12(secondary).color(p.muted)]
-                        .spacing(2)
-                        .width(Fill),
+                    column![
+                        primary_el,
+                        typo::meta_12(sec)
+                            .color(p.muted)
+                            .wrapping(text::Wrapping::None)
+                    ]
+                    .spacing(2)
+                    .width(Fill),
                     action_slot,
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center)
                 .into()
             } else {
+                let sec = truncate(&secondary, 44);
                 row![
                     primary_el,
                     space::horizontal(),
-                    typo::meta_12(secondary).color(p.muted),
+                    typo::meta_12(sec)
+                        .color(p.muted)
+                        .wrapping(text::Wrapping::None),
                     action_slot,
                 ]
                 .spacing(10)

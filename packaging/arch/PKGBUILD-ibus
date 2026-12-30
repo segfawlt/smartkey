@@ -8,6 +8,7 @@ url="https://github.com/segfawlt/smartkey"
 license=('GPL-3.0-or-later')
 depends=('smartkey' 'ibus>=1.5.22' 'glib2' 'gcc-libs' 'glibc')
 makedepends=('cargo' 'cmake' 'pkgconf')
+checkdepends=('dbus')
 options=('!debug' '!lto')
 source=("$pkgname-$pkgver.tar.gz")
 sha256sums=('SKIP')
@@ -15,14 +16,14 @@ sha256sums=('SKIP')
 prepare() {
     cd "$pkgname-$pkgver"
     export PATH="$HOME/.cargo/bin:$PATH"
-    export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-stable}
+    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
     cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
     cd "$pkgname-$pkgver"
     export PATH="$HOME/.cargo/bin:$PATH"
-    export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-stable}
+    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
     export CARGO_TARGET_DIR="$PWD/target"
     cmake -B build-ibus -S adapters/ibus-smartkey \
         -DCMAKE_BUILD_TYPE=Release \
@@ -35,7 +36,7 @@ build() {
 check() {
     cd "$pkgname-$pkgver"
     export PATH="$HOME/.cargo/bin:$PATH"
-    export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-stable}
+    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
     export CARGO_TARGET_DIR="$PWD/target"
     dbus-run-session -- ctest --test-dir build-ibus --output-on-failure
 }

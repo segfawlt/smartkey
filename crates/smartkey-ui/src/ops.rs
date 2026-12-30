@@ -17,14 +17,42 @@ impl StoreOp {
     pub fn apply(&self, store: &mut RuleStore) -> Result<Option<StoreOp>, String> {
         let e = |err: io::Error| err.to_string();
         Ok(match self {
-            Self::AddWord { lang, word } => store
-                .add_user_personal_word(lang, word)
-                .map_err(e)?
-                .then(|| Self::RemoveWord {
-                    lang: lang.clone(),
-                    word: word.to_lowercase(),
-                    canonical: word.clone(),
-                }),
+            Self::AddWord { lang, word } => {
+                store.reload_if_modified();
+                let lower = word.to_lowercase();
+                let stat_key = RuleStore::stat_key_word(lang.as_str(), &lower);
+                let prev_stat = store.state().rule_stats.get(&stat_key).cloned();
+                let prev_canon = store
+                    .lookup_explicit_personal_canonical(lang, &lower)
+                    .map(str::to_string);
+                if store.add_user_personal_word(lang, word).map_err(e)? {
+                    if let Some(old) = prev_canon.filter(|old| old != word) {
+                        Some(Self::Batch(vec![
+                            Self::RemoveWord {
+                                lang: lang.clone(),
+                                word: lower,
+                                canonical: word.clone(),
+                            },
+                            Self::AddWord {
+                                lang: lang.clone(),
+                                word: old,
+                            },
+                            Self::RestoreRuleStat {
+                                stat_key,
+                                stat: prev_stat,
+                            },
+                        ]))
+                    } else {
+                        Some(Self::RemoveWord {
+                            lang: lang.clone(),
+                            word: lower,
+                            canonical: word.clone(),
+                        })
+                    }
+                } else {
+                    None
+                }
+            }
             Self::RemoveWord {
                 lang,
                 word,
@@ -37,13 +65,26 @@ impl StoreOp {
                     word: canonical.clone(),
                 }),
             Self::SetFix { lang, typed, fixed } => {
+                store.reload_if_modified();
+                let stat_key =
+                    RuleStore::stat_key_fix(lang.as_str(), &typed.trim().to_lowercase());
+                let prev_stat = store.state().rule_stats.get(&stat_key).cloned();
                 match store.set_user_correction(lang, typed, fixed).map_err(e)? {
                     Some(prev) if prev == *fixed => None,
-                    Some(prev) => Some(Self::SetFix {
-                        lang: lang.clone(),
-                        typed: typed.clone(),
-                        fixed: prev,
-                    }),
+                    Some(prev) => {
+                        let inv = Self::SetFix {
+                            lang: lang.clone(),
+                            typed: typed.clone(),
+                            fixed: prev,
+                        };
+                        Some(Self::Batch(vec![
+                            inv,
+                            Self::RestoreRuleStat {
+                                stat_key,
+                                stat: prev_stat,
+                            },
+                        ]))
+                    }
                     None => Some(Self::RemoveFix {
                         lang: lang.clone(),
                         typed: typed.clone(),
@@ -60,16 +101,31 @@ impl StoreOp {
                     fixed: fixed.clone(),
                 }),
             Self::SetContext { prev, typed, fixed } => {
+                store.reload_if_modified();
+                let stat_key = RuleStore::stat_key_ctx(
+                    &prev.trim().to_lowercase(),
+                    &typed.trim().to_lowercase(),
+                );
+                let prev_stat = store.state().rule_stats.get(&stat_key).cloned();
                 match store
                     .set_user_context_correction(prev, typed, fixed)
                     .map_err(e)?
                 {
                     Some(old) if old == *fixed => None,
-                    Some(old) => Some(Self::SetContext {
-                        prev: prev.clone(),
-                        typed: typed.clone(),
-                        fixed: old,
-                    }),
+                    Some(old) => {
+                        let inv = Self::SetContext {
+                            prev: prev.clone(),
+                            typed: typed.clone(),
+                            fixed: old,
+                        };
+                        Some(Self::Batch(vec![
+                            inv,
+                            Self::RestoreRuleStat {
+                                stat_key,
+                                stat: prev_stat,
+                            },
+                        ]))
+                    }
                     None => Some(Self::RemoveContext {
                         prev: prev.clone(),
                         typed: typed.clone(),
@@ -86,6 +142,7 @@ impl StoreOp {
                     fixed: fixed.clone(),
                 }),
             Self::SetSnippet { trigger, expansion } => {
+                store.reload_if_modified();
                 match store.set_snippet(trigger, expansion).map_err(e)? {
                     Some(old) if old == *expansion => None,
                     Some(old) => Some(Self::SetSnippet {
@@ -105,13 +162,133 @@ impl StoreOp {
                     trigger: trigger.clone(),
                     expansion: expansion.clone(),
                 }),
-            Self::AddBlock { typed, rejected } => store
-                .add_user_blocklist_pair(typed, rejected)
-                .map_err(e)?
-                .then(|| Self::RemoveBlock {
-                    typed: typed.to_lowercase(),
-                    rejected: rejected.to_lowercase(),
-                }),
+            Self::AddBlock { typed, rejected } => {
+                let typed_l = typed.trim().to_lowercase();
+                let rejected_l = rejected.trim().to_lowercase();
+                store.reload_if_modified();
+                let blk_stat_key = RuleStore::stat_key_block(&typed_l, &rejected_l);
+                let prev_blk_stat = store.state().rule_stats.get(&blk_stat_key).cloned();
+
+                let mut saved_fixes = Vec::new();
+                if let Some(t) = store.compiled().corrections.get(&typed_l).filter(|t| {
+                    t.eq_ignore_ascii_case(&rejected_l) || t.to_lowercase() == rejected_l
+                }) {
+                    let sk = RuleStore::stat_key_fix("en", &typed_l);
+                    saved_fixes.push((
+                        "en".to_string(),
+                        t.clone(),
+                        store.state().rule_stats.get(&sk).cloned(),
+                    ));
+                }
+                for (lang_key, map) in &store.compiled().lang_corrections {
+                    if let Some(t) = map
+                        .get(&typed_l)
+                        .filter(|t| t.to_lowercase() == rejected_l)
+                    {
+                        let sk = RuleStore::stat_key_fix(lang_key, &typed_l);
+                        saved_fixes.push((
+                            lang_key.clone(),
+                            t.clone(),
+                            store.state().rule_stats.get(&sk).cloned(),
+                        ));
+                    }
+                }
+                let mut saved_ctxs = Vec::new();
+                for ((prev, orig), target) in &store.compiled().context_corrections {
+                    if orig == &typed_l && target.to_lowercase() == rejected_l {
+                        let sk = RuleStore::stat_key_ctx(prev, &typed_l);
+                        saved_ctxs.push((
+                            prev.clone(),
+                            target.clone(),
+                            store.state().rule_stats.get(&sk).cloned(),
+                        ));
+                    }
+                }
+                let pair_suffix = format!(":{typed_l}->{rejected_l}");
+                let ctx_suffix = format!("|{typed_l}->{rejected_l}");
+                let corr_keys: Vec<String> = store
+                    .state()
+                    .staged_corrections
+                    .keys()
+                    .filter(|k| k.ends_with(&pair_suffix))
+                    .cloned()
+                    .collect();
+                let ctx_keys: Vec<String> = store
+                    .state()
+                    .staged_context
+                    .keys()
+                    .filter(|k| k.ends_with(&ctx_suffix))
+                    .cloned()
+                    .collect();
+                let mut saved_staged = Vec::new();
+                for k in corr_keys {
+                    if let Some(snap) = store.snapshot_staged_entry("fix", &k) {
+                        saved_staged.push(("fix".to_string(), k, snap));
+                    }
+                }
+                for k in ctx_keys {
+                    if let Some(snap) = store.snapshot_staged_entry("context", &k) {
+                        saved_staged.push(("context".to_string(), k, snap));
+                    }
+                }
+
+                let deleted_any = !saved_fixes.is_empty()
+                    || !saved_ctxs.is_empty()
+                    || !saved_staged.is_empty();
+                let added = store.add_user_blocklist_pair(typed, rejected).map_err(e)?;
+                if !added && !deleted_any {
+                    None
+                } else {
+                    let mut inv = Vec::new();
+                    if added {
+                        inv.push(Self::RemoveBlock {
+                            typed: typed_l.clone(),
+                            rejected: rejected_l.clone(),
+                        });
+                    } else {
+                        inv.push(Self::RestoreRuleStat {
+                            stat_key: blk_stat_key,
+                            stat: prev_blk_stat,
+                        });
+                    }
+                    for (lang_id, target, prev_stat) in saved_fixes {
+                        let sk = RuleStore::stat_key_fix(&lang_id, &typed_l);
+                        inv.push(Self::SetFix {
+                            lang: LangId(lang_id),
+                            typed: typed_l.clone(),
+                            fixed: target,
+                        });
+                        inv.push(Self::RestoreRuleStat {
+                            stat_key: sk,
+                            stat: prev_stat,
+                        });
+                    }
+                    for (prev, target, prev_stat) in saved_ctxs {
+                        let sk = RuleStore::stat_key_ctx(&prev, &typed_l);
+                        inv.push(Self::SetContext {
+                            prev,
+                            typed: typed_l.clone(),
+                            fixed: target,
+                        });
+                        inv.push(Self::RestoreRuleStat {
+                            stat_key: sk,
+                            stat: prev_stat,
+                        });
+                    }
+                    for (queue, key, snapshot) in saved_staged {
+                        inv.push(Self::RestoreStaged {
+                            queue,
+                            key,
+                            snapshot,
+                        });
+                    }
+                    Some(if inv.len() == 1 {
+                        inv.pop().unwrap()
+                    } else {
+                        Self::Batch(inv)
+                    })
+                }
+            }
             Self::RemoveBlock { typed, rejected } => store
                 .remove_blocklist_pair(typed, rejected)
                 .map_err(e)?
@@ -130,6 +307,7 @@ impl StoreOp {
                 .map_err(e)?
                 .then(|| Self::AddPassthrough { raw: raw.clone() }),
             Self::SetSetting { key, value } => {
+                store.reload_if_modified();
                 let before = store.get_setting(key);
                 let (canon, saved) = store.set_setting(key, value).map_err(e)?;
                 match before {
@@ -141,21 +319,64 @@ impl StoreOp {
                 }
             }
             Self::SetAppProfile { app, profile } => {
-                let before = store
+                store.reload_if_modified();
+                let norm_app = normalize_program_id(app);
+                let prev_entries = store
                     .compiled()
                     .app_profiles
-                    .classify_explicit_override(app);
-                if before == *profile {
+                    .matching_override_entries(app);
+                let already_exact = match profile {
+                    None => prev_entries.is_empty(),
+                    Some(p) => {
+                        prev_entries.len() == 1
+                            && prev_entries[0].0 == *p
+                            && prev_entries[0].1 == norm_app
+                    }
+                };
+                if already_exact {
                     return Ok(None);
                 }
-                store.remove_app_profile_override(None, app).map_err(e)?;
-                if let Some(p) = profile {
-                    store.add_app_profile_override(*p, app).map_err(e)?;
+                let mut removed = Vec::new();
+                for (old_p, old_entry) in prev_entries {
+                    match store.remove_app_profile_override(Some(old_p), &old_entry) {
+                        Ok(true) => removed.push((old_p, old_entry)),
+                        Ok(false) => {}
+                        Err(err) => {
+                            for (rb_p, rb_entry) in removed.into_iter().rev() {
+                                let _ = store.add_app_profile_override(rb_p, &rb_entry);
+                            }
+                            return Err(e(err));
+                        }
+                    }
                 }
-                Some(Self::SetAppProfile {
-                    app: app.clone(),
-                    profile: before,
-                })
+                if let Some(p) = profile {
+                    if let Err(err) = store.add_app_profile_override(*p, app) {
+                        for (rb_p, rb_entry) in removed.into_iter().rev() {
+                            let _ = store.add_app_profile_override(rb_p, &rb_entry);
+                        }
+                        return Err(e(err));
+                    }
+                }
+                let mut inv = Vec::new();
+                if profile.is_some() && !removed.iter().any(|(_, entry)| entry == &norm_app) {
+                    inv.push(Self::SetAppProfile {
+                        app: norm_app,
+                        profile: None,
+                    });
+                }
+                for (old_p, old_entry) in removed {
+                    inv.push(Self::SetAppProfile {
+                        app: old_entry,
+                        profile: Some(old_p),
+                    });
+                }
+                if inv.is_empty() {
+                    None
+                } else if inv.len() == 1 {
+                    Some(inv.pop().unwrap())
+                } else {
+                    Some(Self::Batch(inv))
+                }
             }
             Self::KeepRule { stat_key, inner } => {
                 store.reload_if_modified();
@@ -198,20 +419,9 @@ impl StoreOp {
                 }
             }
             Self::RestoreRuleStat { stat_key, stat } => {
-                store.reload_if_modified();
-                let prev = store.state().rule_stats.get(stat_key).cloned();
-                match stat {
-                    Some(s) => {
-                        store
-                            .state_mut()
-                            .rule_stats
-                            .insert(stat_key.clone(), s.clone());
-                    }
-                    None => {
-                        store.state_mut().rule_stats.remove(stat_key);
-                    }
-                }
-                store.flush_state().map_err(e)?;
+                let prev = store
+                    .restore_rule_stat(stat_key, stat.clone())
+                    .map_err(e)?;
                 Some(Self::RestoreRuleStat {
                     stat_key: stat_key.clone(),
                     stat: prev,
@@ -222,20 +432,33 @@ impl StoreOp {
                 key,
                 canonical,
             } => {
+                store.reload_if_modified();
                 let add_op = staged_to_add_op(queue, key, canonical.as_deref())?;
-                let snapshot = snapshot_staged_entry(store, queue, key);
+                let mut snapshot = store.snapshot_staged_entry(queue, key);
+                if let Some(ref mut snap) = snapshot {
+                    if snap.canonical.is_none() {
+                        snap.canonical = canonical.clone();
+                    }
+                }
                 let mut inv = Vec::new();
                 if let Some(op_inv) = add_op.apply(store)? {
                     inv.push(op_inv);
                 }
-                let dismissed = store.dismiss_staged_entry(queue, key).map_err(e)?;
+                let dismissed = match store.dismiss_staged_entry(queue, key) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        for rb in inv.into_iter().rev() {
+                            let _ = rb.apply(store);
+                        }
+                        return Err(e(err));
+                    }
+                };
                 if dismissed {
-                    if let Some((count, snap_canon)) = snapshot {
+                    if let Some(snapshot) = snapshot {
                         inv.push(Self::RestoreStaged {
                             queue: queue.clone(),
                             key: key.clone(),
-                            count,
-                            canonical: snap_canon.or_else(|| canonical.clone()),
+                            snapshot,
                         });
                     }
                 }
@@ -247,14 +470,14 @@ impl StoreOp {
                 }
             }
             Self::DismissStaged { queue, key } => {
-                let snapshot = snapshot_staged_entry(store, queue, key);
+                store.reload_if_modified();
+                let snapshot = store.snapshot_staged_entry(queue, key);
                 let dismissed = store.dismiss_staged_entry(queue, key).map_err(e)?;
                 if dismissed {
-                    snapshot.map(|(count, canonical)| Self::RestoreStaged {
+                    snapshot.map(|snapshot| Self::RestoreStaged {
                         queue: queue.clone(),
                         key: key.clone(),
-                        count,
-                        canonical,
+                        snapshot,
                     })
                 } else {
                     None
@@ -263,44 +486,12 @@ impl StoreOp {
             Self::RestoreStaged {
                 queue,
                 key,
-                count,
-                canonical,
+                snapshot,
             } => {
-                store.reload_if_modified();
-                let st = store.state_mut();
-                let restored = match queue.as_str() {
-                    "fix" | "case_fix" => {
-                        st.staged_corrections.insert(key.clone(), *count);
-                        true
-                    }
-                    "context" => {
-                        st.staged_context.insert(key.clone(), *count);
-                        true
-                    }
-                    "untouched_word" | "case_upgrade" => {
-                        st.untouched_unknowns.insert(key.clone(), *count);
-                        if let Some(canon) = canonical {
-                            st.staged_personal_canonical
-                                .insert(key.clone(), canon.clone());
-                        }
-                        true
-                    }
-                    "personal_demote" | "undo_keep" => {
-                        st.staged_undo_keep.insert(key.clone(), *count);
-                        true
-                    }
-                    "contraction_reject" => {
-                        st.staged_contraction_rejects.insert(key.clone(), *count);
-                        true
-                    }
-                    "telex_passthrough" => {
-                        st.staged_telex_passthrough.insert(key.clone(), *count);
-                        true
-                    }
-                    _ => false,
-                };
-                if restored {
-                    store.flush_state().map_err(e)?;
+                if store
+                    .restore_staged_entry(queue, key, snapshot)
+                    .map_err(e)?
+                {
                     Some(Self::DismissStaged {
                         queue: queue.clone(),
                         key: key.clone(),
@@ -312,8 +503,15 @@ impl StoreOp {
             Self::Batch(ops) => {
                 let mut inv = Vec::new();
                 for op in ops {
-                    if let Some(back) = op.apply(store)? {
-                        inv.push(back);
+                    match op.apply(store) {
+                        Ok(Some(back)) => inv.push(back),
+                        Ok(None) => {}
+                        Err(err) => {
+                            for rollback_op in inv.into_iter().rev() {
+                                let _ = rollback_op.apply(store);
+                            }
+                            return Err(err);
+                        }
                     }
                 }
                 inv.reverse();
@@ -324,38 +522,6 @@ impl StoreOp {
                 }
             }
         })
-    }
-}
-
-fn snapshot_staged_entry(
-    store: &mut RuleStore,
-    queue: &str,
-    key: &str,
-) -> Option<(u32, Option<String>)> {
-    store.reload_if_modified();
-    let st = store.state();
-    match queue {
-        "fix" | "case_fix" => st.staged_corrections.get(key).copied().map(|c| (c, None)),
-        "context" => st.staged_context.get(key).copied().map(|c| (c, None)),
-        "untouched_word" | "case_upgrade" => st.untouched_unknowns.get(key).copied().map(|c| {
-            let canon = st.staged_personal_canonical.get(key).cloned();
-            (c, canon)
-        }),
-        "personal_demote" | "undo_keep" => st.staged_undo_keep.get(key).copied().map(|c| (c, None)),
-        "contraction_reject" => st
-            .staged_contraction_rejects
-            .get(key)
-            .copied()
-            .map(|c| (c, None)),
-        "telex_passthrough" => st
-            .staged_telex_passthrough
-            .get(key)
-            .copied()
-            .into_iter()
-            .chain(st.staged_telex_repairs.get(key).copied())
-            .max()
-            .map(|c| (c, None)),
-        _ => None,
     }
 }
 
@@ -376,6 +542,16 @@ fn staged_to_add_op(queue: &str, key: &str, canonical: Option<&str>) -> Result<S
         }
         "case_fix" => {
             let rest = key.strip_prefix("case:").unwrap_or(key);
+            let (lang, word) = rest
+                .split_once(':')
+                .ok_or_else(|| format!("Malformed staged word '{key}'"))?;
+            Ok(StoreOp::AddWord {
+                lang: LangId(lang.to_string()),
+                word: canonical.unwrap_or(word).to_string(),
+            })
+        }
+        "case_upgrade" => {
+            let rest = key.strip_prefix("case_upgrade:").unwrap_or(key);
             let (lang, word) = rest
                 .split_once(':')
                 .ok_or_else(|| format!("Malformed staged word '{key}'"))?;
@@ -695,21 +871,64 @@ pub fn humanize_rule(rule: &str) -> String {
     }
 }
 
+/// Builds normalized lookup keys for active rules, adding `word_cased:<lang>:<lower>` when a
+/// personal-dict entry already holds canonical uppercase so pending case upgrades remain visible.
+pub fn build_active_rule_keys(rules: &[RuleEntry]) -> BTreeSet<String> {
+    let mut active = BTreeSet::new();
+    for r in rules {
+        match r.kind {
+            RuleKind::Fix => {
+                active.insert(format!(
+                    "fix:{}:{}->{}",
+                    r.lang.as_str(),
+                    r.a,
+                    r.b.to_lowercase()
+                ));
+            }
+            RuleKind::Context => {
+                active.insert(format!("ctx:{}|{}->{}", r.prev, r.a, r.b.to_lowercase()));
+            }
+            RuleKind::Word => {
+                active.insert(format!("word:{}:{}", r.lang.as_str(), r.a));
+                if r.b.chars().any(char::is_uppercase) {
+                    active.insert(format!("word_cased:{}:{}", r.lang.as_str(), r.a));
+                }
+            }
+            RuleKind::Passthrough => {
+                active.insert(format!("pt:{}", r.a));
+            }
+            _ => {}
+        }
+    }
+    active
+}
+
 /// Staging counters keep ticking after a rule graduates; hide ones that are already active rules.
 pub fn staged_already_active(queue: &str, key: &str, active: &BTreeSet<String>) -> bool {
     let probe = match queue {
-        "fix" => key
+        "fix" => key.split_once("->").and_then(|(lhs, rhs)| {
+            lhs.split_once(':').map(|(lang, typed)| {
+                format!(
+                    "fix:{lang}:{}->{}",
+                    typed.to_lowercase(),
+                    rhs.to_lowercase()
+                )
+            })
+        }),
+        "context" => key
             .split_once("->")
-            .and_then(|(lhs, _)| lhs.split_once(':'))
-            .map(|(lang, typed)| format!("fix:{lang}:{typed}")),
-        "context" => key.split_once("->").map(|(lhs, _)| format!("ctx:{lhs}")),
+            .map(|(lhs, rhs)| format!("ctx:{}->{}", lhs.to_lowercase(), rhs.to_lowercase())),
         "untouched_word" => key
             .split_once(':')
             .map(|(lang, w)| format!("word:{lang}:{}", w.to_lowercase())),
         "case_fix" => key
             .strip_prefix("case:")
             .and_then(|r| r.split_once(':'))
-            .map(|(lang, w)| format!("word:{lang}:{}", w.to_lowercase())),
+            .map(|(lang, w)| format!("word_cased:{lang}:{}", w.to_lowercase())),
+        "case_upgrade" => key
+            .strip_prefix("case_upgrade:")
+            .and_then(|r| r.split_once(':'))
+            .map(|(lang, w)| format!("word_cased:{lang}:{}", w.to_lowercase())),
         "telex_passthrough" => Some(format!("pt:{key}")),
         _ => None,
     };
@@ -812,8 +1031,10 @@ pub fn describe_staged_rich(
                 tokens: vec![word.to_string(), shown.to_string()],
             })
         }
-        "case_fix" => {
-            let rest = key.strip_prefix("case:")?;
+        "case_fix" | "case_upgrade" => {
+            let rest = key
+                .strip_prefix("case:")
+                .or_else(|| key.strip_prefix("case_upgrade:"))?;
             let (lang, word) = rest.split_once(':')?;
             let shown = canonical.unwrap_or(word);
             Some(StagedViewMeta {
@@ -1364,7 +1585,7 @@ pub fn op_target_keys(op: &StoreOp, out: &mut Vec<String>) {
             ));
         }
         StoreOp::SetSnippet { trigger, .. } | StoreOp::RemoveSnippet { trigger, .. } => {
-            out.push(format!("snip:{}", trigger.to_lowercase()));
+            out.push(format!("snip:{trigger}"));
         }
         StoreOp::AddBlock { typed, rejected } | StoreOp::RemoveBlock { typed, rejected } => {
             out.push(format!(
@@ -1391,9 +1612,17 @@ pub fn op_target_keys(op: &StoreOp, out: &mut Vec<String>) {
         StoreOp::RestoreRuleStat { stat_key, .. } => {
             out.push(format!("stat:{stat_key}"));
         }
-        StoreOp::PromoteStaged { queue, key, .. }
-        | StoreOp::DismissStaged { queue, key }
-        | StoreOp::RestoreStaged { queue, key, .. } => {
+        StoreOp::PromoteStaged {
+            queue,
+            key,
+            canonical,
+        } => {
+            out.push(format!("staged:{queue}:{key}"));
+            if let Ok(promoted_op) = staged_to_add_op(queue, key, canonical.as_deref()) {
+                op_target_keys(&promoted_op, out);
+            }
+        }
+        StoreOp::DismissStaged { queue, key } | StoreOp::RestoreStaged { queue, key, .. } => {
             out.push(format!("staged:{queue}:{key}"));
         }
         StoreOp::Batch(ops) => {
@@ -1404,16 +1633,22 @@ pub fn op_target_keys(op: &StoreOp, out: &mut Vec<String>) {
     }
 }
 
-/// Returns true if an active history entry's target was overwritten by a later active entry.
+/// Returns true if a history entry's target was overwritten by a later active entry,
+/// blocking both stale Revert and stale Reapply.
 pub fn is_change_superseded(history: &[ChangeEntry], hist_idx: usize) -> bool {
     let Some(entry) = history.get(hist_idx) else {
         return false;
     };
-    if entry.reverted || entry.forward_ops.is_empty() {
+    let entry_ops = if entry.forward_ops.is_empty() {
+        &entry.inverse_ops
+    } else {
+        &entry.forward_ops
+    };
+    if entry_ops.is_empty() {
         return false;
     }
     let mut keys = Vec::new();
-    for op in &entry.forward_ops {
+    for op in entry_ops {
         op_target_keys(op, &mut keys);
     }
     if keys.is_empty() {
@@ -1423,10 +1658,380 @@ pub fn is_change_superseded(history: &[ChangeEntry], hist_idx: usize) -> bool {
         if later.reverted {
             return false;
         }
+        let later_ops = if later.forward_ops.is_empty() {
+            &later.inverse_ops
+        } else {
+            &later.forward_ops
+        };
         let mut later_keys = Vec::new();
-        for op in &later.forward_ops {
+        for op in later_ops {
             op_target_keys(op, &mut later_keys);
         }
         later_keys.iter().any(|k| keys.contains(k))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smartkey_core::Preset;
+
+    #[test]
+    fn add_word_case_upgrade_undo_restores_lowercase_instead_of_deleting() {
+        let mut store = RuleStore::in_memory(Preset::Balanced);
+        let en = LangId::en();
+        store.add_user_personal_word(&en, "domixi").unwrap();
+
+        let op = StoreOp::AddWord {
+            lang: en.clone(),
+            word: "Domixi".to_string(),
+        };
+        let inv = op.apply(&mut store).unwrap().expect("expected inverse op");
+        assert_eq!(
+            store.lookup_explicit_personal_canonical(&en, "domixi"),
+            Some("Domixi")
+        );
+
+        let redo = inv.apply(&mut store).unwrap().expect("expected redo op");
+        assert!(store.compiled().personal_dict.contains("domixi"));
+        assert_eq!(
+            store.lookup_explicit_personal_canonical(&en, "domixi"),
+            Some("domixi")
+        );
+
+        let _ = redo.apply(&mut store).unwrap();
+        assert_eq!(
+            store.lookup_explicit_personal_canonical(&en, "domixi"),
+            Some("Domixi")
+        );
+    }
+
+    #[test]
+    fn dismiss_staged_telex_repairs_undo_restores_repairs_map_only() {
+        let mut store = RuleStore::in_memory(Preset::Balanced);
+        store
+            .state_mut()
+            .staged_telex_repairs
+            .insert("test".to_string(), 2);
+        store.flush_state().unwrap();
+
+        let inv = StoreOp::DismissStaged {
+            queue: "telex_passthrough".to_string(),
+            key: "test".to_string(),
+        }
+        .apply(&mut store)
+        .unwrap()
+        .expect("expected inverse");
+        assert!(!store.state().staged_telex_repairs.contains_key("test"));
+
+        let _ = inv.apply(&mut store).unwrap();
+        assert_eq!(store.state().staged_telex_repairs.get("test").copied(), Some(2));
+        assert!(!store.state().staged_telex_passthrough.contains_key("test"));
+    }
+
+    #[test]
+    fn case_upgrade_visible_when_lowercase_active_and_promotes() {
+        let mut store = RuleStore::in_memory(Preset::Balanced);
+        let en = LangId::en();
+        store.add_user_personal_word(&en, "domixi").unwrap();
+        let active = build_active_rule_keys(&collect_rules(&store));
+        assert!(active.contains("word:en:domixi"));
+        assert!(!active.contains("word_cased:en:domixi"));
+        assert!(!staged_already_active(
+            "case_upgrade",
+            "case_upgrade:en:domixi",
+            &active
+        ));
+        assert!(describe_staged_rich(
+            "case_upgrade",
+            "case_upgrade:en:domixi",
+            Some("Domixi"),
+            2,
+            2
+        )
+        .is_some());
+
+        store
+            .state_mut()
+            .untouched_unknowns
+            .insert("case_upgrade:en:domixi".to_string(), 2);
+        store
+            .state_mut()
+            .staged_personal_canonical
+            .insert("case_upgrade:en:domixi".to_string(), "Domixi".to_string());
+        let inv = StoreOp::PromoteStaged {
+            queue: "case_upgrade".to_string(),
+            key: "case_upgrade:en:domixi".to_string(),
+            canonical: Some("Domixi".to_string()),
+        }
+        .apply(&mut store)
+        .unwrap()
+        .expect("expected inverse");
+        assert_eq!(
+            store.lookup_explicit_personal_canonical(&en, "domixi"),
+            Some("Domixi")
+        );
+        let active_after = build_active_rule_keys(&collect_rules(&store));
+        assert!(staged_already_active(
+            "case_upgrade",
+            "case_upgrade:en:domixi",
+            &active_after
+        ));
+
+        let _ = inv.apply(&mut store).unwrap();
+        assert_eq!(
+            store.lookup_explicit_personal_canonical(&en, "domixi"),
+            Some("domixi")
+        );
+    }
+
+    #[test]
+    fn supersession_tracks_promoted_rules_and_case_sensitive_snippets() {
+        let mk_entry = |id: u64, ops: Vec<StoreOp>| ChangeEntry {
+            id,
+            ts_ms: 0,
+            screen: crate::types::Screen::Review,
+            kind: ChangeKind::Added,
+            summary: String::new(),
+            forward_ops: ops,
+            inverse_ops: Vec::new(),
+            reverted: false,
+        };
+        let history = vec![
+            mk_entry(
+                1,
+                vec![StoreOp::PromoteStaged {
+                    queue: "fix".to_string(),
+                    key: "en:teh->the".to_string(),
+                    canonical: None,
+                }],
+            ),
+            mk_entry(
+                2,
+                vec![StoreOp::RemoveFix {
+                    lang: LangId::en(),
+                    typed: "teh".to_string(),
+                    fixed: "the".to_string(),
+                }],
+            ),
+            mk_entry(
+                3,
+                vec![StoreOp::SetSnippet {
+                    trigger: "brb".to_string(),
+                    expansion: "be right back".to_string(),
+                }],
+            ),
+            mk_entry(
+                4,
+                vec![StoreOp::SetSnippet {
+                    trigger: "BRB".to_string(),
+                    expansion: "BE RIGHT BACK".to_string(),
+                }],
+            ),
+        ];
+        assert!(is_change_superseded(&history, 0));
+        assert!(!is_change_superseded(&history, 2));
+    }
+
+    #[test]
+    fn batch_mid_error_rolls_back_prior_delete_and_reverted_entry_is_superseded_by_newer_change() {
+        let mut store = RuleStore::in_memory(Preset::Balanced);
+        store.add_user_telex_passthrough("aur").unwrap();
+        let stat_key = RuleStore::stat_key_pt("aur");
+        store.state_mut().rule_stats.insert(
+            stat_key.clone(),
+            smartkey_core::RuleStat {
+                origin: smartkey_core::RuleOrigin::Manual,
+                created_epoch_ms: 1000,
+                last_hit_epoch_ms: Some(2000),
+                hits: 4,
+            },
+        );
+        let del = StoreOp::DeleteRule {
+            stat_key: Some(stat_key.clone()),
+            inner: Box::new(StoreOp::RemovePassthrough {
+                raw: "aur".to_string(),
+            }),
+        };
+        let bad_add = StoreOp::AddPassthrough {
+            raw: "nước".to_string(),
+        };
+        assert!(StoreOp::Batch(vec![del, bad_add]).apply(&mut store).is_err());
+        assert!(store.compiled().telex_passthrough.contains("aur"));
+        assert_eq!(store.state().rule_stats.get(&stat_key).map(|s| s.hits), Some(4));
+
+        let mk_entry = |id: u64, reverted: bool, ops: Vec<StoreOp>| ChangeEntry {
+            id,
+            ts_ms: 0,
+            screen: crate::types::Screen::Review,
+            kind: ChangeKind::Added,
+            summary: String::new(),
+            forward_ops: ops,
+            inverse_ops: Vec::new(),
+            reverted,
+        };
+        let history = vec![
+            mk_entry(
+                1,
+                true,
+                vec![StoreOp::SetSetting {
+                    key: "settings.enabled".to_string(),
+                    value: "false".to_string(),
+                }],
+            ),
+            mk_entry(
+                2,
+                false,
+                vec![StoreOp::SetSetting {
+                    key: "settings.enabled".to_string(),
+                    value: "true".to_string(),
+                }],
+            ),
+        ];
+        assert!(is_change_superseded(&history, 0));
+    }
+
+    #[test]
+    fn cycle11_ops_preserve_stats_restore_blocked_fixes_downgrade_case_and_segment_reset() {
+        use smartkey_core::UserRuleView;
+        let mut store = RuleStore::in_memory(Preset::Balanced);
+        let en = LangId::en();
+
+        // 1. AddWord allows manual uppercase -> lowercase downgrade with reversible undo
+        //    and preserves prior RuleStat (origin + hits).
+        store.add_user_personal_word(&en, "GitHub").unwrap();
+        let word_sk = RuleStore::stat_key_word("en", "github");
+        store.state_mut().rule_stats.insert(
+            word_sk.clone(),
+            smartkey_core::RuleStat {
+                origin: smartkey_core::RuleOrigin::Untouched3x,
+                created_epoch_ms: 500,
+                last_hit_epoch_ms: Some(1500),
+                hits: 11,
+            },
+        );
+        let down = StoreOp::AddWord {
+            lang: en.clone(),
+            word: "github".to_string(),
+        }
+        .apply(&mut store)
+        .unwrap()
+        .expect("downgrade inverse");
+        assert_eq!(
+            store.lookup_explicit_personal_canonical(&en, "github"),
+            Some("github")
+        );
+        let _ = down.apply(&mut store).unwrap();
+        assert_eq!(
+            store.lookup_explicit_personal_canonical(&en, "github"),
+            Some("GitHub")
+        );
+        let restored_word_stat = store.state().rule_stats.get(&word_sk).unwrap();
+        assert_eq!(
+            restored_word_stat.origin,
+            smartkey_core::RuleOrigin::Untouched3x
+        );
+        assert_eq!(restored_word_stat.hits, 11);
+
+        // 2. SetFix undo restores learned origin and hit count.
+        store.add_correction(&en, "hte", "the");
+        let fix_sk = RuleStore::stat_key_fix("en", "hte");
+        store.state_mut().rule_stats.insert(
+            fix_sk.clone(),
+            smartkey_core::RuleStat {
+                origin: smartkey_core::RuleOrigin::ManualFix2x,
+                created_epoch_ms: 1000,
+                last_hit_epoch_ms: Some(2000),
+                hits: 7,
+            },
+        );
+        let fix_inv = StoreOp::SetFix {
+            lang: en.clone(),
+            typed: "hte".to_string(),
+            fixed: "they".to_string(),
+        }
+        .apply(&mut store)
+        .unwrap()
+        .expect("set fix inverse");
+        let _ = fix_inv.apply(&mut store).unwrap();
+        assert_eq!(store.lookup_correction("hte"), Some("the"));
+        let restored = store.state().rule_stats.get(&fix_sk).unwrap();
+        assert_eq!(restored.origin, smartkey_core::RuleOrigin::ManualFix2x);
+        assert_eq!(restored.hits, 7);
+
+        // 3. AddBlock undo restores deleted fix and its RuleStat.
+        let blk_inv = StoreOp::AddBlock {
+            typed: "hte".to_string(),
+            rejected: "the".to_string(),
+        }
+        .apply(&mut store)
+        .unwrap()
+        .expect("add block inverse");
+        assert!(store.lookup_correction("hte").is_none());
+        let _ = blk_inv.apply(&mut store).unwrap();
+        assert!(!store.is_pair_blocked("hte", "the"));
+        assert_eq!(store.lookup_correction("hte"), Some("the"));
+        assert_eq!(store.state().rule_stats.get(&fix_sk).unwrap().hits, 7);
+
+        // 4. SetAppProfile resets segment-matched override and undo restores the segment rule.
+        store
+            .add_app_profile_override(smartkey_core::AppProfile::Bypass, "firefox")
+            .unwrap();
+        let app_inv = StoreOp::SetAppProfile {
+            app: "org.mozilla.firefox".to_string(),
+            profile: None,
+        }
+        .apply(&mut store)
+        .unwrap()
+        .expect("segment reset inverse");
+        assert_eq!(
+            store
+                .compiled()
+                .app_profiles
+                .classify_explicit_override("org.mozilla.firefox"),
+            None
+        );
+        let _ = app_inv.apply(&mut store).unwrap();
+        assert_eq!(
+            store
+                .compiled()
+                .app_profiles
+                .classify_explicit_override("org.mozilla.firefox"),
+            Some(smartkey_core::AppProfile::Bypass)
+        );
+
+        // 5. staged_already_active compares target too (`teh->tea` stays visible when `teh->the` active).
+        let active = build_active_rule_keys(&collect_rules(&store));
+        assert!(staged_already_active("fix", "en:hte->the", &active));
+        assert!(!staged_already_active("fix", "en:hte->tea", &active));
+
+        // 6. is_change_superseded falls back to inverse_ops when forward_ops is empty (partial batch).
+        let history = vec![
+            ChangeEntry {
+                id: 1,
+                ts_ms: 0,
+                screen: crate::types::Screen::Review,
+                kind: ChangeKind::Removed,
+                summary: String::new(),
+                forward_ops: Vec::new(),
+                inverse_ops: vec![StoreOp::AddPassthrough {
+                    raw: "aur".to_string(),
+                }],
+                reverted: false,
+            },
+            ChangeEntry {
+                id: 2,
+                ts_ms: 0,
+                screen: crate::types::Screen::Review,
+                kind: ChangeKind::Added,
+                summary: String::new(),
+                forward_ops: vec![StoreOp::AddPassthrough {
+                    raw: "aur".to_string(),
+                }],
+                inverse_ops: Vec::new(),
+                reverted: false,
+            },
+        ];
+        assert!(is_change_superseded(&history, 0));
+    }
 }

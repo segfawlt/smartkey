@@ -45,14 +45,13 @@ fn parse_screen(raw: &str) -> Result<Screen, String> {
     }
 }
 
-fn parse_args() -> Result<(LaunchConfig, bool), String> {
+fn parse_args_from(args: &[String]) -> Result<(LaunchConfig, bool), String> {
     let mut config_dir: Option<PathBuf> = None;
     let mut log_dir: Option<PathBuf> = None;
     let mut scale_override: Option<f32> = None;
     let mut initial_screen = Screen::Activity;
     let mut print_theme = false;
 
-    let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -65,6 +64,9 @@ fn parse_args() -> Result<(LaunchConfig, bool), String> {
                 let Some(val) = args.get(i) else {
                     return Err("--dir requires a path".to_string());
                 };
+                if val.trim().is_empty() {
+                    return Err("--dir path cannot be empty".to_string());
+                }
                 config_dir = Some(PathBuf::from(val));
             }
             "--log-dir" => {
@@ -72,6 +74,9 @@ fn parse_args() -> Result<(LaunchConfig, bool), String> {
                 let Some(val) = args.get(i) else {
                     return Err("--log-dir requires a path".to_string());
                 };
+                if val.trim().is_empty() {
+                    return Err("--log-dir path cannot be empty".to_string());
+                }
                 log_dir = Some(PathBuf::from(val));
             }
             "--scale" => {
@@ -113,7 +118,12 @@ fn parse_args() -> Result<(LaunchConfig, bool), String> {
     ))
 }
 
-fn run_print_theme() {
+fn parse_args() -> Result<(LaunchConfig, bool), String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    parse_args_from(&args)
+}
+
+fn run_print_theme(scale_override: Option<f32>) {
     let pal = AppPalette::resolve(ThemeChoice::System, iced::theme::Mode::Light);
     let font_info = detect_desktop_scale();
     println!("source: {}", pal.source_label);
@@ -122,7 +132,14 @@ fn run_print_theme() {
         "font: {}",
         font_info.family.as_deref().unwrap_or("system sans-serif")
     );
-    println!("scale: {:.2}x ({})", font_info.factor, font_info.source);
+    if let Some(ov) = scale_override {
+        println!(
+            "scale: {:.2}x (--scale override, detected {:.2}x {})",
+            ov, font_info.factor, font_info.source
+        );
+    } else {
+        println!("scale: {:.2}x ({})", font_info.factor, font_info.source);
+    }
     println!("bg: {}", format_hex(pal.bg));
     println!("surface: {}", format_hex(pal.surface));
     println!("sidebar: {}", format_hex(pal.sidebar));
@@ -144,7 +161,7 @@ pub fn main() -> ExitCode {
     };
 
     if print_theme {
-        run_print_theme();
+        run_print_theme(launch.scale_override);
         return ExitCode::SUCCESS;
     }
 
@@ -176,5 +193,25 @@ pub fn main() -> ExitCode {
             eprintln!("smartkey-gui failed: {err}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_args_rejects_empty_dirs_and_preserves_scale_for_print_theme() {
+        assert!(parse_args_from(&args(&["--dir", ""])).is_err());
+        assert!(parse_args_from(&args(&["--log-dir", "   "])).is_err());
+        assert!(parse_args_from(&args(&["--scale", "9.9"])).is_err());
+        let (cfg, print_theme) =
+            parse_args_from(&args(&["--scale", "1.25", "--print-theme"])).unwrap();
+        assert!(print_theme);
+        assert_eq!(cfg.scale_override, Some(1.25));
     }
 }

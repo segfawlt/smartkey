@@ -1336,8 +1336,13 @@ fn collect_gtk_tokens(
         return;
     };
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut in_comment = false;
     for raw_line in contents.lines() {
-        let line = strip_css_comment(raw_line).trim();
+        let stripped = strip_css_comments_line(raw_line, &mut in_comment);
+        let line = stripped.trim();
+        if line.is_empty() {
+            continue;
+        }
         if let Some(import_target) = parse_css_import(line) {
             let child = Path::new(&import_target);
             let resolved = if child.is_absolute() {
@@ -1361,12 +1366,30 @@ fn collect_gtk_tokens(
     }
 }
 
-fn strip_css_comment(line: &str) -> &str {
-    match (line.find("/*"), line.find("*/")) {
-        (Some(start), Some(end)) if end > start && start == 0 => &line[end + 2..],
-        (Some(start), None) if line.trim_start().starts_with("/*") => &line[..start],
-        _ => line,
+fn strip_css_comments_line<'a>(raw: &'a str, in_comment: &mut bool) -> std::borrow::Cow<'a, str> {
+    if !*in_comment && !raw.contains("/*") {
+        return std::borrow::Cow::Borrowed(raw);
     }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if *in_comment {
+            if let Some(end) = rest.find("*/") {
+                *in_comment = false;
+                rest = &rest[end + 2..];
+            } else {
+                break;
+            }
+        } else if let Some(start) = rest.find("/*") {
+            out.push_str(&rest[..start]);
+            rest = &rest[start + 2..];
+            *in_comment = true;
+        } else {
+            out.push_str(rest);
+            break;
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 fn parse_css_import(line: &str) -> Option<String> {
@@ -1411,6 +1434,9 @@ fn resolve_gtk_token(
 fn parse_color_literal(raw: &str) -> Option<Color> {
     let s = raw.trim();
     if let Some(h) = s.strip_prefix('#') {
+        if !h.is_ascii() {
+            return None;
+        }
         if h.len() == 6 {
             let r = u8::from_str_radix(&h[0..2], 16).ok()?;
             let g = u8::from_str_radix(&h[2..4], 16).ok()?;
@@ -1561,6 +1587,9 @@ pub fn parse_qt6ct_palette(conf_path: &Path) -> Option<AppPalette> {
 
 fn parse_qt_argb(raw: &str) -> Option<Color> {
     let s = raw.trim().strip_prefix('#')?;
+    if !s.is_ascii() {
+        return None;
+    }
     if s.len() == 8 {
         let r = u8::from_str_radix(&s[2..4], 16).ok()?;
         let g = u8::from_str_radix(&s[4..6], 16).ok()?;
@@ -1783,7 +1812,10 @@ mod tests {
 @define-color accent_color #89cbfb;
 @define-color accent_fg_color #00405f;
 @define-color accent_bg_color #89cbfb;
-@define-color window_bg_color #161a1d;
+/* multi-line
+@define-color window_bg_color #ff0000;
+*/
+@define-color window_bg_color #161a1d; /* trailing */
 @define-color window_fg_color #f8f9fd;
 @define-color view_bg_color #101417;
 @define-color sidebar_bg_color #1c2024;
@@ -1926,5 +1958,15 @@ mod tests {
         assert_eq!(info.factor, 1.10);
         assert_eq!(info.source, "GTK 11pt");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn color_parsers_reject_non_ascii_utf8_hash_literals_without_panic() {
+        assert_eq!(parse_color_literal("#ấấ"), None);
+        assert_eq!(parse_color_literal("#ấấab"), None);
+        assert_eq!(parse_qt_argb("#ấấ"), None);
+        assert_eq!(parse_qt_argb("#ấấab"), None);
+        assert!(parse_color_literal("#112233").is_some());
+        assert!(parse_qt_argb("#ff112233").is_some());
     }
 }

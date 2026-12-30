@@ -120,8 +120,10 @@ pub(super) fn setting_value_spans(
         }
         Control::Choice(opts) if show_all => {
             let mut spans = vec![Span::styled("‹ ", Style::default().fg(MUTED))];
+            let mut matched = false;
             for (v, label) in opts {
                 if *v == value {
+                    matched = true;
                     spans.push(Span::styled(
                         format!("[{label}]"),
                         Style::default().add_modifier(Modifier::BOLD),
@@ -129,6 +131,13 @@ pub(super) fn setting_value_spans(
                 } else {
                     spans.push(Span::styled(label.to_string(), Style::default().fg(MUTED)));
                 }
+                spans.push(Span::raw(" "));
+            }
+            if !matched {
+                spans.push(Span::styled(
+                    format!("[{value}]"),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ));
                 spans.push(Span::raw(" "));
             }
             spans.push(Span::styled("›", Style::default().fg(MUTED)));

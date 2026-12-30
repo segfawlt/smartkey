@@ -91,7 +91,6 @@ lm	shield	làm / lắm (ViSoLex: both)	"đẹp lm" (lắm) vs "lm gì" (làm); b
 bjo	shield	bây giờ / bao giờ (ViSoLex: bao giờ)	2-way; below expansion bar
 bt	shield	bình thường / biết / bài tập (ViSoLex: 3 readings)	OVERRIDES spec example; corpus shows real 3-way split
 cmn	shield	chúc mừng / con mẹ nó (ViSoLex: con mẹ nó)	expansion would inject profanity into birthday wishes
-nc2	dropped	(them; nc shielded above)	placeholder removed
 sg	shield	Sài Gòn (place code)	proper-noun code kept verbatim
 hcm	shield	Hồ Chí Minh (place code)	proper-noun code kept verbatim
 dn	shield	Đà Nẵng (place code)	proper-noun code kept verbatim

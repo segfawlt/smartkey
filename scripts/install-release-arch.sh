@@ -17,4 +17,4 @@ fi
 TMP_INSTALLER="$(mktemp)"
 trap 'rm -f "${TMP_INSTALLER}"' EXIT
 curl -fsSL --retry 3 "https://github.com/${REPO}/releases/latest/download/install.sh" -o "${TMP_INSTALLER}"
-exec bash "${TMP_INSTALLER}" --method pacman "$@"
+bash "${TMP_INSTALLER}" --method pacman "$@"

@@ -158,7 +158,7 @@ Across mobile and desktop, existing typing tools split into four disconnected ca
 | **License** | LGPL-2.1+ (`bamboo-core` MIT) | **GPL-3.0-or-later** |
 | **Typing Mode** | Inline underlined preedit default (SurroundingText/BS modes flaky on Wayland Electron) | **Non-preedit (underline-free)** everywhere via `uinput` (`fcitx5-lotus-server`) |
 | **Bilingual Handling** | Single-word `AutoNonVnRestore` + manual macro/spellcheck toggle | Single-word `AutoNonVnRestore` + app exclusions + Emoji picker |
-| **Shared Blindspots** | 1. **Zero English autocorrect** (`chagnes`, `woryr`, `im`, `dont` stay broken).<br>2. **Short-word Telex collisions:** English words that happen to be valid Vietnamese syllables get accented mid-English sentence (`it is` → `it í`, `she has a bus` → `she há a bú`, `of` → `ò`, `if` → `ì`, `or` → `ỏ`).<br>3. **Tech acronym collisions:** `aur` → `ảu`, `os` → `ó`, `ux` → `ũ`, `qa` → `qả` unless manually added to a GUI exception list. | Same bilingual blindspots — making `fcitx5-lotus` the ideal Phase 2 consumer of `smartkey`'s public `fcitx5` addon API (`smartkey_public.h`). |
+| **Shared Blindspots** | 1. **Zero English autocorrect** (`chagnes`, `woryr`, `im`, `dont` stay broken).<br>2. **Short-word Telex collisions:** English words that happen to be valid Vietnamese syllables get accented mid-English sentence (`it is` → `it í`, `she has a bus` → `she há a bú`, `of` → `ò`, `if` → `ì`, `or` → `ỏ`).<br>3. **Tech acronym collisions:** `aur` → `ảu`, `os` → `ó`, `ux` → `ũ`, `qa` → `qả` unless manually added to a GUI exception list. | Same bilingual blindspots — making `fcitx5-lotus` the ideal Phase 2 consumer of `smartkey`'s public C ABI (`crates/smartkey-ffi/include/smartkey.h`). |
 
 ---
 
@@ -185,6 +185,6 @@ Across mobile and desktop, existing typing tools split into four disconnected ca
 3. **Developer Prose Hygiene — Markdown Backtick Immunity (`` `...` ``):**
    - Automatically suspends autocorrect inside inline `` `code` `` and fenced ` ``` ` blocks in Discord, Slack, and GitHub PRs so `` `im` `` and `` `teh_var` `` are never mangled.
 4. **Decoupled Architecture (`smartkey` Standalone + `fcitx5-lotus` Bilingual Bridge):**
-   - **Phase 1 (Repo 1 — `smartkey`):** Pure, lightweight English core + `fcitx5` addon for any Linux English user, exporting `smartkey_public.h`.
+   - **Phase 1 (Repo 1 — `smartkey`):** Pure, lightweight English core + `fcitx5` addon for any Linux English user, exporting `crates/smartkey-ffi/include/smartkey.h`.
    - **Phase 2 (`fcitx5-lotus` integration):** Seamless 24/7 bilingual VI+EN mode adding **English-Sentence Momentum Shield** (stopping `it is` → `it í` and `she has` → `she há`) and **1-Backspace Telex Immunity Learning** (`ảu` → `aur`, `ó` → `os` learned automatically into `rules.toml`).
    - **Phase 3 (`HeliBoard` Android):** Same Rust `smartkey-core` + `rules.toml` format over JNI.

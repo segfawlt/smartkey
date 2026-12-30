@@ -1,6 +1,6 @@
 [Addon]
 Name=SmartKey Autocorrect
-Comment=On-device PC English autocorrect, backspace learner, and fcitx5-lotus Telex bridge
+Comment=On-device PC multi-language autocorrect, backspace learner, and fcitx5-lotus Telex bridge
 Type=SharedLibrary
 Library=@SMARTKEY_LIBRARY_SPEC@
 Category=Module

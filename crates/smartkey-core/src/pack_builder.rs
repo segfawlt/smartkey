@@ -1,8 +1,35 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
-use std::io::{Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static FETCH_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
+const MAX_SOURCE_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
+
+struct TempPathGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempPathGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
 
 use fst::MapBuilder;
 use serde::Deserialize;
@@ -379,6 +406,77 @@ fn resolve_cache_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> PathBuf {
     PathBuf::from("data/sources")
 }
 
+fn validate_safe_relative_path<'a>(rel: &'a str, label: &str) -> Result<&'a Path, String> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label}: path must not be empty"));
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        return Err(format!("{label}: absolute path {rel:?} is not allowed"));
+    }
+    let mut has_normal = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(_) => has_normal = true,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(format!("{label}: path traversal in {rel:?} is not allowed"));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!("{label}: path {rel:?} contains no file component"));
+    }
+    Ok(path)
+}
+
+fn validate_relative_model_path<'a>(rel: &'a str, label: &str) -> Result<&'a Path, String> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label}: path must not be empty"));
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        return Err(format!("{label}: absolute path {rel:?} is not allowed"));
+    }
+    let mut leading_parents = 0usize;
+    let mut seen_normal = false;
+    let mut last_is_normal = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(_) => {
+                seen_normal = true;
+                last_is_normal = true;
+            }
+            std::path::Component::CurDir => {
+                last_is_normal = false;
+            }
+            std::path::Component::ParentDir => {
+                if seen_normal {
+                    return Err(format!("{label}: path traversal in {rel:?} is not allowed"));
+                }
+                leading_parents += 1;
+                if leading_parents > 2 {
+                    return Err(format!(
+                        "{label}: path traversal in {rel:?} exceeds 2 parent levels"
+                    ));
+                }
+                last_is_normal = false;
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(format!("{label}: path traversal in {rel:?} is not allowed"));
+            }
+        }
+    }
+    if !seen_normal || !last_is_normal {
+        return Err(format!("{label}: path {rel:?} must end in a file component"));
+    }
+    Ok(path)
+}
+
 fn resolve_source_path(
     pack_dir: &Path,
     cache_dir: &Path,
@@ -387,10 +485,12 @@ fn resolve_source_path(
     spec: &SourceSpec,
 ) -> Result<(PathBuf, bool), String> {
     if let Some(rel) = spec.path.as_deref().filter(|s| !s.trim().is_empty()) {
-        return Ok((pack_dir.join(rel), true));
+        let safe = validate_safe_relative_path(rel, &format!("source {src_name:?} path"))?;
+        return Ok((pack_dir.join(safe), true));
     }
     if let Some(rel) = spec.cache_file.as_deref().filter(|s| !s.trim().is_empty()) {
-        return Ok((cache_dir.join(rel), false));
+        let safe = validate_safe_relative_path(rel, &format!("source {src_name:?} cache_file"))?;
+        return Ok((cache_dir.join(safe), false));
     }
     if let Some(url) = spec.url.as_deref().filter(|s| !s.trim().is_empty()) {
         let base = url
@@ -413,7 +513,16 @@ fn resolve_source_path(
         } else {
             base.to_string()
         };
-        return Ok((cache_dir.join(lang).join(decompressed_name), false));
+        let safe_name =
+            validate_safe_relative_path(&decompressed_name, &format!("source {src_name:?} filename"))?;
+        if safe_name.components().count() != 1
+            || !matches!(safe_name.components().next(), Some(std::path::Component::Normal(_)))
+        {
+            return Err(format!(
+                "source {src_name:?}: derived cache filename {decompressed_name:?} must be a single path segment"
+            ));
+        }
+        return Ok((cache_dir.join(lang).join(safe_name), false));
     }
     Err(format!(
         "source {src_name:?} must specify `path`, `cache_file`, or `url`"
@@ -422,8 +531,23 @@ fn resolve_source_path(
 
 fn parse_tar_octal_or_base256(field: &[u8]) -> Result<u64, String> {
     if field.first().is_some_and(|&b| (b & 0x80) != 0) {
-        let mut val = (field[0] & 0x7F) as u64;
-        for &b in &field[1..] {
+        if (field[0] & 0x40) != 0 {
+            return Err("negative tar base-256 size is unsupported".to_string());
+        }
+        let start = if field.len() > 8 {
+            if (field[0] & 0x7F) != 0 || field[1..field.len() - 8].iter().any(|&b| b != 0) {
+                return Err("tar base-256 size overflows u64".to_string());
+            }
+            field.len() - 8
+        } else {
+            0
+        };
+        let mut val = if start == 0 {
+            (field[0] & 0x7F) as u64
+        } else {
+            field[start] as u64
+        };
+        for &b in &field[start + 1..] {
             val = (val << 8) | (b as u64);
         }
         return Ok(val);
@@ -460,6 +584,7 @@ fn extract_tar_gz_member(
 
     let mut hdr = [0u8; 512];
     let mut found = false;
+    let mut created_dest = false;
     let mut extract_err: Option<String> = None;
 
     loop {
@@ -493,8 +618,21 @@ fn extract_tar_gz_member(
         };
         let is_regular = typeflag == b'0' || typeflag == 0;
         if is_regular && full_path.ends_with(suffix) {
-            let mut out = match fs::File::create(dest_file_path) {
-                Ok(f) => f,
+            if size > MAX_SOURCE_EXTRACT_BYTES {
+                extract_err = Some(format!(
+                    "tar member {full_path:?} in {src_name:?} exceeds max extract size ({size} > {MAX_SOURCE_EXTRACT_BYTES})"
+                ));
+                break;
+            }
+            let mut out = match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dest_file_path)
+            {
+                Ok(f) => {
+                    created_dest = true;
+                    f
+                }
                 Err(e) => {
                     extract_err = Some(format!("failed to create {}: {e}", dest_file_path.display()));
                     break;
@@ -516,7 +654,10 @@ fn extract_tar_gz_member(
             }
             break;
         }
-        let padded = size.div_ceil(512) * 512;
+        let Some(padded) = size.div_ceil(512).checked_mul(512) else {
+            extract_err = Some(format!("tar member size overflow in {src_name:?}"));
+            break;
+        };
         if padded > 0 {
             let mut skipper = (&mut stdout).take(padded);
             if let Err(e) = std::io::copy(&mut skipper, &mut std::io::sink()) {
@@ -531,6 +672,9 @@ fn extract_tar_gz_member(
         let _ = child.kill();
         let _ = child.wait();
         return Ok(());
+    }
+    if created_dest {
+        let _ = fs::remove_file(dest_file_path);
     }
     let output = child.wait_with_output();
     if let Some(err) = extract_err {
@@ -573,13 +717,13 @@ fn fetch_source_if_needed(
 
     let decompress = spec.decompress.as_deref().unwrap_or("none");
     let pid = std::process::id();
-    let tmp_dest = dest_path.with_file_name(format!(
-        ".{}.tmp.{pid}",
-        dest_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(src_name)
-    ));
+    let nonce = FETCH_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let dest_name = dest_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(src_name);
+    let tmp_dest = dest_path.with_file_name(format!(".{dest_name}.tmp.{pid}.{nonce}"));
+    let mut tmp_dest_guard = TempPathGuard::new(tmp_dest.clone());
 
     match decompress {
         "none" => {
@@ -598,26 +742,12 @@ fn fetch_source_if_needed(
                 .status()
                 .map_err(|e| format!("failed to run curl for {src_name:?}: {e}"))?;
             if !status.success() {
-                let _ = fs::remove_file(&tmp_dest);
                 return Err(format!("curl failed for {src_name:?} ({url}): {status}"));
             }
         }
         "gzip" => {
-            let gz_path = dest_path.with_extension(format!(
-                "{}gz",
-                dest_path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .map(|e| format!("{e}."))
-                    .unwrap_or_default()
-            ));
-            let tmp_gz = gz_path.with_file_name(format!(
-                ".{}.tmp.{pid}",
-                gz_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("download.gz")
-            ));
+            let tmp_gz = dest_path.with_file_name(format!(".{dest_name}.tmp.{pid}.{nonce}.gz"));
+            let _tmp_gz_guard = TempPathGuard::new(tmp_gz.clone());
             println!("Fetching {src_name} (gzip) from {url}...");
             let status = Command::new("curl")
                 .args([
@@ -633,36 +763,50 @@ fn fetch_source_if_needed(
                 .status()
                 .map_err(|e| format!("failed to run curl for {src_name:?}: {e}"))?;
             if !status.success() {
-                let _ = fs::remove_file(&tmp_gz);
                 return Err(format!("curl failed for {src_name:?} ({url}): {status}"));
             }
-            fs::rename(&tmp_gz, &gz_path)
-                .map_err(|e| format!("failed to save {}: {e}", gz_path.display()))?;
 
-            let output = Command::new("gzip")
-                .args(["-dc", gz_path.to_str().ok_or("non-UTF-8 gz path")?])
-                .output()
+            let mut child = Command::new("gzip")
+                .args(["-dc", tmp_gz.to_str().ok_or("non-UTF-8 gz path")?])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
                 .map_err(|e| format!("failed to run gzip for {src_name:?}: {e}"))?;
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| format!("missing gzip stdout pipe for {src_name:?}"))?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_dest)
+                .map_err(|e| format!("failed to create {}: {e}", tmp_dest.display()))?;
+            let mut limited = (&mut stdout).take(MAX_SOURCE_EXTRACT_BYTES + 1);
+            let copied = std::io::copy(&mut limited, &mut file)
+                .map_err(|e| format!("failed to decompress {src_name:?} into {}: {e}", tmp_dest.display()))?;
+            if copied > MAX_SOURCE_EXTRACT_BYTES {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "gzip source {src_name:?} exceeds max extract size ({MAX_SOURCE_EXTRACT_BYTES} bytes)"
+                ));
+            }
+            drop(stdout);
+            let output = child
+                .wait_with_output()
+                .map_err(|e| format!("failed to wait on gzip for {src_name:?}: {e}"))?;
             if !output.status.success() {
                 return Err(format!(
                     "gzip -dc failed for {src_name:?}: {}",
                     String::from_utf8_lossy(&output.stderr)
                 ));
             }
-            let mut file = fs::File::create(&tmp_dest)
-                .map_err(|e| format!("failed to create {}: {e}", tmp_dest.display()))?;
-            file.write_all(&output.stdout)
-                .map_err(|e| format!("failed to write {}: {e}", tmp_dest.display()))?;
         }
         tar_mode if tar_mode.starts_with("tar_gz:") => {
             let suffix = &tar_mode["tar_gz:".len()..];
-            let tmp_tar_gz = dest_path.with_file_name(format!(
-                ".{}.tmp.{pid}.tar.gz",
-                dest_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(src_name)
-            ));
+            let tmp_tar_gz =
+                dest_path.with_file_name(format!(".{dest_name}.tmp.{pid}.{nonce}.tar.gz"));
+            let _tmp_tar_gz_guard = TempPathGuard::new(tmp_tar_gz.clone());
             println!("Fetching {src_name} (tar.gz:{suffix}) from {url}...");
             let status = Command::new("curl")
                 .args([
@@ -678,12 +822,9 @@ fn fetch_source_if_needed(
                 .status()
                 .map_err(|e| format!("failed to run curl for {src_name:?}: {e}"))?;
             if !status.success() {
-                let _ = fs::remove_file(&tmp_tar_gz);
                 return Err(format!("curl failed for {src_name:?} ({url}): {status}"));
             }
-            let res = extract_tar_gz_member(&tmp_tar_gz, suffix, &tmp_dest, src_name);
-            let _ = fs::remove_file(&tmp_tar_gz);
-            res?;
+            extract_tar_gz_member(&tmp_tar_gz, suffix, &tmp_dest, src_name)?;
         }
         other => {
             return Err(format!(
@@ -696,7 +837,6 @@ fn fetch_source_if_needed(
         .map_err(|e| format!("failed to verify extracted {}: {e}", tmp_dest.display()))?;
     let actual_hex = sha256_hex(&extracted);
     if actual_hex != expected_sha {
-        let _ = fs::remove_file(&tmp_dest);
         return Err(format!(
             "SHA-256 mismatch for fetched source {src_name:?}: expected {expected_sha}, got {actual_hex}"
         ));
@@ -704,6 +844,7 @@ fn fetch_source_if_needed(
 
     fs::rename(&tmp_dest, dest_path)
         .map_err(|e| format!("failed to commit {}: {e}", dest_path.display()))?;
+    tmp_dest_guard.disarm();
     Ok(())
 }
 
@@ -917,7 +1058,8 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
         ));
     }
     if recipe.pack.code.is_empty()
-        || recipe.pack.code.len() > 255
+        || recipe.pack.code.len() > 64
+        || !recipe.pack.code.as_bytes()[0].is_ascii_alphanumeric()
         || !recipe
             .pack
             .code
@@ -1152,7 +1294,7 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
     // Overlays: shorthand
     let mut shorthand_map: BTreeMap<String, String> = BTreeMap::new();
     for rel in &recipe.overlays.shorthand {
-        let p = pack_dir.join(rel);
+        let p = pack_dir.join(validate_safe_relative_path(rel, "overlays.shorthand")?);
         let raw = fs::read_to_string(&p)
             .map_err(|e| format!("failed to read shorthand overlay {}: {e}", p.display()))?;
         for (line_no, line) in raw.lines().enumerate() {
@@ -1203,7 +1345,7 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
     // Overlays: slang
     let mut slang_words: BTreeSet<String> = BTreeSet::new();
     for rel in &recipe.overlays.slang {
-        let p = pack_dir.join(rel);
+        let p = pack_dir.join(validate_safe_relative_path(rel, "overlays.slang")?);
         let raw = fs::read_to_string(&p)
             .map_err(|e| format!("failed to read slang overlay {}: {e}", p.display()))?;
         for line in raw.lines() {
@@ -1222,8 +1364,12 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
     }
 
     // Overlays: dev_terms
+    let shorthand_trigs: BTreeSet<&str> = shorthand_pairs
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .collect();
     for rel in &recipe.overlays.dev_terms {
-        let p = pack_dir.join(rel);
+        let p = pack_dir.join(validate_safe_relative_path(rel, "overlays.dev_terms")?);
         let raw = fs::read_to_string(&p)
             .map_err(|e| format!("failed to read dev_terms overlay {}: {e}", p.display()))?;
         for line in raw.lines() {
@@ -1232,8 +1378,15 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
                 continue;
             }
             let lower = w.to_lowercase();
-            let entry = words.entry(lower).or_default();
+            let entry = words.entry(lower.clone()).or_default();
             entry.flags = (entry.flags & !FLAG_OFFENSIVE) | FLAG_SHIELD;
+            if (shorthand_trigs.contains(lower.as_str()) || slang_words.contains(&lower))
+                && entry.freq0 == 0
+                && entry.freq1 == 0
+            {
+                entry.variant_mask |= all_variants_mask;
+                continue;
+            }
             add_word_all_slots(
                 entry,
                 recipe.build.tech_freq,
@@ -1247,7 +1400,7 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
     // Overlays: proper_nouns + homograph lint
     let mut proper_raw_combined = String::new();
     for rel in &recipe.overlays.proper_nouns {
-        let p = pack_dir.join(rel);
+        let p = pack_dir.join(validate_safe_relative_path(rel, "overlays.proper_nouns")?);
         let raw = fs::read_to_string(&p)
             .map_err(|e| format!("failed to read proper_nouns overlay {}: {e}", p.display()))?;
         proper_raw_combined.push_str(&raw);
@@ -1322,7 +1475,7 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
     // Overlays: rules.toml -> LanguageRules
     let mut language_rules: Option<LanguageRules> = None;
     for rel in &recipe.overlays.rules {
-        let p = pack_dir.join(rel);
+        let p = pack_dir.join(validate_safe_relative_path(rel, "overlays.rules")?);
         let raw = fs::read_to_string(&p)
             .map_err(|e| format!("failed to read rules overlay {}: {e}", p.display()))?;
         let parsed: LanguageRules = toml_edit::de::from_str(&raw)
@@ -1568,11 +1721,15 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
                 let Ok(cnt) = count_str.parse::<u64>() else {
                     continue;
                 };
+                if cnt == 0 {
+                    continue;
+                }
                 let l1 = w1.to_lowercase();
                 let l2 = w2.to_lowercase();
                 if let (Some(&pid), Some(&nid)) = (word_ids.get(&l1), word_ids.get(&l2)) {
                     let key = ((pid as u32) << 16) | (nid as u32);
-                    *raw_counts.entry(key).or_insert(0) += cnt;
+                    let entry = raw_counts.entry(key).or_insert(0);
+                    *entry = entry.saturating_add(cnt);
                 }
             }
         }
@@ -1593,7 +1750,10 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
     }
     if let Some(rules) = &language_rules {
         for b in &rules.bigram_boosts {
-            if let (Some(&pid), Some(&nid)) = (word_ids.get(&b.prev), word_ids.get(&b.next)) {
+            if let (Some(&pid), Some(&nid)) = (
+                word_ids.get(&b.prev.to_lowercase()),
+                word_ids.get(&b.next.to_lowercase()),
+            ) {
                 let key = ((pid as u32) << 16) | (nid as u32);
                 bigram_map.insert(key, b.score);
             }
@@ -1638,7 +1798,7 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
     };
 
     let neural_model_bytes: Vec<u8> = if let Some(rel) = recipe.overlays.neural_model.as_deref() {
-        let p = pack_dir.join(rel);
+        let p = pack_dir.join(validate_relative_model_path(rel, "overlays.neural_model")?);
         let bytes = fs::read(&p)
             .map_err(|e| format!("failed to read neural_model overlay {}: {e}", p.display()))?;
         crate::neural_ctx::NeuralContextModel::from_bytes(&bytes)
@@ -1649,7 +1809,7 @@ pub fn build_pack_from_dir(pack_dir: &Path, opts: &PackBuildOptions<'_>) -> Resu
     };
 
     let gbdt_model_bytes: Vec<u8> = if let Some(rel) = recipe.overlays.gbdt_model.as_deref() {
-        let p = pack_dir.join(rel);
+        let p = pack_dir.join(validate_relative_model_path(rel, "overlays.gbdt_model")?);
         let bytes = fs::read(&p)
             .map_err(|e| format!("failed to read gbdt_model overlay {}: {e}", p.display()))?;
         crate::reranker::MonotonicGbdt::from_bytes(&bytes)
@@ -1776,15 +1936,18 @@ fn build_trigrams_section(
                         continue;
                     };
 
-                    total_tokens += 1;
-                    *unigrams.entry(id).or_insert(0) += 1;
+                    total_tokens = total_tokens.saturating_add(1);
+                    let u_entry = unigrams.entry(id).or_insert(0);
+                    *u_entry = u_entry.saturating_add(1);
                     if let Some(p1) = prev1 {
                         let bg_key = ((p1 as u32) << 16) | (id as u32);
-                        *bigrams_01.entry(bg_key).or_insert(0) += 1;
+                        let bg_entry = bigrams_01.entry(bg_key).or_insert(0);
+                        *bg_entry = bg_entry.saturating_add(1);
                     }
                     if let (Some(p0), Some(p1)) = (prev0, prev1) {
                         let tg_key = pack_trigram_key(p0, p1, id);
-                        *trigrams.entry(tg_key).or_insert(0) += 1;
+                        let tg_entry = trigrams.entry(tg_key).or_insert(0);
+                        *tg_entry = tg_entry.saturating_add(1);
                     }
 
                     if clause_break {
@@ -1872,7 +2035,8 @@ fn build_trigrams_section(
                 {
                     continue;
                 }
-                *raw_counts.entry(pack_trigram_key(id0, id1, id2)).or_insert(0) += cnt;
+                let entry = raw_counts.entry(pack_trigram_key(id0, id1, id2)).or_insert(0);
+                *entry = entry.saturating_add(cnt);
             }
         }
         let mut ranked: Vec<(u64, u64)> = raw_counts.into_iter().collect();
@@ -1949,11 +2113,12 @@ fn build_vi_syllable_sections(
                     continue;
                 }
 
-                syl_counts[idx] += 1;
-                total_syl_tokens += 1;
+                syl_counts[idx] = syl_counts[idx].saturating_add(1);
+                total_syl_tokens = total_syl_tokens.saturating_add(1);
                 if let Some(p_idx) = prev_idx {
                     let key = ((p_idx as u32) << 16) | (idx as u32);
-                    *vi_bg_counts.entry(key).or_insert(0) += 1;
+                    let entry = vi_bg_counts.entry(key).or_insert(0);
+                    *entry = entry.saturating_add(1);
                 }
                 prev_idx = if clause_break {
                     None
@@ -1982,8 +2147,8 @@ fn build_vi_syllable_sections(
             }
             let lower = syl.to_lowercase();
             if let Some(idx) = resolve_vi_syllable_index(syllable_dict, &lower) {
-                syl_counts[idx] += cnt;
-                total_syl_tokens += cnt;
+                syl_counts[idx] = syl_counts[idx].saturating_add(cnt);
+                total_syl_tokens = total_syl_tokens.saturating_add(cnt);
             }
         }
     }
@@ -2012,7 +2177,8 @@ fn build_vi_syllable_sections(
             ) {
                 if i1 <= u16::MAX as usize && i2 <= u16::MAX as usize {
                     let key = ((i1 as u32) << 16) | (i2 as u32);
-                    *vi_bg_counts.entry(key).or_insert(0) += cnt;
+                    let entry = vi_bg_counts.entry(key).or_insert(0);
+                    *entry = entry.saturating_add(cnt);
                 }
             }
         }
@@ -2466,6 +2632,42 @@ mod tests {
         extract_tar_gz_member(&gz_path, "-sentences.txt", &out_path, "test").unwrap();
         assert_eq!(fs::read(&out_path).unwrap(), payload);
 
+        // Missing member must leave no output file behind.
+        let missing_out = dir.join("missing.txt");
+        assert!(extract_tar_gz_member(&gz_path, "-nope.txt", &missing_out, "test").is_err());
+        assert!(!missing_out.exists());
+
+        // Truncated/corrupt tar payload cleans up dest file without leaving partial output.
+        let mut bad_tar = Vec::new();
+        let mut bad_hdr = [0u8; 512];
+        bad_hdr[0..14].copy_from_slice(b"a-sentences.tx");
+        let len_oct = format!("{:011o}\0", 512u64);
+        bad_hdr[124..136].copy_from_slice(len_oct.as_bytes());
+        bad_hdr[156] = b'0';
+        bad_tar.extend_from_slice(&bad_hdr);
+        bad_tar.extend_from_slice(b"short");
+        let bad_tar_path = dir.join("bad.tar");
+        fs::write(&bad_tar_path, &bad_tar).unwrap();
+        assert!(Command::new("gzip")
+            .args(["-f", bad_tar_path.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success());
+        let partial_out = dir.join("partial.txt");
+        assert!(extract_tar_gz_member(&dir.join("bad.tar.gz"), ".tx", &partial_out, "bad").is_err());
+        assert!(!partial_out.exists(), "partial extracted file must be removed");
+
+        // Pre-existing symlink at dest_file_path must be rejected without touching its target.
+        #[cfg(unix)]
+        {
+            let target = dir.join("victim.txt");
+            fs::write(&target, b"original").unwrap();
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(extract_tar_gz_member(&gz_path, "-sentences.txt", &link, "test").is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"original");
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2512,5 +2714,128 @@ mod tests {
         assert!(err.contains("invalid neural_model overlay"), "got: {err}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_tar_size_validates_octal_and_base256_bounds() {
+        assert_eq!(parse_tar_octal_or_base256(b"00000000100\0").unwrap(), 64);
+
+        let mut valid_b256 = [0u8; 12];
+        valid_b256[0] = 0x80;
+        valid_b256[10] = 0x01;
+        valid_b256[11] = 0x02;
+        assert_eq!(parse_tar_octal_or_base256(&valid_b256).unwrap(), 0x0102);
+
+        let mut max_u64 = [0u8; 12];
+        max_u64[0] = 0x80;
+        max_u64[4..12].fill(0xFF);
+        assert_eq!(parse_tar_octal_or_base256(&max_u64).unwrap(), u64::MAX);
+
+        let mut neg_b256 = [0u8; 12];
+        neg_b256[0] = 0xC0;
+        assert!(parse_tar_octal_or_base256(&neg_b256).is_err());
+
+        let mut overflow_b256 = [0u8; 12];
+        overflow_b256[0] = 0x80;
+        overflow_b256[3] = 0x01;
+        assert!(parse_tar_octal_or_base256(&overflow_b256).is_err());
+
+        let mut overflow_top = [0u8; 12];
+        overflow_top[0] = 0x81;
+        assert!(parse_tar_octal_or_base256(&overflow_top).is_err());
+    }
+
+    #[test]
+    fn path_traversal_rejected_and_slang_dev_overlap_keeps_zero_freq() {
+        let pack_dir = tmp_pack_dir("traversal_guard");
+        let cache_dir = tmp_pack_dir("traversal_cache");
+        let empty_spec = || SourceSpec {
+            format: "wordlist".to_string(),
+            url: None,
+            path: None,
+            cache_file: None,
+            decompress: None,
+            sha256: String::new(),
+            license: String::new(),
+            variants: Vec::new(),
+            capture_bigrams: false,
+            optional: false,
+        };
+        for bad in ["../escape.txt", "/etc/passwd", "a/../../b"] {
+            let mut spec = empty_spec();
+            spec.path = Some(bad.to_string());
+            assert!(resolve_source_path(&pack_dir, &cache_dir, "en", "s", &spec).is_err());
+            let mut spec_c = empty_spec();
+            spec_c.cache_file = Some(bad.to_string());
+            assert!(resolve_source_path(&pack_dir, &cache_dir, "en", "s", &spec_c).is_err());
+        }
+        let mut spec_tar = empty_spec();
+        spec_tar.url = Some("https://example.invalid/data.tar.gz".to_string());
+        spec_tar.decompress = Some("tar_gz:../escape".to_string());
+        assert!(resolve_source_path(&pack_dir, &cache_dir, "en", "t", &spec_tar).is_err());
+
+        let wl = "hello\t200\n";
+        fs::write(pack_dir.join("words.txt"), wl).unwrap();
+        fs::write(pack_dir.join("slang.txt"), "lol\n").unwrap();
+        fs::write(pack_dir.join("dev.txt"), "lol\nkubernetes\n").unwrap();
+        let bad_toml = format!(
+            "[pack]\ncode = \"en\"\nversion = \"0.4.2\"\nformat_version = 3\ntier = \"data\"\nlicense = \"GPL-3.0-or-later\"\n\n[variants.en_US]\nfreq_slot = 0\ndefault = true\n\n[sources.wl]\nformat = \"wordlist\"\npath = \"words.txt\"\nsha256 = \"{}\"\nlicense = \"Apache-2.0\"\n\n[overlays]\nslang = [\"../escape.txt\"]\n",
+            sha256_hex(wl.as_bytes())
+        );
+        fs::write(pack_dir.join("pack.toml"), bad_toml).unwrap();
+        assert!(build_pack_from_dir(&pack_dir, &PackBuildOptions::default()).is_err());
+
+        let ok_toml = format!(
+            "[pack]\ncode = \"en\"\nversion = \"0.4.2\"\nformat_version = 3\ntier = \"data\"\nlicense = \"GPL-3.0-or-later\"\n\n[variants.en_US]\nfreq_slot = 0\ndefault = true\n\n[sources.wl]\nformat = \"wordlist\"\npath = \"words.txt\"\nsha256 = \"{}\"\nlicense = \"Apache-2.0\"\n\n[overlays]\nslang = [\"slang.txt\"]\ndev_terms = [\"dev.txt\"]\n",
+            sha256_hex(wl.as_bytes())
+        );
+        fs::write(pack_dir.join("pack.toml"), ok_toml).unwrap();
+        let built = build_pack_from_dir(&pack_dir, &PackBuildOptions::default()).unwrap();
+        let lex = PackLexicon::from_owned_bytes(built.bytes).unwrap();
+        assert_eq!(lex.lookup_word("lol").unwrap().freq0, 0);
+        assert!(lex.lookup_word("kubernetes").unwrap().freq0 > 0);
+
+        for bad_model in ["/abs/model.bin", "../../../escape.bin", "a/../../b.bin", "../../"] {
+            assert!(
+                validate_relative_model_path(bad_model, "overlays.gbdt_model").is_err(),
+                "expected rejection for {bad_model}"
+            );
+        }
+        let nested_pack = pack_dir.join("dicts").join("en");
+        fs::create_dir_all(&nested_pack).unwrap();
+        fs::write(nested_pack.join("words.txt"), wl).unwrap();
+        let gbdt_bytes = crate::reranker::MonotonicGbdt::neutral().to_bytes().unwrap();
+        fs::write(pack_dir.join("reranker.bin"), &gbdt_bytes).unwrap();
+        let model_toml = format!(
+            "[pack]\ncode = \"en\"\nversion = \"0.4.2\"\nformat_version = 3\ntier = \"data\"\nlicense = \"GPL-3.0-or-later\"\n\n[variants.en_US]\nfreq_slot = 0\ndefault = true\n\n[sources.wl]\nformat = \"wordlist\"\npath = \"words.txt\"\nsha256 = \"{}\"\nlicense = \"Apache-2.0\"\n\n[overlays]\ngbdt_model = \"../../reranker.bin\"\n",
+            sha256_hex(wl.as_bytes())
+        );
+        fs::write(nested_pack.join("pack.toml"), model_toml).unwrap();
+        let built_model = build_pack_from_dir(&nested_pack, &PackBuildOptions::default()).unwrap();
+        let lex_model = PackLexicon::from_owned_bytes(built_model.bytes).unwrap();
+        assert_eq!(lex_model.gbdt_model(), gbdt_bytes.as_slice());
+
+        let _ = fs::remove_dir_all(&pack_dir);
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn corpus_count_accumulators_saturate_on_u64_max() {
+        let mut word_ids = HashMap::new();
+        word_ids.insert("the".to_string(), 1);
+        word_ids.insert("quick".to_string(), 2);
+        word_ids.insert("fox".to_string(), 3);
+        let tg_text = format!("the quick fox {}\nthe quick fox 10\n", u64::MAX);
+        let trigrams = build_trigrams_section(&word_ids, &[], &[tg_text], 8);
+        assert_eq!(trigrams.len(), 1);
+
+        let syl_dict = vec!["chào".to_string(), "xin".to_string()];
+        let syl_freqs = format!("xin {}\nxin 5\nchào 100\n", u64::MAX);
+        let vi_bgs = format!("xin chào {}\nxin chào 5\n", u64::MAX);
+        let (freqs, bgs) =
+            build_vi_syllable_sections(&syl_dict, &[], &[syl_freqs], &[vi_bgs], &[], 8);
+        assert_eq!(freqs.len(), 2);
+        assert_eq!(freqs[1], 255);
+        assert_eq!(bgs.len(), 1);
     }
 }

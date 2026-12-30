@@ -113,6 +113,9 @@ impl TraceLogger {
         if day != self.active_date {
             self.close_if_open();
             self.active_date = day;
+            if !self.log_dir.as_os_str().is_empty() && fs::create_dir_all(&self.log_dir).is_ok() {
+                prune_log_dir_now(&self.log_dir, 14);
+            }
         }
         let needed = (line.len() + 1) as u64;
         if self.file.is_none() && !self.open_for_active_day() {
@@ -143,6 +146,11 @@ impl TraceLogger {
             return false;
         }
         let path = self.active_path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return false;
+            }
+        }
         match OpenOptions::new().create(true).append(true).open(&path) {
             Ok(f) => {
                 self.bytes_written = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -162,11 +170,18 @@ impl TraceLogger {
         let path = self.active_path();
         let rot_path = PathBuf::from(format!("{}.1", path.display()));
         self.file = None;
-        let _ = fs::rename(&path, &rot_path);
+        if fs::rename(&path, &rot_path).is_err() {
+            return false;
+        }
         self.rotated_today += 1;
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return false;
+            }
+        }
         match OpenOptions::new().create(true).append(true).open(&path) {
             Ok(f) => {
-                self.bytes_written = 0;
+                self.bytes_written = f.metadata().map(|m| m.len()).unwrap_or(0);
                 self.file = Some(f);
                 true
             }
@@ -201,7 +216,10 @@ pub fn format_snapshot_compact(
         "JustAutocorrected" => {
             format!("JustAutocorrected({buf}<-{aux},tb={trailing_count})")
         }
-        "EditingRestored" => format!("EditingRestored({buf}<-{aux})"),
+        "PendingDot" | "PendingSemi" => format!("{mode}({buf})"),
+        "EditingRestored" | "EditingPrevious" | "EditingPrevPair" => {
+            format!("{mode}({buf}<-{aux})")
+        }
         _ => format!("{mode}({buf})"),
     };
     if !prev.is_empty() {
@@ -212,4 +230,37 @@ pub fn format_snapshot_compact(
 
 pub fn prune_log_dir_now(dir: &Path, keep_days: u32) {
     smartkey_core::EventLog::prune_old_files(dir, TraceLogger::epoch_ms(), keep_days);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trace_logger_rotation_stops_on_failed_rename_and_rotates_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "smartkey_trace_rot_{}_{}",
+            std::process::id(),
+            TraceLogger::epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut logger = TraceLogger::new(dir.clone());
+        logger.max_file_bytes = 20;
+        let ts = TraceLogger::epoch_ms();
+        logger.write_line(ts, "{\"a\":1}");
+        assert_eq!(logger.rotated_today, 0);
+        logger.write_line(ts, "{\"b\":12345678901234}");
+        assert_eq!(logger.rotated_today, 1);
+        assert!(PathBuf::from(format!("{}.1", logger.active_path().display())).exists());
+        assert!(!logger.rotate_or_stop());
+
+        let mut failing = TraceLogger::new(dir.clone());
+        failing.active_date = "2099-01-01".to_string();
+        assert!(!failing.rotate_or_stop());
+        assert_eq!(failing.rotated_today, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

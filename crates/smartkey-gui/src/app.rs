@@ -20,6 +20,7 @@ use smartkey_ui::types::{
     ActivityFilter, ActivityLayout, ActivityPane, ChangeEntry, ChangeKind, DictSection, Form,
     ReviewItem, ReviewSection, ReviewTab, RowAction, Screen, StoreOp, MAX_HISTORY,
 };
+use smartkey_ui::is_valid_lang_code;
 
 use crate::icons;
 use crate::raw_input::bypass_text_input;
@@ -365,26 +366,6 @@ fn save_persisted_zoom_offset(offset: f32) {
     let _ = std::fs::write(path, format!("{offset:.2}\n"));
 }
 
-fn is_valid_lang_code(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 32 {
-        return false;
-    }
-    let mut parts = trimmed.split(['-', '_']);
-    let Some(primary) = parts.next() else {
-        return false;
-    };
-    if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return false;
-    }
-    for sub in parts {
-        if !(2..=8).contains(&sub.len()) || !sub.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return false;
-        }
-    }
-    true
-}
-
 fn prefill_form_from_dict_row(section: DictSection, cols: &[String]) -> Form {
     let get = |i: usize| cols.get(i).map(String::as_str).unwrap_or("");
     let mut form = Form::new(section);
@@ -546,6 +527,27 @@ impl App {
         full.display().to_string()
     }
 
+    fn has_modal_overlay(&self) -> bool {
+        self.help_open
+            || self.dict_delete_confirm.is_some()
+            || self.activity_app_picker.is_some()
+            || (self.screen == Screen::Dictionary && self.dict_add_open)
+    }
+
+    fn leave_transient_screen_state(&mut self, next_screen: Screen) {
+        self.activity_app_picker = None;
+        self.dict_delete_confirm = None;
+        if next_screen != Screen::Dictionary {
+            self.dict_add_open = false;
+            self.dict_edit_delete_op = None;
+            self.dict_form_error = None;
+        }
+        if next_screen != Screen::Settings {
+            self.num_drafts.clear();
+            self.num_errors.clear();
+        }
+    }
+
     fn set_toast(&mut self, text: impl Into<String>, error: bool) {
         self.toast = Some(ToastState {
             text: text.into(),
@@ -571,11 +573,11 @@ impl App {
         let prev_dict_key = self
             .dict_selected
             .and_then(|i| self.snapshot.dict.get(i))
-            .map(|r| (r.section, r.label.clone()));
+            .map(|r| (r.section, r.label.clone(), r.cols.get(1).cloned()));
         let prev_delete_key = self
             .dict_delete_confirm
             .and_then(|i| self.snapshot.dict.get(i))
-            .map(|r| (r.section, r.label.clone()));
+            .map(|r| (r.section, r.label.clone(), r.cols.get(1).cloned()));
 
         match load_snapshot(&self.config_dir, &self.log_dir) {
             Ok(snap) => {
@@ -603,23 +605,28 @@ impl App {
                         .find(|&i| self.snapshot.review[i].id == id)
                         .or_else(|| self.review_view.first().copied());
                 }
-                if let Some((sec, label)) = prev_dict_key {
+                if let Some((sec, label, lang_col)) = prev_dict_key {
                     self.dict_selected = self
                         .dict_view
                         .iter()
                         .copied()
                         .find(|&i| {
                             let r = &self.snapshot.dict[i];
-                            r.section == sec && r.label == label
+                            r.section == sec
+                                && r.label == label
+                                && r.cols.get(1).cloned() == lang_col
                         })
                         .or_else(|| self.dict_view.first().copied());
                 }
-                self.dict_delete_confirm = prev_delete_key.and_then(|(sec, label)| {
+                self.dict_delete_confirm = prev_delete_key.and_then(|(sec, label, lang_col)| {
                     self.dict_view.iter().copied().find(|&i| {
                         let r = &self.snapshot.dict[i];
-                        r.section == sec && r.label == label
+                        r.section == sec
+                            && r.label == label
+                            && r.cols.get(1).cloned() == lang_col
                     })
                 });
+                self.sync_split_selection();
             }
             Err(err) => {
                 self.set_toast(err, true);
@@ -710,6 +717,7 @@ impl App {
         } else {
             self.activity_selected = self.activity_view.first().copied();
         }
+        self.sync_split_selection();
     }
 
     pub fn rebuild_dict_view(&mut self) {
@@ -796,64 +804,148 @@ impl App {
         id
     }
 
+    fn has_actionable_undo(&self) -> bool {
+        self.undo_stack.iter().any(|&id| {
+            self.history.iter().position(|e| e.id == id).is_some_and(|pos| {
+                !self.history[pos].reverted
+                    && !self.history[pos].inverse_ops.is_empty()
+                    && !is_change_superseded(&self.history, pos)
+            })
+        })
+    }
+
+    fn has_actionable_redo(&self) -> bool {
+        self.redo_stack.iter().any(|&id| {
+            self.history.iter().position(|e| e.id == id).is_some_and(|pos| {
+                self.history[pos].reverted
+                    && !self.history[pos].forward_ops.is_empty()
+                    && !is_change_superseded(&self.history, pos)
+            })
+        })
+    }
+
     fn undo_last(&mut self) {
-        while let Some(id) = self.undo_stack.pop() {
-            let Some(pos) = self.history.iter().position(|e| e.id == id) else {
-                continue;
-            };
-            if self.history[pos].reverted || self.history[pos].inverse_ops.is_empty() {
-                continue;
-            }
-            let ops = self.history[pos].inverse_ops.clone();
-            let label = self.history[pos].summary.clone();
-            let result = apply_store_ops(&self.config_dir, self.snapshot.parse_locked, &ops);
-            notify_fcitx5_reload();
-            self.refresh();
-            match result {
-                Ok(_) => {
-                    if let Some(entry) = self.history.iter_mut().find(|e| e.id == id) {
-                        entry.reverted = true;
-                    }
-                    self.redo_stack.push(id);
-                    self.set_toast(format!("Reverted: {label}"), false);
-                }
-                Err((err, _)) => {
-                    self.set_toast(format!("Revert failed: {err}"), true);
-                }
+        self.undo_stack.retain(|&id| {
+            self.history
+                .iter()
+                .any(|e| e.id == id && !e.reverted && !e.inverse_ops.is_empty())
+        });
+        let Some(stack_idx) = (0..self.undo_stack.len()).rev().find(|&si| {
+            let id = self.undo_stack[si];
+            self.history
+                .iter()
+                .position(|e| e.id == id)
+                .is_some_and(|pos| !is_change_superseded(&self.history, pos))
+        }) else {
+            if self.undo_stack.is_empty() {
+                self.set_toast("Nothing to undo", false);
+            } else {
+                self.set_toast("Superseded by a newer change", true);
             }
             return;
+        };
+        let id = self.undo_stack.remove(stack_idx);
+        let Some(pos) = self.history.iter().position(|e| e.id == id) else {
+            self.set_toast("Nothing to undo", false);
+            return;
+        };
+        let ops = self.history[pos].inverse_ops.clone();
+        let label = self.history[pos].summary.clone();
+        let result = apply_store_ops(&self.config_dir, self.snapshot.parse_locked, &ops);
+        let changed = matches!(result, Ok(ref inv) if !inv.is_empty())
+            || matches!(result, Err((_, ref p)) if !p.is_empty());
+        if changed {
+            notify_fcitx5_reload();
         }
-        self.set_toast("Nothing to undo", false);
+        match result {
+            Ok(_) => {
+                self.num_drafts.clear();
+                self.num_errors.clear();
+                self.refresh();
+                if let Some(entry) = self.history.iter_mut().find(|e| e.id == id) {
+                    entry.reverted = true;
+                }
+                self.redo_stack.push(id);
+                self.set_toast(format!("Reverted: {label}"), false);
+            }
+            Err((err, partial)) => {
+                let restore_at = stack_idx.min(self.undo_stack.len());
+                self.undo_stack.insert(restore_at, id);
+                if !partial.is_empty() {
+                    let pid = self.record_change(
+                        ChangeKind::Changed,
+                        format!("Partial: {label}"),
+                        Vec::new(),
+                        partial,
+                    );
+                    self.undo_stack.push(pid);
+                }
+                self.refresh();
+                self.set_toast(format!("Revert failed: {err}"), true);
+            }
+        }
     }
 
     fn redo_last(&mut self) {
-        while let Some(id) = self.redo_stack.pop() {
-            let Some(pos) = self.history.iter().position(|e| e.id == id) else {
-                continue;
-            };
-            if !self.history[pos].reverted || self.history[pos].forward_ops.is_empty() {
-                continue;
-            }
-            let ops = self.history[pos].forward_ops.clone();
-            let label = self.history[pos].summary.clone();
-            let result = apply_store_ops(&self.config_dir, self.snapshot.parse_locked, &ops);
-            notify_fcitx5_reload();
-            self.refresh();
-            match result {
-                Ok(_) => {
-                    if let Some(entry) = self.history.iter_mut().find(|e| e.id == id) {
-                        entry.reverted = false;
-                    }
-                    self.undo_stack.push(id);
-                    self.set_toast(format!("Reapplied: {label}"), false);
-                }
-                Err((err, _)) => {
-                    self.set_toast(format!("Reapply failed: {err}"), true);
-                }
+        self.redo_stack.retain(|&id| {
+            self.history
+                .iter()
+                .any(|e| e.id == id && e.reverted && !e.forward_ops.is_empty())
+        });
+        let Some(stack_idx) = (0..self.redo_stack.len()).rev().find(|&si| {
+            let id = self.redo_stack[si];
+            self.history
+                .iter()
+                .position(|e| e.id == id)
+                .is_some_and(|pos| !is_change_superseded(&self.history, pos))
+        }) else {
+            if self.redo_stack.is_empty() {
+                self.set_toast("Nothing to redo", false);
+            } else {
+                self.set_toast("Superseded by a newer change", true);
             }
             return;
+        };
+        let id = self.redo_stack.remove(stack_idx);
+        let Some(pos) = self.history.iter().position(|e| e.id == id) else {
+            self.set_toast("Nothing to redo", false);
+            return;
+        };
+        let ops = self.history[pos].forward_ops.clone();
+        let label = self.history[pos].summary.clone();
+        let result = apply_store_ops(&self.config_dir, self.snapshot.parse_locked, &ops);
+        let changed = matches!(result, Ok(ref inv) if !inv.is_empty())
+            || matches!(result, Err((_, ref p)) if !p.is_empty());
+        if changed {
+            notify_fcitx5_reload();
         }
-        self.set_toast("Nothing to redo", false);
+        match result {
+            Ok(_) => {
+                self.num_drafts.clear();
+                self.num_errors.clear();
+                self.refresh();
+                if let Some(entry) = self.history.iter_mut().find(|e| e.id == id) {
+                    entry.reverted = false;
+                }
+                self.undo_stack.push(id);
+                self.set_toast(format!("Reapplied: {label}"), false);
+            }
+            Err((err, partial)) => {
+                let restore_at = stack_idx.min(self.redo_stack.len());
+                self.redo_stack.insert(restore_at, id);
+                if !partial.is_empty() {
+                    let pid = self.record_change(
+                        ChangeKind::Changed,
+                        format!("Partial: {label}"),
+                        Vec::new(),
+                        partial,
+                    );
+                    self.undo_stack.push(pid);
+                }
+                self.refresh();
+                self.set_toast(format!("Reapply failed: {err}"), true);
+            }
+        }
     }
 
     fn toggle_history_entry(&mut self, id: u64) {
@@ -874,10 +966,16 @@ impl App {
             return;
         }
         let res = apply_store_ops(&self.config_dir, self.snapshot.parse_locked, &ops);
-        notify_fcitx5_reload();
-        self.refresh();
+        let changed = matches!(res, Ok(ref inv) if !inv.is_empty())
+            || matches!(res, Err((_, ref p)) if !p.is_empty());
+        if changed {
+            notify_fcitx5_reload();
+        }
         match res {
             Ok(_) => {
+                self.num_drafts.clear();
+                self.num_errors.clear();
+                self.refresh();
                 if let Some(e) = self.history.iter_mut().find(|e| e.id == id) {
                     e.reverted = new_reverted;
                 }
@@ -894,7 +992,17 @@ impl App {
                 }
                 self.set_toast(format!("{verb}: {}", entry.summary), false);
             }
-            Err((err, _)) => {
+            Err((err, partial)) => {
+                if !partial.is_empty() {
+                    let pid = self.record_change(
+                        ChangeKind::Changed,
+                        format!("Partial: {}", entry.summary),
+                        Vec::new(),
+                        partial,
+                    );
+                    self.undo_stack.push(pid);
+                }
+                self.refresh();
                 self.set_toast(err, true);
             }
         }
@@ -922,11 +1030,8 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tick => {
-                let busy = self.dict_add_open
-                    || self.activity_app_picker.is_some()
-                    || self.dict_delete_confirm.is_some()
-                    || !self.num_drafts.is_empty()
-                    || self.help_open;
+                let busy = self.has_modal_overlay()
+                    || (self.screen == Screen::Settings && !self.num_drafts.is_empty());
                 if !busy {
                     self.refresh();
                 }
@@ -957,12 +1062,19 @@ impl App {
                 self.apply_theme();
             }
             Message::SelectSettingsTab(tab) => {
+                if tab != self.settings_tab {
+                    self.num_drafts.clear();
+                    self.num_errors.clear();
+                }
                 self.settings_tab = tab;
             }
             Message::OpenSettingsTab(tab) => {
+                if self.help_open {
+                    return Task::none();
+                }
                 self.screen = Screen::Settings;
                 self.settings_tab = tab;
-                self.activity_app_picker = None;
+                self.leave_transient_screen_state(Screen::Settings);
             }
             Message::ZoomIn => {
                 let next = (self.scale_factor() + 0.05).clamp(SCALE_MIN, SCALE_MAX);
@@ -1000,6 +1112,11 @@ impl App {
                     self.review_check_anchor = None;
                 } else if self.screen == Screen::Dictionary && self.dict_tool_open {
                     self.dict_tool_open = false;
+                } else if self.screen == Screen::Settings
+                    && (!self.num_drafts.is_empty() || !self.num_errors.is_empty())
+                {
+                    self.num_drafts.clear();
+                    self.num_errors.clear();
                 } else if self.toast.is_some() {
                     self.toast = None;
                 }
@@ -1016,8 +1133,18 @@ impl App {
             Message::CloseHelp => {
                 self.help_open = false;
             }
-            Message::FocusNext => return operation::focus_next(),
-            Message::FocusPrevious => return operation::focus_previous(),
+            Message::FocusNext => {
+                if self.help_open {
+                    return Task::none();
+                }
+                return operation::focus_next();
+            }
+            Message::FocusPrevious => {
+                if self.help_open {
+                    return Task::none();
+                }
+                return operation::focus_previous();
+            }
             Message::OpenConfigFile => {
                 let path = self.config_dir.join("rules.toml");
                 match std::process::Command::new("xdg-open")
@@ -1044,11 +1171,16 @@ impl App {
                 self.env_banner_dismissed = true;
             }
             Message::SwitchScreen(screen) => {
+                if self.help_open {
+                    return Task::none();
+                }
                 self.screen = screen;
-                self.activity_app_picker = None;
-                self.dict_delete_confirm = None;
+                self.leave_transient_screen_state(screen);
             }
             Message::ToggleEnabled => {
+                if self.help_open {
+                    return Task::none();
+                }
                 let next = !self.snapshot.enabled;
                 self.mutate(
                     ChangeKind::Changed,
@@ -1066,8 +1198,16 @@ impl App {
             Message::RunRowAction(action) => {
                 self.run_row_action(action);
             }
-            Message::UndoLast => self.undo_last(),
-            Message::RedoLast => self.redo_last(),
+            Message::UndoLast => {
+                if !self.has_modal_overlay() {
+                    self.undo_last();
+                }
+            }
+            Message::RedoLast => {
+                if !self.has_modal_overlay() {
+                    self.redo_last();
+                }
+            }
             Message::ToggleHistoryEntry(id) => self.toggle_history_entry(id),
             Message::MoveSelection(delta) => return self.move_selection(delta),
             Message::ActivityActionKey(ch) => self.trigger_activity_action_key(ch),
@@ -1169,7 +1309,11 @@ impl App {
                 self.changes_screen_filter = filter;
             }
             Message::JumpToChangeScreen(scr) => {
+                if self.help_open {
+                    return Task::none();
+                }
                 self.screen = scr;
+                self.leave_transient_screen_state(scr);
                 if scr == Screen::Review {
                     self.review_tab = ReviewTab::Queue;
                 }
@@ -1278,7 +1422,16 @@ impl App {
             }
             Message::NumberDraftChanged(key, val) => {
                 self.num_errors.remove(&key);
-                self.num_drafts.insert(key, val);
+                if self
+                    .snapshot
+                    .settings_values
+                    .get(&key)
+                    .is_some_and(|saved| saved.trim() == val.trim())
+                {
+                    self.num_drafts.remove(&key);
+                } else {
+                    self.num_drafts.insert(key, val);
+                }
             }
             Message::NumberDraftCommit {
                 key,
@@ -1303,9 +1456,21 @@ impl App {
                         format!("Enter {lo}–{hi} {unit}")
                     }
                 };
-                match trimmed.parse::<f64>() {
-                    Ok(v) if v.is_finite() && (min..=max).contains(&v) => {
-                        let formatted = format_number(v, decimals);
+                let parsed_value = if decimals == 0 {
+                    trimmed
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|&v| (v as f64) >= min && (v as f64) <= max)
+                        .map(|v| v.to_string())
+                } else {
+                    trimmed
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && (min..=max).contains(v))
+                        .map(|v| format_number(v, decimals))
+                };
+                match parsed_value {
+                    Some(formatted) => {
                         self.num_drafts.remove(&key);
                         self.num_errors.remove(&key);
                         self.mutate(
@@ -1317,7 +1482,7 @@ impl App {
                             format!("{label}: {formatted}"),
                         );
                     }
-                    _ => {
+                    None => {
                         let msg = range_msg();
                         self.num_errors.insert(key, msg.clone());
                         self.set_toast(format!("{label}: {msg}"), true);
@@ -1699,8 +1864,8 @@ impl App {
         };
         col = col.push(container(body).width(Fill).height(Fill));
 
-        let can_undo = !self.undo_stack.is_empty() && !s.parse_locked;
-        let can_redo = !self.redo_stack.is_empty() && !s.parse_locked;
+        let can_undo = self.has_actionable_undo() && !s.parse_locked;
+        let can_redo = self.has_actionable_redo() && !s.parse_locked;
 
         let mut footer_row = match &self.toast {
             Some(t) => row![
@@ -1773,6 +1938,7 @@ impl App {
                 self.mutate(kind, ops, msg);
             }
             RowAction::Explain { lang, prev, token } => {
+                self.leave_transient_screen_state(Screen::Dictionary);
                 let mut input = if lang == LangId::en() {
                     String::new()
                 } else {
@@ -1792,13 +1958,14 @@ impl App {
                 self.activity_app_picker = Some(app);
             }
             RowAction::GoReview => {
+                self.leave_transient_screen_state(Screen::Review);
                 self.screen = Screen::Review;
             }
         }
     }
 
     fn trigger_activity_action_key(&mut self, ch: char) {
-        if self.screen != Screen::Activity || self.activity_app_picker.is_some() {
+        if self.has_modal_overlay() || self.screen != Screen::Activity {
             return;
         }
         let Some(row_data) = self
@@ -1837,12 +2004,13 @@ impl App {
                 return;
             }
         }
-        if let Some(&first) = pane_rows.first() {
-            self.activity_selected = Some(first);
-        }
+        self.activity_selected = pane_rows.first().copied();
     }
 
     fn move_selection(&mut self, delta: i32) -> Task<Message> {
+        if self.has_modal_overlay() {
+            return Task::none();
+        }
         let step_in = |list: &[usize], selected: &mut Option<usize>| -> Option<f32> {
             if list.is_empty() {
                 return None;
@@ -1935,7 +2103,10 @@ impl App {
     }
 
     fn toggle_selected_review_check(&mut self) {
-        if self.screen != Screen::Review || self.review_tab != ReviewTab::Queue {
+        if self.has_modal_overlay()
+            || self.screen != Screen::Review
+            || self.review_tab != ReviewTab::Queue
+        {
             return;
         }
         let Some(idx) = self.review_selected else {
@@ -1975,14 +2146,15 @@ impl App {
         } else {
             ChangeKind::Removed
         };
-        for id in ids {
-            self.review_checked.remove(&id);
-        }
-        self.mutate(
+        if self.mutate(
             kind,
             vec![StoreOp::Batch(ops)],
             format!("{verb} {count} in {}", section.title()),
-        );
+        ) {
+            for id in ids {
+                self.review_checked.remove(&id);
+            }
+        }
     }
 
     fn submit_dict_form(&mut self) {
@@ -2011,8 +2183,15 @@ impl App {
         }
         let (kind, ops, msg) = self.dict_form.to_ops();
         let final_ops = if let Some(old_del) = &self.dict_edit_delete_op {
-            let old_keys = store_op_target_summary(old_del);
-            let new_keys: Vec<String> = ops.iter().flat_map(store_op_target_summary).collect();
+            let old_keys: Vec<String> = store_op_target_summary(old_del)
+                .into_iter()
+                .filter(|k| !k.starts_with("stat:"))
+                .collect();
+            let new_keys: Vec<String> = ops
+                .iter()
+                .flat_map(store_op_target_summary)
+                .filter(|k| !k.starts_with("stat:"))
+                .collect();
             if old_keys != new_keys && !old_keys.is_empty() {
                 let mut batch = vec![old_del.clone()];
                 batch.extend(ops);
@@ -2028,13 +2207,19 @@ impl App {
             self.dict_edit_delete_op = None;
             self.dict_form_error = None;
             self.dict_form = Form::new(self.dict_section);
-        } else if let Some(t) = &self.toast {
+        } else if let Some(t) = self.toast.as_ref().filter(|t| t.error) {
             self.dict_form_error = Some(t.text.clone());
+        } else {
+            self.dict_add_open = false;
+            self.dict_edit_delete_op = None;
+            self.dict_form_error = None;
+            self.dict_form = Form::new(self.dict_section);
         }
     }
 
     fn triage_selected_review(&mut self, keep: bool) {
-        if self.screen != Screen::Review
+        if self.has_modal_overlay()
+            || self.screen != Screen::Review
             || self.review_tab != ReviewTab::Queue
             || self.snapshot.parse_locked
         {
@@ -2056,8 +2241,9 @@ impl App {
         } else {
             (ChangeKind::Removed, item.remove_op, "Removed")
         };
-        self.review_checked.remove(&item.id);
-        self.mutate(kind, vec![op], format!("{verb} {}", item.item_label));
+        if self.mutate(kind, vec![op], format!("{verb} {}", item.item_label)) {
+            self.review_checked.remove(&item.id);
+        }
         let unchanged = self
             .review_selected
             .and_then(|i| self.snapshot.review.get(i))
@@ -2098,14 +2284,15 @@ impl App {
             (ChangeKind::Removed, "Removed")
         };
         let noun = if count == 1 { "rule" } else { "rules" };
-        for id in ids {
-            self.review_checked.remove(&id);
-        }
-        self.mutate(
+        if self.mutate(
             kind,
             vec![StoreOp::Batch(ops)],
             format!("{verb} {count} {noun}"),
-        );
+        ) {
+            for id in ids {
+                self.review_checked.remove(&id);
+            }
+        }
     }
 }
 
@@ -2125,11 +2312,15 @@ fn handle_shortcut(event: keyboard::Event, captured: bool) -> Option<Message> {
             Key::Character("+") | Key::Character("=") => Some(Message::ZoomIn),
             Key::Character("-") => Some(Message::ZoomOut),
             Key::Character("0") => Some(Message::ZoomReset),
-            Key::Character(c) if c.eq_ignore_ascii_case("z") && modifiers.shift() => {
+            Key::Character(c) if !captured && c.eq_ignore_ascii_case("z") && modifiers.shift() => {
                 Some(Message::RedoLast)
             }
-            Key::Character(c) if c.eq_ignore_ascii_case("z") => Some(Message::UndoLast),
-            Key::Character(c) if c.eq_ignore_ascii_case("y") => Some(Message::RedoLast),
+            Key::Character(c) if !captured && c.eq_ignore_ascii_case("z") => {
+                Some(Message::UndoLast)
+            }
+            Key::Character(c) if !captured && c.eq_ignore_ascii_case("y") => {
+                Some(Message::RedoLast)
+            }
             _ => None,
         };
     }
@@ -3118,6 +3309,365 @@ mod tests {
             .toast
             .as_ref()
             .is_some_and(|t| t.error && t.text.contains("syntax error")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn help_overlay_blocks_actions_failed_undo_retains_stack_and_dict_edit_keeps_stats() {
+        let dir = temp_test_dir("gui_wave3");
+        let log_dir = dir.join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        {
+            let mut store = smartkey_core::RuleStore::load_or_init(
+                dir.join("rules.toml"),
+                dir.join("learner_state.json"),
+                smartkey_core::Preset::Balanced,
+            )
+            .unwrap();
+            store
+                .set_user_correction(&LangId::en(), "teh", "the")
+                .unwrap();
+            store.add_user_telex_passthrough("aur").unwrap();
+            let stat_key = smartkey_core::RuleStore::stat_key_fix("en", "teh");
+            store.state_mut().rule_stats.insert(
+                stat_key,
+                smartkey_core::RuleStat {
+                    origin: smartkey_core::RuleOrigin::ManualFix2x,
+                    created_epoch_ms: 1000,
+                    last_hit_epoch_ms: Some(2000),
+                    hits: 7,
+                },
+            );
+            store.flush_state().unwrap();
+        }
+        let (mut app, _) = App::new(LaunchConfig {
+            config_dir: dir.clone(),
+            log_dir,
+            scale_override: Some(1.0),
+            initial_screen: Screen::Review,
+        });
+
+        // 1. Help overlay blocks Review triage, checkbox toggle, and selection movement:
+        app.review_selected = Some(0);
+        app.help_open = true;
+        let rev_len_before = app.snapshot.review.len();
+        let _ = app.update(Message::ReviewRemoveSelected);
+        assert_eq!(app.snapshot.review.len(), rev_len_before);
+        let _ = app.update(Message::ReviewToggleSelectedCheck);
+        assert!(app.review_checked.is_empty());
+        let _ = app.update(Message::MoveSelection(1));
+        assert_eq!(app.review_selected, Some(0));
+        app.screen = Screen::Activity;
+        let _ = app.update(Message::ActivityActionKey('b'));
+        assert!(app.history.is_empty());
+        app.help_open = false;
+
+        // 2a. Re-saving unchanged fix keeps `rule_stats` intact and skips Batch(DeleteRule, SetFix):
+        app.screen = Screen::Dictionary;
+        app.dict_section = DictSection::Fixes;
+        app.refresh();
+        let fix_idx = app.dict_view[0];
+        app.dict_selected = Some(fix_idx);
+        let _ = app.update(Message::DictEditRow(fix_idx));
+        let _ = app.update(Message::DictFormSubmit);
+        let unchanged = smartkey_core::RuleStore::load_readonly_or_default(
+            dir.join("rules.toml"),
+            dir.join("learner_state.json"),
+            smartkey_core::Preset::Balanced,
+        )
+        .unwrap()
+        .0;
+        let stat_key = smartkey_core::RuleStore::stat_key_fix("en", "teh");
+        assert_eq!(unchanged.state().rule_stats.get(&stat_key).map(|s| s.hits), Some(7));
+        assert!(app.undo_stack.is_empty());
+
+        // 2b. Editing a fix's replacement emits single SetFix (not Batch) and resets hits on target change:
+        let _ = app.update(Message::DictEditRow(fix_idx));
+        let _ = app.update(Message::DictFormFieldChanged(1, "them".into()));
+        let _ = app.update(Message::DictFormSubmit);
+        assert!(matches!(
+            app.history.last().map(|e| e.forward_ops.as_slice()),
+            Some([StoreOp::SetFix { .. }])
+        ));
+        let reloaded = smartkey_core::RuleStore::load_readonly_or_default(
+            dir.join("rules.toml"),
+            dir.join("learner_state.json"),
+            smartkey_core::Preset::Balanced,
+        )
+        .unwrap()
+        .0;
+        assert_eq!(reloaded.compiled().corrections.get("teh").map(String::as_str), Some("them"));
+        assert_eq!(reloaded.state().rule_stats.get(&stat_key).map(|s| s.hits), Some(0));
+
+        // 2c. Failed TelexKeep edit rolls back atomically so original `"aur"` stays on disk:
+        app.dict_section = DictSection::TelexKeep;
+        app.refresh();
+        let pt_idx = app.dict_view[0];
+        app.dict_selected = Some(pt_idx);
+        let _ = app.update(Message::DictEditRow(pt_idx));
+        let _ = app.update(Message::DictFormFieldChanged(0, "nước".into()));
+        let _ = app.update(Message::DictFormSubmit);
+        assert!(app.toast.as_ref().is_some_and(|t| t.error));
+        let reloaded_pt = smartkey_core::RuleStore::load_readonly_or_default(
+            dir.join("rules.toml"),
+            dir.join("learner_state.json"),
+            smartkey_core::Preset::Balanced,
+        )
+        .unwrap()
+        .0;
+        assert!(reloaded_pt.compiled().telex_passthrough.contains("aur"));
+        assert_eq!(app.undo_stack.len(), 1);
+
+        // 3. Failed undo retains the entry on `undo_stack`:
+        assert_eq!(app.undo_stack.len(), 1);
+        let broken = "[settings\nenabled = true\n";
+        std::fs::write(dir.join("rules.toml"), broken).unwrap();
+        app.refresh();
+        assert!(app.snapshot.parse_locked);
+        let _ = app.update(Message::UndoLast);
+        assert_eq!(app.undo_stack.len(), 1);
+        assert!(app.toast.as_ref().is_some_and(|t| t.error));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn screen_switch_clears_dict_add_and_drafts_help_blocks_nav_and_int_rejects_float() {
+        let dir = temp_test_dir("cycle8_modal_draft");
+        let log_dir = dir.join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let (mut app, _) = App::new(LaunchConfig {
+            config_dir: dir.clone(),
+            log_dir,
+            scale_override: Some(1.0),
+            initial_screen: Screen::Dictionary,
+        });
+
+        // 1. Leaving Dictionary while dict_add_open closes it and unblocks other screens.
+        app.dict_add_open = true;
+        assert!(app.has_modal_overlay());
+        let _ = app.update(Message::SwitchScreen(Screen::Review));
+        assert_eq!(app.screen, Screen::Review);
+        assert!(!app.dict_add_open);
+        assert!(!app.has_modal_overlay());
+
+        // 2. Help overlay blocks screen switches and focus navigation.
+        app.help_open = true;
+        let _ = app.update(Message::SwitchScreen(Screen::Settings));
+        assert_eq!(app.screen, Screen::Review);
+        let _ = app.update(Message::OpenSettingsTab(SettingsTab::Apps));
+        assert_eq!(app.screen, Screen::Review);
+        let _ = app.update(Message::ToggleEnabled);
+        assert!(app.snapshot.enabled);
+        let _ = app.update(Message::FocusNext);
+        let _ = app.update(Message::FocusPrevious);
+        app.help_open = false;
+
+        // 3. Reverting draft to saved value or leaving Settings clears num_drafts.
+        let _ = app.update(Message::SwitchScreen(Screen::Settings));
+        let key = "learning.fix_threshold".to_string();
+        let saved = app.snapshot.settings_values.get(&key).cloned().unwrap();
+        let _ = app.update(Message::NumberDraftChanged(key.clone(), "4".into()));
+        assert!(app.num_drafts.contains_key(&key));
+        let _ = app.update(Message::NumberDraftChanged(key.clone(), saved.clone()));
+        assert!(!app.num_drafts.contains_key(&key));
+        let _ = app.update(Message::NumberDraftChanged(key.clone(), "4".into()));
+        let _ = app.update(Message::SwitchScreen(Screen::Activity));
+        assert!(app.num_drafts.is_empty());
+
+        // 4. Integer setting rejects fractional float while accepting integers and decimal settings accept floats.
+        let _ = app.update(Message::SwitchScreen(Screen::Settings));
+        let _ = app.update(Message::NumberDraftChanged(key.clone(), "2.7".into()));
+        let _ = app.update(Message::NumberDraftCommit {
+            key: key.clone(),
+            min: 1.0,
+            max: 5.0,
+            decimals: 0,
+            unit: "x",
+            label: "Fixes before learning",
+        });
+        assert!(app.num_errors.contains_key(&key));
+        assert_eq!(
+            app.snapshot.settings_values.get(&key).map(String::as_str),
+            Some(saved.as_str())
+        );
+        let _ = app.update(Message::NumberDraftChanged(key.clone(), "3".into()));
+        let _ = app.update(Message::NumberDraftCommit {
+            key: key.clone(),
+            min: 1.0,
+            max: 5.0,
+            decimals: 0,
+            unit: "x",
+            label: "Fixes before learning",
+        });
+        assert!(!app.num_errors.contains_key(&key));
+        assert_eq!(
+            app.snapshot.settings_values.get(&key).map(String::as_str),
+            Some("3")
+        );
+
+        let band_key = "diagnostics.near_miss_band".to_string();
+        let _ = app.update(Message::NumberDraftChanged(band_key.clone(), "0.35".into()));
+        let _ = app.update(Message::NumberDraftCommit {
+            key: band_key.clone(),
+            min: 0.0,
+            max: 1.0,
+            decimals: 2,
+            unit: "",
+            label: "Near-miss range",
+        });
+        assert!(!app.num_errors.contains_key(&band_key));
+        assert_eq!(
+            app.snapshot.settings_values.get(&band_key).map(String::as_str),
+            Some("0.35")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explain_clears_app_picker_ctrl_z_respects_capture_and_empty_split_selects_none() {
+        let dir = temp_test_dir("cycle11_gui_guards");
+        let log_dir = dir.join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let (mut app, _) = App::new(LaunchConfig {
+            config_dir: dir.clone(),
+            log_dir,
+            scale_override: Some(1.0),
+            initial_screen: Screen::Activity,
+        });
+        app.activity_app_picker = Some("firefox".to_string());
+        app.run_row_action(RowAction::Explain {
+            lang: LangId::en(),
+            prev: None,
+            token: "teh".to_string(),
+        });
+        assert_eq!(app.screen, Screen::Dictionary);
+        assert!(app.activity_app_picker.is_none());
+        assert!(!app.has_modal_overlay());
+
+        let ctrl_z = keyboard::Event::KeyPressed {
+            key: Key::Character("z".into()),
+            modified_key: Key::Character("z".into()),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::CTRL,
+            text: None,
+            repeat: false,
+        };
+        assert!(handle_shortcut(ctrl_z.clone(), true).is_none());
+        assert!(matches!(
+            handle_shortcut(ctrl_z, false),
+            Some(Message::UndoLast)
+        ));
+
+        app.screen = Screen::Activity;
+        app.activity_layout = ActivityLayout::Split;
+        app.activity_view.clear();
+        app.activity_selected = Some(0);
+        app.sync_split_selection();
+        assert_eq!(app.activity_selected, None);
+
+        // No-op dict form submit closes cleanly without red dict_form_error; UndoLast clears num_drafts.
+        let _ = app.update(Message::SwitchScreen(Screen::Dictionary));
+        app.dict_section = DictSection::Words;
+        app.dict_form = Form::new(DictSection::Words);
+        app.dict_form.fields[0].value = "alpha".to_string();
+        app.dict_form.fields[1].value = "en".to_string();
+        app.dict_add_open = true;
+        app.submit_dict_form();
+        assert!(!app.dict_add_open);
+        app.dict_form = Form::new(DictSection::Words);
+        app.dict_form.fields[0].value = "alpha".to_string();
+        app.dict_form.fields[1].value = "en".to_string();
+        app.dict_add_open = true;
+        app.submit_dict_form();
+        assert!(!app.dict_add_open);
+        assert!(app.dict_form_error.is_none());
+
+        app.num_drafts.insert("learning.fix_threshold".to_string(), "4".to_string());
+        app.undo_last();
+        assert!(app.num_drafts.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redo_last_skips_superseded_entry_until_newer_fix_is_undone() {
+        let dir = temp_test_dir("superseded_redo");
+        let log_dir = dir.join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let (mut app, _) = App::new(LaunchConfig {
+            config_dir: dir.clone(),
+            log_dir,
+            scale_override: Some(1.0),
+            initial_screen: Screen::Dictionary,
+        });
+        let en = LangId::en();
+        assert!(app.mutate(
+            ChangeKind::Added,
+            vec![StoreOp::SetFix {
+                lang: en.clone(),
+                typed: "teh".to_string(),
+                fixed: "the".to_string(),
+            }],
+            "fix teh -> the".to_string(),
+        ));
+        let first_id = app.history[0].id;
+        assert!(app.mutate(
+            ChangeKind::Added,
+            vec![StoreOp::SetFix {
+                lang: en.clone(),
+                typed: "teh".to_string(),
+                fixed: "tea".to_string(),
+            }],
+            "fix teh -> tea".to_string(),
+        ));
+        let second_id = app.history[1].id;
+        app.toggle_history_entry(second_id);
+        app.toggle_history_entry(first_id);
+        app.toggle_history_entry(second_id);
+
+        // `first_id` is reverted & superseded by active `second_id`: redo must not overwrite `tea`.
+        assert!(!app.has_actionable_redo());
+        let _ = app.update(Message::RedoLast);
+        assert_eq!(
+            smartkey_core::RuleStore::load_readonly_or_default(
+                dir.join("rules.toml"),
+                dir.join("learner_state.json"),
+                smartkey_core::Preset::Balanced,
+            )
+            .unwrap()
+            .0
+            .compiled()
+            .corrections
+            .get("teh")
+            .map(String::as_str),
+            Some("tea")
+        );
+
+        // Undoing `second_id` unlocks `first_id` for redo.
+        let _ = app.update(Message::UndoLast);
+        assert!(app.has_actionable_redo());
+        let _ = app.update(Message::RedoLast);
+        assert_eq!(
+            smartkey_core::RuleStore::load_readonly_or_default(
+                dir.join("rules.toml"),
+                dir.join("learner_state.json"),
+                smartkey_core::Preset::Balanced,
+            )
+            .unwrap()
+            .0
+            .compiled()
+            .corrections
+            .get("teh")
+            .map(String::as_str),
+            Some("tea")
+        );
+        let _ = app.update(Message::UndoLast);
+        let _ = app.update(Message::UndoLast);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
